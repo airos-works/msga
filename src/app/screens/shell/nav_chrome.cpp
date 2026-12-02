@@ -1,10 +1,13 @@
 #include "screens/shell/nav_chrome.h"
 
+#include "base/i18n.h"
 #include "gfx/icons_generated.h"
 
 #include <algorithm>
 
 using namespace ui;
+using gfx::Icon;
+using i18n::tr;
 
 namespace shell {
 
@@ -93,6 +96,14 @@ GlyphButton::GlyphButton(gfx::Icon icon, float box, float iconPx, C tint, std::s
     setLook({C::None, C::None, C::None, C::None, 0});
     setTooltip(std::move(tooltip));
     setRole(Role::Button);
+}
+
+GlyphButton *addBackButton(View *parent) {
+    auto *b = parent->add<GlyphButton>(Icon::ChevronLeft, 36, 22, C::FormIcon, tr("Back"));
+    b->style().margins(-8, 0, 0, 0); // the chevron's ink where the header's text starts
+    b->setFocusable(false);
+    b->setVisible(false);
+    return b;
 }
 
 void GlyphButton::setIcon(gfx::Icon icon) {

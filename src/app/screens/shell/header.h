@@ -42,6 +42,8 @@ public:
     ui::Clickable *huddle() const { return _huddle; }
     ui::Clickable *star() const;
     ui::Clickable *search() const { return _search; }
+    // The phone layout's Back, before the avatar (Shell shows and routes it).
+    ui::Clickable *backButton() const { return _back; }
     bool           starred() const;
     int            avatarPresence() const; // tests: a DM's Avatar::Presence, else -1
 
@@ -58,6 +60,7 @@ private:
     HeaderAvatar                   *_avatar = nullptr;
     ui::Label                      *_title = nullptr, *_count = nullptr;
     ui::Clickable                  *_members = nullptr, *_huddle = nullptr, *_search = nullptr;
+    ui::Clickable                  *_back = nullptr;
     StarButton                     *_star = nullptr;
     model::ConvRef                  _conv = model::kNoConv;
     std::unordered_set<std::string> _membersAsked; // group DMs whose members were asked for

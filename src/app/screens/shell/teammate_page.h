@@ -54,6 +54,8 @@ public:
     std::vector<ui::MenuItem> folderMenuItems(std::vector<std::string> *paths) const;
     BrowseList               &list() { return *_list; }
     ui::Label                &folderLabel() { return *_folderLabel; }
+    // The phone layout's Back, before the avatar (Shell shows and routes it).
+    ui::Clickable            *backButton() const { return _back; }
 
     void paint(gfx::Painter &p) override;
     void visibilityChanged(bool on) override;
@@ -71,6 +73,7 @@ private:
     std::function<void()>     _saveSettings;
     model::Backend::AgentRole _mate;
     std::string               _folder, _blocker;
+    ui::Clickable            *_back        = nullptr;
     Avatar                   *_avatar      = nullptr;
     ui::Label                *_name        = nullptr;
     ui::Label                *_description = nullptr;

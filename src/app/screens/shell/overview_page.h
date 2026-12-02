@@ -49,6 +49,8 @@ public:
     virtual void clear() = 0;
 
     const std::string &statusText() const { return _statusText; }
+    // The phone layout's Back, before the title (Shell shows and routes it).
+    ui::Clickable     *backButton() const { return _back; }
 
     void paint(gfx::Painter &p) override; // one grey surface; the cards are white
 
@@ -64,6 +66,7 @@ protected:
 
     screens::Context    &_ctx;
     Avatars             &_avatars;
+    ui::Clickable       *_back   = nullptr;
     ui::View            *_rule   = nullptr; // the hairline under the title
     ui::ScrollView      *_scroll = nullptr;
     ui::Label           *_status = nullptr;

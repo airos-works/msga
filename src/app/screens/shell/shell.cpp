@@ -514,8 +514,11 @@ public:
         p.fillRect({0, 0, width() - pad.r, height() - pad.b}, color(C::Surface));
     }
     void layout() override {
-        const bool edge =
-            window() && (window()->native().isMaximized() || window()->native().isFullscreen());
+        // Against the screen's edges (the touch presentation fills the
+        // work area too): no frame.
+        const bool edge = window() && (window()->native().isMaximized() ||
+                                       window()->native().isFullscreen() ||
+                                       window()->native().mobileView());
         const float want = edge ? 0 : 4;
         if (currentStyle().pad.r != want || currentStyle().pad.b != want) {
             style().pad.r = want;
@@ -806,8 +809,15 @@ Shell::Shell(screens::Context &ctx, Window &win, Settings &settings, std::string
 #endif
     auto *body = screen->add<View>();
     body->style().row().flex(1);
-    buildRail(body);
-    _sidebar = body->add<Sidebar>(ctx, _avatars);
+    // The rail and the list, then the conversation (or the signed-out
+    // page): a phone shows one half at a time (applyLayout).
+    _navColumn = body->add<View>();
+    _navColumn->style().row().noShrink();
+    _content = body->add<View>();
+    _content->style().row().flex(1);
+    _content->style().minW = 360;
+    buildRail(_navColumn);
+    _sidebar = _navColumn->add<Sidebar>(ctx, _avatars);
     _sidebar->style().width(kListW).noShrink();
     // The visit stamps come back from the settings and go there again 1.5 s
     // after the last change (coalesced).
@@ -825,11 +835,11 @@ Shell::Shell(screens::Context &ctx, Window &win, Settings &settings, std::string
         storeSorts();
         saveSettingsSoon();
     };
-    _listHandle = body->add<ListHandle>(*_sidebar);
-    buildMain(body);
+    _listHandle = _navColumn->add<ListHandle>(*_sidebar);
+    buildMain(_content);
     // With no workspace signed in (setSignedIn(false)) this takes the
     // sidebar's and the main pane's place.
-    _signedOut = body->add<InsetPane>();
+    _signedOut = _content->add<InsetPane>();
     _signedOut->style().flex(1);
     auto *page = _signedOut->add<SignedOutPage>();
     page->style().flex(1);
@@ -985,6 +995,8 @@ Shell::Shell(screens::Context &ctx, Window &win, Settings &settings, std::string
     applySettings(); // creates the tray icon too
     // The saved size was measured on whatever monitor was attached last time.
     fitToScreen();
+    wireMobile();
+    applyLayout(); // a window that starts in the touch presentation
 }
 
 // Coalesced: an emoji pick, a toggle or a dialog's changes are one write a
@@ -1244,6 +1256,9 @@ void Shell::buildTitleBar(View *parent) {
         if (e.type == plat::EventType::StateChanged) {
             updateTitleButtons();
             syncWindowVisible(); // minimised or back
+            applyLayout();       // the touch presentation came or went
+        } else if (e.type == plat::EventType::Resized) {
+            applyLayout(); // a phone's width, a tablet's
         } else if (e.type == plat::EventType::FocusIn || e.type == plat::EventType::FocusOut)
             updateReading();
         // Dragged onto another monitor: re-fit.
@@ -1328,17 +1343,20 @@ void Shell::buildMain(View *parent) {
     _mainPane->style().flex(1);
     _mainPane->style().minW = 360;
 
+    // The conversation's chrome: what a thread shown in its place hides.
+    _chatTop = _mainPane->add<View>();
+    _chatTop->style().noShrink();
 #ifdef __APPLE__
     // The header is the unified title bar's.
     _header = _titleBar->add<ConvHeader>(_ctx, _avatars);
 #else
-    _header = _mainPane->add<ConvHeader>(_ctx, _avatars);
+    _header = _chatTop->add<ConvHeader>(_ctx, _avatars);
 #endif
     _header->onSearch     = [this] { openSearch(); };
-    _tabs                 = _mainPane->add<ConvTabs>();
+    _tabs                 = _chatTop->add<ConvTabs>();
     _tabs->onSelect       = [this](int tab) { showCanvas(tab == 1); };
     // The huddle banner: under the tabs, over the messages.
-    _huddleBanner         = _mainPane->add<HuddleBanner>();
+    _huddleBanner         = _chatTop->add<HuddleBanner>();
     _huddleBanner->onJoin = [this] {
         if (_current != kNoConv && _ctx.openUrl)
             _ctx.openUrl(huddleJoinUrl(_ctx.store, _current));
@@ -1389,6 +1407,7 @@ void Shell::buildMain(View *parent) {
     body->style().row().flex(1);
     // The message area, with the search overlay over all of it.
     auto *areaHost = body->add<View>();
+    _areaHost      = areaHost;
     areaHost->style().stack().flex(1);
     areaHost->style().minW = 360;
     auto *area             = areaHost->add<View>();
@@ -1425,7 +1444,7 @@ void Shell::buildMain(View *parent) {
     _search->onResult = [this](ConvRef conv, Ts ts) { jumpToMessage(conv, ts, 0); };
     _search->onHidden = [this] {
         if (_current != kNoConv)
-            _composer->edit().focus();
+            focusComposer(*_composer);
     };
 
     _splitter = body->add<Splitter>([this](float dx) {
@@ -1456,6 +1475,7 @@ void Shell::setSignedIn(bool on) {
     _signedOut->setVisible(!on);
     // A workspace opening with nothing loaded yet: the waiting state.
     setWaiting(on && _ctx.store().conversationCount() == 0);
+    applyLayout();
 }
 
 void Shell::setLive(bool on) {
@@ -1492,6 +1512,7 @@ void Shell::setWaiting(bool on) {
 #ifdef MSGA_HAVE_MESSAGES
     static_cast<screens::MessageList *>(_messages)->setWaiting(on);
 #endif
+    applyLayout();
 }
 
 void Shell::addWorkspace(PointF anchor) {
@@ -1683,7 +1704,11 @@ void Shell::open(ConvRef conv) {
     if (c.latest && c.latest > c.lastRead)
         _ctx.backend.markRead(conv, c.latest);
 #endif
-    _composer->edit().focus();
+    // A phone shows the conversation (its thread, when openThread goes on
+    // to show one).
+    _phoneView = PhoneView::Chat;
+    applyLayout();
+    focusComposer(*_composer);
 }
 
 void Shell::leaveWorkspace() {
@@ -1724,6 +1749,8 @@ void Shell::leaveWorkspace() {
     _huddleBanner->setVisible(false);
     _messages->setVisible(false);
     _welcome->setVisible(true);
+    _phoneView = PhoneView::List; // nothing open: a phone shows the list
+    applyLayout();
 }
 
 void Shell::purgeHistory(const std::string &key) {
@@ -1800,6 +1827,13 @@ bool Shell::navInput(const plat::Event &e) {
         return false;
     case A::Back:
     case A::Forward:
+        // A phone's swipe back leaves the thread or the conversation, as
+        // its Back button does.
+        if (act == A::Back && _layout == Layout::Phone && _phoneView != PhoneView::List) {
+            if (mobileBack())
+                _swipeBadge->flash(true);
+            return true;
+        }
         if (navigateHistory(act == A::Back))
             _swipeBadge->flash(act == A::Back);
         [[fallthrough]];
@@ -1876,6 +1910,8 @@ void Shell::openThread(ConvRef conv, Ts root) {
     }
     _thread->setVisible(true);
     _splitter->setVisible(true);
+    _phoneView = PhoneView::Thread;
+    applyLayout(); // beside the conversation, or in its place
     _ctx.backend.loadThread(conv, root, nullptr);
     _ctx.backend.setActiveConversation(conv, root);
     // The focus stays where it was (the reply bar that opened it).
@@ -1890,8 +1926,11 @@ void Shell::closeThread() {
     static_cast<screens::MessageList *>(_messages)->setOpenThreadRoot(0);
 #endif
     _splitter->setVisible(false);
+    if (_phoneView == PhoneView::Thread)
+        _phoneView = PhoneView::Chat;
+    applyLayout();
     _ctx.backend.setActiveConversation(_current, 0);
-    _composer->edit().focus();
+    focusComposer(*_composer);
 }
 
 void Shell::setupComposer(Composer &c) {
@@ -1981,6 +2020,8 @@ void Shell::showPage(Page p) {
     _sidebar->selectNav(p);
     page->setVisible(true);
     page->open();
+    _phoneView = PhoneView::Chat;
+    applyLayout();
 }
 
 void Shell::leaveConversationChrome(bool keepComposer) {
@@ -2066,6 +2107,10 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
 
 bool Shell::threadOpen() const {
     return _thread && _thread->visible();
+}
+
+View *Shell::threadArea() const {
+    return _thread;
 }
 
 ui::View *Shell::threadPanel() const {
@@ -2268,8 +2313,9 @@ void Shell::resetWindowGeometry() {
 
 void Shell::fitToScreen() {
     plat::Window &w = _win.native();
-    // Maximised and fullscreen geometry is the window system's business.
-    if (w.isMaximized() || w.isFullscreen())
+    // Maximised and fullscreen geometry is the window system's business, and
+    // so is the touch presentation's.
+    if (w.isMaximized() || w.isFullscreen() || w.mobileView())
         return;
     const std::vector<plat::Monitor> ms = _ctx.app.platform().monitors();
     const plat::Monitor             *m  = monitorFor(w, ms);
@@ -2323,7 +2369,9 @@ bool Shell::hideWindow() {
 }
 
 bool Shell::reading() const {
-    return _win.isActive() && !_hidden;
+    // On a phone the conversation may be behind the list or its thread.
+    const bool onScreen = _layout != Layout::Phone ? !_threadOver : _phoneView == PhoneView::Chat;
+    return _win.isActive() && !_hidden && onScreen;
 }
 
 // In the background the open chat
@@ -3299,9 +3347,11 @@ void Shell::saveState() {
     storeVisited();
     if (_thread)
         _thread->composer->stashNow();
-    plat::Window &nat   = _win.native();
-    _settings.maximized = nat.isMaximized();
-    if (!_settings.maximized && !nat.isFullscreen()) {
+    plat::Window &nat = _win.native();
+    // The touch presentation's frame is the OS's: the desktop's is kept.
+    if (!nat.mobileView())
+        _settings.maximized = nat.isMaximized();
+    if (!nat.mobileView() && !_settings.maximized && !nat.isFullscreen()) {
         const plat::Size s = nat.size();
         _settings.width    = s.w;
         _settings.height   = s.h;

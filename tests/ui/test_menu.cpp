@@ -171,6 +171,10 @@ TEST("hit: long press asks for a context menu and cancels the click; moving does
     auto *t = w.root().add<MenuTarget>();
     t->style().alignSelf(ui::Align::Start);
     w.frame();
+    // Past the double-click time: the last case's click doesn't make this
+    // press a second one (held, that selects).
+    for (int i = 0; i < 45; ++i)
+        app().pump(10);
     w.move(20, 20);
     w.press();
     CHECK(w.until([&] { return t->menus == 1; }));
@@ -192,6 +196,20 @@ TEST("hit: long press asks for a context menu and cancels the click; moving does
     // A quick click still clicks.
     w.click(20, 20);
     CHECK(t->clicks == 2 && t->menus == 1);
+    // A double click held selects words (air/OS Mobile's long press is
+    // one): no menu.
+    plat::Event e;
+    e.window = &w.native();
+    e.pos    = {20, 20};
+    e.type   = plat::EventType::PointerDown;
+    e.clicks = 2;
+    w.w->handle(e);
+    for (int i = 0; i < 80; ++i)
+        app().pump(10);
+    CHECK(t->menus == 1);
+    e.type = plat::EventType::PointerUp;
+    w.w->handle(e);
+    w.frame();
 }
 
 TEST("hit: the Menu key and Shift+F10 open the focused view's context menu") {

@@ -875,20 +875,21 @@ public:
         style().row().height(36).padding(6, 0, 6, 0).spacing(6).items(Align::Center);
         Context     &ctx = list.ctx();
         const Store &st  = ctx.store;
-        auto        *avs = add<ui::View>();
-        avs->style().row().spacing(3).margins(0, 0, 2, 0);
+        _avatars = add<ui::View>();
+        _avatars->style().row().spacing(3).margins(0, 0, 2, 0).noShrink();
         for (size_t i = 0; i < m.replyUsers.size() && i < 5; ++i)
-            avs->add<CachedImage>(
+            _avatars->add<CachedImage>(
                    ctx.images, st.user(m.replyUsers[i]).avatar, ImageCache::Shape::Rounded, 5
             )
                 ->style()
                 .size(kThreadAv, kThreadAv);
-        add<ui::Label>(
+        _count = add<ui::Label>(
             m.replyCount == 1 ? std::string(tr("1 reply"))
                               : arg(tr("%1 replies"), str::number(m.replyCount)),
             Font::SmallBold,
             C::ReplyLink
         );
+        _count->style().noShrink();
         _sub = add<ui::Label>("", Font::Small, C::TextMuted);
         _sub->setMaxLines(1);
         _sub->style().shrink = 1;
@@ -903,9 +904,14 @@ public:
     }
     ui::SizeF measureContent(float aw, float ah) override {
         // The bar is half the text column (the spacer makes the flex
-        // measure take all of it); the "Last reply" text shrinks first.
+        // measure take all of it); the "Last reply" text shrinks first. A
+        // phone's column is narrow: never less than the faces and the count.
         const ui::SizeF s = measureFlex(aw, ah);
-        return {aw < ui::kInf ? std::floor(aw / 2) : s.w, s.h};
+        if (aw >= ui::kInf)
+            return s;
+        const float least = _avatars->measure(ui::kInf, ah).w + _avatars->currentStyle().margin.r
+                          + currentStyle().gap + _count->measure(ui::kInf, ah).w;
+        return {std::min(aw, std::max(std::floor(aw / 2), least)), s.h};
     }
     bool onEvent(ui::Event &e) override {
         if (e.type == ui::EventType::PointerEnter || e.type == ui::EventType::PointerLeave) {
@@ -936,7 +942,8 @@ private:
     MessageList &_list;
     Ts           _ts;
     std::string  _last;
-    ui::Label   *_sub = nullptr, *_glyph = nullptr;
+    ui::View    *_avatars = nullptr;
+    ui::Label   *_count = nullptr, *_sub = nullptr, *_glyph = nullptr;
     bool         _hover = false;
 };
 

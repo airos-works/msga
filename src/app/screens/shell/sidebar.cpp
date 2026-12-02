@@ -37,8 +37,11 @@ namespace {
 constexpr float kRowHBase = 30, kTopPad = 6, kPill = 8, kPadH = 12, kContentX = 32;
 constexpr int   kAvatarPx = 40; // 20 logical, sharp at 2x
 
+float gTouchTarget = 0; // Sidebar::setTouchRows (there is one list)
+
 float rowH() {
-    return std::round(kRowHBase * (app() ? app()->userTextScale() : 1.f));
+    const float base = std::round(kRowHBase * (app() ? app()->userTextScale() : 1.f));
+    return gTouchTarget > 0 ? std::round(std::clamp(gTouchTarget, base, 2 * base)) : base;
 }
 
 // A row's label and icon: the selected pill's ink, bright, or dim.
@@ -734,7 +737,8 @@ public:
 // ── Sidebar ─────────────────────────────────────────────────────────────────
 
 Sidebar::Sidebar(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _avatars(avatars) {
-    _scroll = add<ScrollView>();
+    gTouchTarget = 0; // a list starts with the desktop's rows (setTouchRows)
+    _scroll      = add<ScrollView>();
     // A click focuses the list, and then its keys scroll it (they never change the selection). Tab
     // already stops on each row here, so the list itself is click-focus only.
     _scroll->setClickFocus(true);
@@ -887,6 +891,17 @@ bool Sidebar::relevant(ConvRef ref) const {
     if (activity)
         return tsSecs(activity) >= cutoff;
     return !c.isDirect();
+}
+
+void Sidebar::setTouchRows(float target) {
+    if (target == gTouchTarget)
+        return;
+    gTouchTarget = target;
+    rebuild();
+}
+
+float Sidebar::rowHeight() const {
+    return rowH();
 }
 
 void Sidebar::rebuild() {

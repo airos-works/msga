@@ -248,6 +248,28 @@ public:
     ProfileCards               &profiles() { return *_profiles; }
     // The arrow badge a swipe that navigated flashes over the chat.
     const SwipeIndicator       &swipeBadge() const { return *_swipeBadge; }
+
+    // ── Phones and tablets (shell_mobile.cpp) ──
+    // The window as everywhere (Desktop), or laid out for the OS's touch
+    // presentation (plat::Window::mobileView(), air/OS Mobile): a Tablet
+    // keeps the rail, the list and the conversation side by side and shows
+    // a thread beside the conversation where there is room, over it where
+    // not; a Phone (narrower than kPhoneMaxW) shows one view at a time —
+    // the list with the rail, the conversation (or an overview page, a
+    // teammate), the thread — each above the list with a Back button, and
+    // a swipe to the right goes back too. The list's rows are tap targets
+    // in both; the window's frame is the OS's.
+    enum class Layout : uint8_t { Desktop, Tablet, Phone };
+    enum class PhoneView : uint8_t { List, Chat, Thread };
+    static constexpr float kPhoneMaxW = 700;
+    Layout                 layout() const { return _layout; }
+    // What the phone layout shows, or would (the last view chosen).
+    PhoneView              phoneView() const { return _phoneView; }
+    // A thread takes the conversation's place (a phone, a narrow tablet).
+    bool                   threadOverChat() const { return _threadOver; }
+    // Back one view: the thread to its conversation, the conversation (or
+    // page) to the list; false where there is nowhere to go back to.
+    bool                   mobileBack();
     // Window-chrome hit test for Decorations::Custom (logical window coords).
     plat::HitArea               hitTest(plat::Point p) const;
     // Everything worth saving happens on close: geometry + stashed drafts,
@@ -299,6 +321,14 @@ private:
     void        buildTitleBar(ui::View *parent);
     void        buildRail(ui::View *parent);
     void        buildMain(ui::View *parent);
+    // Phones and tablets (shell_mobile.cpp): the layout for the window's
+    // presentation and size, after anything that changes what shows; the
+    // Back buttons' wiring.
+    void        applyLayout();
+    void        wireMobile();
+    bool        hasContent() const; // a conversation, overview page or teammate open
+    ui::View   *threadArea() const;  // _thread (its class is shell.cpp's)
+    void        focusComposer(Composer &c); // not with the on-screen keyboard
     void        addWorkspace(ui::PointF anchor);
     void        togglePin();  // "Pin window on top"
     void        syncChrome(); // the OS-drawn chrome follows the app theme
@@ -448,6 +478,15 @@ private:
     HuddleBanner  *_huddleBanner            = nullptr;
     TypingIndicator              *_typing   = nullptr;
     ui::View                     *_messages = nullptr, *_mainPane = nullptr;
+    // The body's two halves (the rail and list; the conversation or the
+    // signed-out page), the conversation's chrome over the messages and the
+    // message area: what the phone and tablet layouts show and hide.
+    ui::View                     *_navColumn = nullptr, *_content = nullptr;
+    ui::View                     *_chatTop = nullptr, *_areaHost = nullptr;
+    Layout                        _layout     = Layout::Desktop;
+    PhoneView                     _phoneView  = PhoneView::List;
+    bool                          _threadOver = false;
+    float                         _desktopListW = 0, _desktopThreadW = 0; // kept while mobile
     CanvasPage                   *_canvas   = nullptr;
     ui::View                     *_welcome  = nullptr; // the shortcuts panel (no conversation open)
     ui::View                     *_splitter = nullptr;

@@ -307,6 +307,7 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     style().row().height(48).padding(16, 0, 8, 0).spacing(8).items(Align::Center).noShrink();
     View *heading = this, *actions = this;
 #endif
+    _back   = addBackButton(heading);
     _avatar = heading->add<HeaderAvatar>();
     _avatar->setVisible(false);
     _avatar->onClick = [this] {

@@ -218,9 +218,10 @@ bool ScrollArea::onEvent(Event &e) {
             return true;
         }
         case plat::ScrollPhase::End:
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__HAIKU__)
             // Wayland (and Windows precision touchpads with phases) leave the
-            // coast to us; macOS follows with Momentum events of its own.
+            // coast to us; macOS follows with Momentum events of its own, and
+            // air/OS's touch screens glide on with more Updates before the End.
             if (now - _lastPrecise < 80 && std::abs(_velocity) > kMinFling &&
                 !app()->reducedMotion()) {
                 _anim     = Anim::Fling;

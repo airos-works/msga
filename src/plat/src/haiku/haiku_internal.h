@@ -50,6 +50,10 @@ enum : uint32 {
     kMsgPlatAppQuit   = 'plQt',
 };
 
+// What a StateChanged a window thread posts is about, in its `id`: the
+// Mobile Kit's presentation (PlatBWindow::mobile) came or went.
+inline constexpr uint64_t kStateMobileView = 1;
+
 // Device pixels per logical pixel: air/OS's display layout "render scale"
 // (the largest of the enabled displays), 1 on a Haiku without it.
 double deviceScale();
@@ -90,6 +94,16 @@ public:
     // Set on the App thread under the window's lock.
     bool      maximized = false;
     BRect     restoreFrame;
+
+    // air/OS Mobile (the Mobile Kit, WindowDesc::mobileView): the shell
+    // shows the window borderless between its panels, at the frame it
+    // chooses. Under the window's lock: the window thread switches it
+    // (setMobile); the App thread keeps what the desktop gets back, the
+    // size limit the app asked for (BWindow's, one less) and "on top".
+    void  setMobile(bool on);
+    bool  mobileCapable = false, mobile = false;
+    float desktopMinW = 0, desktopMinH = 0;
+    bool  above = false;
 
 private:
     void post(Event e);
@@ -171,6 +185,8 @@ public:
     std::optional<Point> position() const override { return _pos; }
     bool                 setPosition(Point logical) override;
     uint64_t             monitor() const override { return 1; }
+    bool                 mobileView() const override { return _mobile; }
+    float                touchTarget() const override;
     void                 setCursor(Cursor c) override;
     void setHitTest(std::function<HitArea(Point)> fn) override { _hitTest = std::move(fn); }
     // Always the native window tab: air/OS draws the title bar.
@@ -202,6 +218,7 @@ private:
     bool                           _visible = false, _shown = false;
     bool                           _maximized = false, _fullscreen = false, _minimized = false;
     bool                           _active = false, _above = false;
+    bool                           _mobile = false; // PlatBWindow::mobile, as last told
     bool                           _framePending = false, _painting = false;
     core::Clock::time_point        _lastFrame{};
     BRect                          _beforeFullscreen;

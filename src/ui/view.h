@@ -532,7 +532,7 @@ public:
 
     // Callbacks. onCloseRequested defaults to App::quit() when unset.
     std::function<void()>                    onCloseRequested;
-    std::function<void(const plat::Event &)> onEvent; // StateChanged, Moved, FocusIn/Out, …
+    std::function<void(const plat::Event &)> onEvent; // StateChanged, Resized, Moved, FocusIn/Out, …
 
     // Diagnostics (tests, perf numbers).
     struct Stats {

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Writes the application resources of the air/OS build (an rdef for rc):
 the signature, single launch (a second launch hands its arguments to the
-running msga), the version from version.cmake and the vector icon
-(resources/haiku/msga.hvif, made from gfx/icon.svg by svg2hvif.py).
+running msga), the version from version.cmake, the vector icon
+(resources/haiku/msga.hvif, made from gfx/icon.svg by svg2hvif.py) and the
+Mobile Kit's declaration (MOBV: the window has a phone and tablet view, so
+air/OS Mobile's launcher lists MSGA and its shell adopts the window).
 
     python3 tools/haiku/make-rdef.py OUT.rdef [PACKAGE_REVISION]
 """
@@ -22,6 +24,8 @@ def main():
 resource app_signature "application/x-vnd.airos-msga";
 
 resource app_flags B_SINGLE_LAUNCH;
+
+resource(1, "Mobile Kit") #'MOBV' $"01";
 
 resource app_version {
 	major  = %(v)d,

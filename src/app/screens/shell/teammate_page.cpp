@@ -6,6 +6,7 @@
 #include "base/i18n.h"
 #include "base/str.h"
 #include "base/time.h"
+#include "screens/shell/nav_chrome.h"
 #include "screens/shell/recent_folders.h"
 #include "screens/shell/shell_text.h"
 
@@ -38,6 +39,8 @@ TeammatePage::TeammatePage(
     // ── Who it is ──
     auto *header = add<View>();
     header->style().row().spacing(16).padding(24, 24, 24, 16);
+    _back = addBackButton(header);
+    _back->style().alignSelf(Align::Center);
     _avatar = header->add<Avatar>();
     _avatar->style().size(kAvatar, kAvatar).noShrink().alignSelf(Align::Start);
     _avatar->setRadius(kAvatarRadius);

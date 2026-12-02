@@ -59,6 +59,13 @@ public:
         return false;
     }
 
+    // The OS's touch presentation coming (`on`: the window resized to
+    // `area`, Window::mobileView() true, touchTarget() = `target`) or going
+    // (back to its size before), as air/OS Mobile does it.
+    virtual bool setMobileView(Window &w, bool on, Size area = {}, float target = 0) {
+        return false;
+    }
+
     // Launcher/taskbar/Dock badge as the OS shows it; -1 if unreadable.
     virtual int  badgeCount() { return -1; }
     // Whether the window is currently flagged as wanting attention.

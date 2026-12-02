@@ -5,14 +5,17 @@ This fork (`airos-works/msga`, branch `airos`) runs msga natively on
 on x86_64 and ARM64. air/OS images carry it in Deskbar's **Office** folder;
 it is also a package (`msga`) in the air/OS package pool.
 
-Everything above the platform layer is upstream's code, unchanged: the same
-Slack (and Claude Code) client, toolkit and renderer. What is air/OS's own is
-below it, and wherever the system has a service, msga uses it.
+Everything above the platform layer is upstream's code: the same Slack (and
+Claude Code) client, toolkit and renderer, with one addition of this fork's,
+the phone and tablet layouts air/OS Mobile shows (below). What is air/OS's own
+is below the platform layer, and wherever the system has a service, msga uses
+it.
 
 ## What uses the Be API
 
 | Area | air/OS | Code |
 |---|---|---|
+| Phones and tablets | The Mobile Kit: the executable declares a mobile view (`MOBV`), and the main window registers with MobileShell before it is shown (`PrepareWindow`) and follows `B_MOBILE_VIEW_CHANGED`. While mobile the window has no size limit and a normal feel, MSGA saves no geometry, a finger's scrolling comes in pixels with its phases (the touch filter's own glide, no second one), the canvas is input-method aware only while a text field has the focus (so the on-screen keyboard comes and goes with it) and the sidebar's rows are the kit's `TargetSize()` | `haiku_window.cpp`, `src/app/screens/shell/shell_mobile.cpp` |
 | Windows and drawing | `BWindow` with one `BView`; the toolkit paints straight into a `B_RGB32` `BBitmap` (no copy), which the view draws. On air/OS's scaled desktops (the display layout's render scale) the bitmap is in device pixels, so text stays sharp. | `src/plat/src/haiku/haiku_window.cpp` |
 | Input | Key codes by position with the keymap's characters for letters and punctuation, input methods (`B_INPUT_METHOD_EVENT`), wheel, buttons 1–5, modifier keys. Command (the Alt key by default) is the shortcut key, as on macOS; the shortcut labels name the key the Keymap preferences assign to it. | same |
 | Event loop | The App thread runs msga's POSIX loop (the network layer's sockets plug in); the `BApplication` loops on a thread of its own and every window thread posts its events over. No thread ever waits for the App thread. | `src/plat/src/haiku/haiku_app.cpp` |
@@ -40,6 +43,34 @@ app for air/OS).
 
 FreeType and HarfBuzz are built in (as on macOS and Windows): the ARM64 SDK
 has no HarfBuzz.
+
+## Phones and tablets
+
+In air/OS Mobile (MobileShell, started from the desktop or on a folded
+convertible) MSGA's window is borderless between the shell's panels and the
+shell is laid out for touch (`Shell::Layout`):
+
+- **Phone** (narrower than 700 px): one view at a time. The list (with the
+  workspace rail) opens a conversation, an overview page (Activity, Threads,
+  Saved, Scheduled) or a teammate full screen, with a Back chevron in its
+  header; a thread opens over the conversation and its close goes back. A
+  swipe to the right goes back as well. A conversation behind the list is not
+  being read, so its new messages count as unread.
+- **Tablet**: the rail, the list and the conversation side by side, as on the
+  desktop; a thread beside the conversation where both have room (landscape),
+  in its place where not (portrait).
+
+In both the composer waits for a tap (no keyboard on every open). A long
+press is air/OS's: it selects words and offers Cut, Copy and Paste (MSGA's
+own press-and-hold menu leaves a held double click alone); a message's
+actions are on the bar a tap shows over it. Everything is the same shell in other sizes:
+quitting MobileShell gives the desktop window back with its frame, list and
+thread widths and whatever is open. `tests/app/screens/shell/test_mobile.cpp`
+drives the layouts through the headless backend's `setMobileView` hook.
+
+`src/plat/src/haiku/compat/MobileKit.h` is a copy of air/OS's header (version
+3) for SDKs without it, such as Haiku R1/beta6's; the SDK's own is used where
+it has one.
 
 ## Building
 

@@ -66,8 +66,12 @@ public:
     std::optional<Point> position() const override { return _pos; }
     bool                 setPosition(Point p) override;
     uint64_t             monitor() const override;
+    bool                 mobileView() const override { return _mobile; }
+    float                touchTarget() const override { return _mobile ? _target : 0; }
 
     void setScale(double s);
+    // TestHooks::setMobileView: the OS's frame while on, the desktop's after.
+    void setMobile(bool on, Size area, float target);
     void emit(Event e);
 
     HeadlessApp                  *app;
@@ -88,8 +92,11 @@ public:
 
 private:
     Size        _size, _min;
+    Size        _desktopSize; // while mobile: the size the desktop gets back
     Point       _pos;
     double      _scale     = 1.0;
+    bool        _mobile    = false;
+    float       _target    = 0;
     bool        _maximized = false, _fullscreen = false, _active = false, _above = false;
     bool        _minimized = false;
     Decorations _decorations;
@@ -442,6 +449,10 @@ public:
         );
         return true;
     }
+    bool setMobileView(Window &win, bool on, Size area, float target) override {
+        static_cast<HeadlessWindow &>(win).setMobile(on, area, target);
+        return true;
+    }
     bool injectPhasedScroll(Window &win, double dx, double dy, ScrollPhase phase) override {
         static_cast<HeadlessWindow &>(win).emit(
             {.type    = EventType::Scroll,
@@ -671,6 +682,10 @@ void HeadlessWindow::emit(Event e) {
 void HeadlessWindow::setSize(Size s) {
     s.w = std::max(s.w, _min.w);
     s.h = std::max(s.h, _min.h);
+    if (_mobile) { // the OS's frame until the desktop is back
+        _desktopSize = s;
+        return;
+    }
     if (s.w == _size.w && s.h == _size.h)
         return;
     _size = s;
@@ -684,7 +699,32 @@ void HeadlessWindow::setScale(double s) {
     requestFrame();
 }
 
+void HeadlessWindow::setMobile(bool on, Size area, float target) {
+    _target = target;
+    if (on == _mobile) {
+        // Still on: the OS's frame changed (the keyboard, a rotation).
+        if (on && (area.w != _size.w || area.h != _size.h)) {
+            _size = area;
+            emit({.type = EventType::Resized});
+            requestFrame();
+        }
+        return;
+    }
+    _mobile = on;
+    if (on) {
+        _desktopSize = _size;
+        _size        = area;
+    } else {
+        _size = _desktopSize;
+    }
+    emit({.type = EventType::StateChanged});
+    emit({.type = EventType::Resized});
+    requestFrame();
+}
+
 bool HeadlessWindow::setPosition(Point p) {
+    if (_mobile)
+        return false;
     _pos = p;
     emit({.type = EventType::Moved});
     return true;

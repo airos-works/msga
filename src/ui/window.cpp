@@ -547,8 +547,10 @@ void Window::pointerDown(const plat::Event &pe) {
     e.clicks    = pe.clicks;
     e.mods      = pe.mods;
     e.raw       = &pe;
-    if (pe.button == plat::Button::Left) {
+    if (pe.button == plat::Button::Left && pe.clicks < 2) {
         // Held still, a press becomes a context menu (touch screens, pens).
+        // Not a double click held, which selects word by word (as air/OS
+        // Mobile's long press does, offering its own Cut, Copy and Paste).
         if (_longPressTimer)
             app()->cancelTimer(_longPressTimer);
         _pressPos       = _pointer;
@@ -772,6 +774,8 @@ void Window::handle(const plat::Event &e) {
         break;
     case T::Resized:
         resized();
+        if (onEvent)
+            onEvent(e); // the app's own layout choices (a phone's, a tablet's)
         break;
     case T::Frame:
         onFrame(_frameRequested);

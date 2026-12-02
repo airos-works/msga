@@ -122,6 +122,11 @@ public:
     static std::string    sectionKey(int kind, const std::string &id);
 
     void                        rebuild();                   // from the Store (roster changed)
+    // Rows for fingers (the phone and tablet layouts): at least `target` px
+    // tall (the OS's tap target), up to twice the usual height; 0 = the
+    // desktop's. Rebuilds the rows when it changes.
+    void                        setTouchRows(float target);
+    float                       rowHeight() const; // tests
     void                        select(model::ConvRef conv); // highlight only (kNoConv clears)
     model::ConvRef              selected() const { return _selected; }
     // Conversations in on-screen order (the quick switcher's empty query).

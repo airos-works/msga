@@ -1,5 +1,6 @@
 #include "screens/shell/overview_page.h"
 
+#include "screens/shell/nav_chrome.h"
 #include "screens/shell/shell_text.h"
 
 using namespace ui;
@@ -50,6 +51,8 @@ OverviewPage::OverviewPage(screens::Context &ctx, Avatars &avatars, std::string 
     // The thread panel's header: 48 px, the title bold; a hairline under it.
     auto *header = add<View>();
     header->style().row().height(48).padding(16, 0, 8, 0).items(Align::Center).noShrink();
+    header->style().gap = 8;
+    _back = addBackButton(header);
     header->add<Label>(std::move(title), Font::Title)->style().flex(1);
     _rule   = add<Separator>(false, C::FormDivider);
     _scroll = add<ScrollView>();

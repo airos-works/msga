@@ -167,7 +167,9 @@ void Shell::openTeammate(const std::string &role) {
                     _composer->edit().insertHtml(d.html);
                 _composer->addAttachments(d.files);
             }
-    _composer->edit().focus();
+    _phoneView = PhoneView::Chat;
+    applyLayout();
+    focusComposer(*_composer);
 }
 
 // Leaving the page (a conversation opens, the workspace goes): what was typed

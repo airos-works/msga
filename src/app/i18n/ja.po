@@ -2505,7 +2505,7 @@ msgstr "招待されたメンバーのみ閲覧・参加できます"
 msgid "Step 2 of 2"
 msgstr "ステップ 2/2"
 
-#: src/app/screens/shell/channel_dialogs.cpp
+#: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/nav_chrome.cpp
 msgid "Back"
 msgstr "戻る"
 
@@ -3640,7 +3640,7 @@ msgstr "「d」クッキーの値を貼り付けてください。"
 msgid "Enter your workspace address (e.g. myteam.slack.com)."
 msgstr "ワークスペースのアドレスを入力してください（例: myteam.slack.com）。"
 
-#: src/app/screens/shell/signin_dialogs.cpp
+#: src/app/screens/shell/signin_dialogs.cpp src/app/slack/browser_login_haiku.cpp
 msgid "Verifying your session…"
 msgstr "セッションを確認しています…"
 
@@ -3898,7 +3898,7 @@ msgstr "文字起こし中…"
 msgid "Cleaning up…"
 msgstr "整えています…"
 
-#: src/app/slack/browser_login.cpp
+#: src/app/slack/browser_login.cpp src/app/slack/browser_login_haiku.cpp
 msgid "Opening %1…"
 msgstr "%1 を開いています…"
 
@@ -3910,9 +3910,17 @@ msgstr "ブラウザウィンドウでSlackにサインインしてください 
 msgid "Signed in — finishing up in msga. You can close this."
 msgstr "サインインしました — msgaで処理を完了しています。このウィンドウは閉じてかまいません。"
 
-#: src/app/slack/browser_login.cpp
+#: src/app/slack/browser_login.cpp src/app/slack/browser_login_haiku.cpp
 msgid "Signed in — looking up your workspaces…"
 msgstr "サインインしました — ワークスペースを検索しています…"
+
+#: src/app/slack/browser_login_haiku.cpp
+msgid "Sign in to Slack in the browser window…"
+msgstr "ブラウザウィンドウでSlackにサインインしてください…"
+
+#: src/app/slack/browser_login_haiku.cpp
+msgid "Waiting for you to finish signing in to Slack in the Summit window…"
+msgstr "SummitウィンドウでSlackへのサインインが完了するのを待っています…"
 
 #: src/app/slack/oauth.cpp
 msgid ""

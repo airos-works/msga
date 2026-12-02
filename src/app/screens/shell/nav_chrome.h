@@ -52,4 +52,9 @@ private:
     ui::C    _tint;
 };
 
+// The phone layout's Back (Shell::Layout::Phone): a chevron at the start of
+// a page's header row, `parent`'s next child. Hidden until the shell shows
+// it; the shell routes its click.
+GlyphButton *addBackButton(ui::View *parent);
+
 } // namespace shell

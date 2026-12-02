@@ -286,7 +286,8 @@ enum class EventType : uint8_t {
     Frame,          // paint now (after requestFrame(), exposure, resize)
     FocusIn,
     FocusOut,
-    StateChanged, // maximised / minimised / fullscreen / active / hasSystemDecorations() changed
+    StateChanged, // maximised / minimised / fullscreen / active / hasSystemDecorations() /
+                  // mobileView() changed
     PointerEnter,
     PointerLeave,
     PointerMove,
@@ -430,6 +431,10 @@ struct WindowDesc {
     // Initial position, logical virtual-desktop coordinates. Ignored where
     // the OS places windows itself (Wayland); nullopt = OS default placement.
     std::optional<Point> position;
+    // The app's main window, with a layout for phones and tablets as well:
+    // where the OS presents applications for touch (air/OS Mobile, through
+    // its Mobile Kit), the window takes that presentation (mobileView()).
+    bool                 mobileView = false;
 };
 
 struct TextInputState {
@@ -482,6 +487,18 @@ public:
     virtual bool                 setPosition(Point logical) { return false; }
     // Id of the monitor the window is (mostly) on — see App::monitors(); 0 if unknown.
     virtual uint64_t             monitor() const { return 0; }
+
+    // WindowDesc::mobileView windows: true while the OS shows the window in
+    // its touch presentation (air/OS Mobile): borderless, filling the work
+    // area between the system's panels (it shrinks when the on-screen
+    // keyboard comes up), operated with fingers. The app lays out for a
+    // phone or a tablet then. The OS owns the frame meanwhile: setSize,
+    // setPosition, setMinSize, setMaximized and setAlwaysOnTop take effect
+    // when the desktop comes back. StateChanged follows a change.
+    virtual bool  mobileView() const { return false; }
+    // While mobileView(): the OS's smallest comfortable tap target, logical
+    // px (0 otherwise, or where it has no opinion).
+    virtual float touchTarget() const { return 0; }
 
     // Decorations::Custom: the parts the OS still draws (macOS: the traffic
     // lights and the title bar's rim over the content) in their dark or

@@ -22,6 +22,14 @@
 #include <Region.h>
 #include <Screen.h>
 
+// air/OS's Mobile Kit (header-only): the SDK's, or the copy of it for SDKs
+// from before it (Haiku R1/beta6), which run where there is no MobileShell.
+#if __has_include(<MobileKit.h>)
+#include <MobileKit.h>
+#else
+#include "haiku/compat/MobileKit.h"
+#endif
+
 namespace plat::haiku {
 
 namespace {
@@ -225,9 +233,41 @@ void PlatBWindow::MessageReceived(BMessage *msg) {
         break;
     case kMsgPlatSetCursor:
         break;
+    case BMobileKit::B_MOBILE_VIEW_CHANGED:
+        // MobileShell started or quit (or recovered: the same mode again).
+        if (mobileCapable)
+            setMobile(msg->GetBool("mobile", false));
+        break;
+    case BMobileKit::B_MOBILE_WINDOW_QUERY: {
+        // Before the shell fits the window or gives its frame back: the
+        // app's main window, even while pinned on top (floating), not a
+        // palette to leave where it is.
+        BMessage reply(B_REPLY);
+        reply.AddBool("primary", mobileCapable);
+        msg->SendReply(&reply);
+        break;
+    }
     default:
         BWindow::MessageReceived(msg);
     }
+}
+
+void PlatBWindow::setMobile(bool on) {
+    if (on == mobile)
+        return;
+    mobile = on;
+    if (on) {
+        // Whatever frame the shell gives (a phone's, the space left by the
+        // keyboard), and a normal feel, so its home screen can minimise the
+        // window. The desktop gets both back.
+        SetSizeLimits(0, 32768, 0, 32768);
+        if (Feel() != B_NORMAL_WINDOW_FEEL)
+            SetFeel(B_NORMAL_WINDOW_FEEL);
+    } else {
+        SetSizeLimits(desktopMinW, 32768, desktopMinH, 32768);
+        SetFeel(above ? B_FLOATING_ALL_WINDOW_FEEL : B_NORMAL_WINDOW_FEEL);
+    }
+    post({.type = EventType::StateChanged, .id = kStateMobileView});
 }
 
 void PlatBWindow::WindowActivated(bool active) {
@@ -278,7 +318,9 @@ void PlatBWindow::WorkspaceActivated(int32 workspace, bool active) {
 // ── PlatView ────────────────────────────────────────────────────────────────
 
 PlatView::PlatView(HaikuApp *app, uint64_t id, BRect frame)
-    : BView(frame, "canvas", B_FOLLOW_ALL_SIDES, B_WILL_DRAW | B_INPUT_METHOD_AWARE),
+    // B_INPUT_METHOD_AWARE while one of the app's text fields has the focus
+    // (HaikuWindow::setTextInput).
+    : BView(frame, "canvas", B_FOLLOW_ALL_SIDES, B_WILL_DRAW),
       _app(app), _id(id) {
     // No erase before Draw: the canvas covers the view.
     SetViewColor(B_TRANSPARENT_COLOR);
@@ -440,13 +482,33 @@ void PlatView::MouseMoved(BPoint where, uint32 transit, const BMessage *drag) {
 }
 
 void PlatView::wheel(BMessage *msg) {
-    float dx = 0, dy = 0;
-    msg->FindFloat("be:wheel_delta_x", &dx);
-    msg->FindFloat("be:wheel_delta_y", &dy);
     BPoint   where;
     uint32   buttons = 0;
     GetMouse(&where, &buttons, false);
     uint32_t mods = modsFrom(modifiers());
+    // A finger on a touch screen (air/OS Mobile's touch filter, a folded
+    // convertible's): the distance it moved in pixels, with the gesture's
+    // phase, and its glide after a flick as more of it. The pointer stays
+    // where the finger came down, so the view under it scrolls.
+    float px = 0, py = 0;
+    if (msg->FindFloat("be:wheel_pixel_delta_x", &px) == B_OK &&
+        msg->FindFloat("be:wheel_pixel_delta_y", &py) == B_OK) {
+        ScrollPhase phase = ScrollPhase::None;
+        switch (msg->GetInt32("be:wheel_phase", BMobileKit::Detail::kWheelPhaseNone)) {
+        case BMobileKit::Detail::kWheelPhaseBegan: phase = ScrollPhase::Begin; break;
+        case BMobileKit::Detail::kWheelPhaseChanged: phase = ScrollPhase::Update; break;
+        case BMobileKit::Detail::kWheelPhaseEnded: phase = ScrollPhase::End; break;
+        }
+        Event e{.type = EventType::Scroll, .pos = {where.x, where.y}, .dx = px, .dy = py};
+        e.precise = true;
+        e.mods    = mods;
+        e.phase   = phase;
+        post(std::move(e));
+        return;
+    }
+    float dx = 0, dy = 0;
+    msg->FindFloat("be:wheel_delta_x", &dx);
+    msg->FindFloat("be:wheel_delta_y", &dy);
     // Shift turns a vertical wheel sideways, as elsewhere.
     if ((mods & ModShift) && dx == 0) {
         dx = dy;
@@ -644,10 +706,11 @@ HaikuWindow::HaikuWindow(HaikuApp *app, uint64_t id, const WindowDesc &d)
         _win->view = _view;
         _win->AddChild(_view);
         _view->MakeFocus(true);
-        if (d.minSize.w > 0 || d.minSize.h > 0)
-            _win->SetSizeLimits(
-                float(std::max(1, d.minSize.w)) - 1, 32768, float(std::max(1, d.minSize.h)) - 1, 32768
-            );
+        if (d.minSize.w > 0 || d.minSize.h > 0) {
+            _win->desktopMinW = float(std::max(1, d.minSize.w)) - 1;
+            _win->desktopMinH = float(std::max(1, d.minSize.h)) - 1;
+            _win->SetSizeLimits(_win->desktopMinW, 32768, _win->desktopMinH, 32768);
+        }
         if (!d.position) {
             // Centred on the main monitor, the tab and borders on screen.
             BRect m = monitorFrame(_win->Frame());
@@ -658,11 +721,25 @@ HaikuWindow::HaikuWindow(HaikuApp *app, uint64_t id, const WindowDesc &d)
                 m.left + std::max(0.f, (m.Width() - w) / 2), m.top + std::max(0.f, (m.Height() - h) / 2)
             );
         }
+        if (d.mobileView) {
+            // In a running MobileShell: registers the desktop frame and
+            // look, switches to the touch presentation and fits the window
+            // between the shell's panels, before it is ever drawn.
+            _win->mobileCapable = true;
+            BMobileKit::PrepareWindow(_win, [this](bool mobile) { _win->setMobile(mobile); });
+            _mobile = _win->mobile;
+            const BRect b = _win->Bounds();
+            _size         = Size{int(b.Width()) + 1, int(b.Height()) + 1};
+        }
         _pos = Point{_win->Frame().left, _win->Frame().top};
         _win->Unlock();
     }
     if (d.visible)
         show();
+}
+
+float HaikuWindow::touchTarget() const {
+    return _mobile ? BMobileKit::TargetSize() : 0;
 }
 
 HaikuWindow::~HaikuWindow() {
@@ -701,7 +778,13 @@ void HaikuWindow::handle(const Event &e) {
         emit({.type = EventType::StateChanged});
         return;
     case EventType::StateChanged:
-        if (e.cancelled) { // the zoom button
+        if (e.id == kStateMobileView) {
+            if (_win->Lock()) {
+                _mobile = _win->mobile;
+                _win->Unlock();
+            }
+            _framePending = true;
+        } else if (e.cancelled) { // the zoom button
             if (_win->Lock()) {
                 _maximized = _win->maximized;
                 _win->Unlock();
@@ -727,18 +810,23 @@ void HaikuWindow::setTitle(std::string_view utf8) {
     }
 }
 
+// While mobile the frame is MobileShell's: the app's sizes, position,
+// zoom and "on top" wait for the desktop (the limit and the feel) or are
+// the shell's to restore (its record of the desktop frame).
 void HaikuWindow::setSize(Size s) {
     if (_win->Lock()) {
-        _win->ResizeTo(float(std::max(1, s.w)) - 1, float(std::max(1, s.h)) - 1);
+        if (!_win->mobile)
+            _win->ResizeTo(float(std::max(1, s.w)) - 1, float(std::max(1, s.h)) - 1);
         _win->Unlock();
     }
 }
 
 void HaikuWindow::setMinSize(Size s) {
     if (_win->Lock()) {
-        _win->SetSizeLimits(
-            float(std::max(1, s.w)) - 1, 32768, float(std::max(1, s.h)) - 1, 32768
-        );
+        _win->desktopMinW = float(std::max(1, s.w)) - 1;
+        _win->desktopMinH = float(std::max(1, s.h)) - 1;
+        if (!_win->mobile)
+            _win->SetSizeLimits(_win->desktopMinW, 32768, _win->desktopMinH, 32768);
         _win->Unlock();
     }
 }
@@ -773,7 +861,7 @@ void HaikuWindow::minimize() {
 
 void HaikuWindow::setMaximized(bool on) {
     if (_win->Lock()) {
-        if (_win->maximized != on)
+        if (_win->maximized != on && !_win->mobile)
             _win->BWindow::Zoom();
         _maximized = _win->maximized;
         _win->Unlock();
@@ -783,6 +871,10 @@ void HaikuWindow::setMaximized(bool on) {
 void HaikuWindow::setFullscreen(bool on) {
     if (on == _fullscreen || !_win->Lock())
         return;
+    if (_win->mobile) {
+        _win->Unlock();
+        return;
+    }
     if (on) {
         _beforeFullscreen = _win->Frame();
         const BRect m     = monitorFrame(_beforeFullscreen);
@@ -811,14 +903,16 @@ void HaikuWindow::activate() {
 void HaikuWindow::setAlwaysOnTop(bool on) {
     if (on == _above || !_win->Lock())
         return;
-    _win->SetFeel(on ? B_FLOATING_ALL_WINDOW_FEEL : B_NORMAL_WINDOW_FEEL);
+    _win->above = on;
+    if (!_win->mobile) // the home screen minimises a mobile window: normal feel
+        _win->SetFeel(on ? B_FLOATING_ALL_WINDOW_FEEL : B_NORMAL_WINDOW_FEEL);
     _above = on;
     _win->Unlock();
     emit({.type = EventType::StateChanged});
 }
 
 bool HaikuWindow::setPosition(Point p) {
-    if (_maximized || _fullscreen || _minimized || !_win->Lock())
+    if (_maximized || _fullscreen || _minimized || _mobile || !_win->Lock())
         return false;
     _win->MoveTo(float(p.x), float(p.y));
     _win->Unlock();
@@ -864,6 +958,21 @@ void HaikuWindow::setCursor(Cursor c) {
 
 void HaikuWindow::setTextInput(const TextInputState &s) {
     if (_win->Lock()) {
+        if (s.enabled != _view->textInput) {
+            // Input methods, and air/OS Mobile's on-screen keyboard, come
+            // with a focused view that takes text (B_INPUT_METHOD_AWARE),
+            // which BWindow tells input_server as the focus moves: the canvas
+            // is one while a text field of the app's has the focus, and
+            // takes the focus again so that input_server hears of it.
+            const uint32 flags = _view->Flags();
+            _view->SetFlags(
+                s.enabled ? flags | B_INPUT_METHOD_AWARE : flags & ~uint32(B_INPUT_METHOD_AWARE)
+            );
+            if (_view->IsFocus()) {
+                _view->MakeFocus(false);
+                _view->MakeFocus(true);
+            }
+        }
         _view->textInput = s.enabled;
         _view->caret     = BRect(
             float(s.caret.x),

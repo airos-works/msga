@@ -415,6 +415,9 @@ int main(int argc, char **argv) {
 #endif
     if (settings.hasPosition)
         desc.position = plat::Point{double(settings.x), double(settings.y)};
+    // The shell has phone and tablet layouts (Shell::Layout): the window
+    // takes the OS's touch presentation where there is one (air/OS Mobile).
+    desc.mobileView = true;
     ui::Window win(desc);
     if (settings.maximized)
         win.native().setMaximized(true);

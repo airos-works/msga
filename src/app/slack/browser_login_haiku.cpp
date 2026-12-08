@@ -106,6 +106,24 @@ bool summitInstalled() {
     return !summitPath().empty();
 }
 
+// Summit drives its everyday profile for other programs only when its
+// Preferences > Developer > "Allow remote automation (WebDriver) of this
+// profile" is on (mcp.automation in its profile.json; a Summit from before the
+// switch has no such key and always allows it). A Summit started with
+// --automation and refused runs on without a window and saves that as its
+// session, so a Summit that isn't running is not started to find out. One that
+// runs is asked: its file may lag behind a switch just turned on.
+bool automationRefused(const std::string &settingsDir) {
+    if (settingsDir.empty() || be_roster->IsRunning("application/x-vnd.Kunanyi-Summit"))
+        return false;
+    std::string    text;
+    json::Document doc;
+    if (!file::readAll(file::join(settingsDir, "SummitModern/profile.json"), &text) ||
+        !doc.parse(text, nullptr))
+        return false;
+    return !doc.root()["mcp"]["automation"].boolean(true);
+}
+
 // Asks the user's Summit to open its automation socket at
 // kAutomationAddress: started as Deskbar would when it isn't running.
 // The milliseconds to give it, or -1 when it could not be started.
@@ -203,6 +221,11 @@ void BrowserLogin::start(std::function<void(std::string)> progress, Done done) {
         _app.post([this] { finish({}, {}, "no_browser"); });
         return;
     }
+    if (automationRefused(_app.standardDir(plat::StandardDir::Config))) {
+        LOG_INFO("signin", "Summit's remote automation is off");
+        _app.post([this] { finish({}, {}, "automation_off"); });
+        return;
+    }
     _port = net::freeLoopbackPort();
     if (_port == 0) {
         _app.post([this] { finish({}, {}, "launch_failed"); });
@@ -293,8 +316,12 @@ void BrowserLogin::wdStep() {
         wd("POST", "/session", caps, [this](int status, const json::Value &v) {
             const std::string_view id = v["sessionId"].str();
             if (status != 200 || id.empty()) {
-                LOG_INFO("signin", "WebDriver session failed (%d)", status);
-                finish({}, {}, "cdp_failed");
+                const std::string_view why = v["message"].str();
+                LOG_INFO("signin", "WebDriver session failed (%d): %.*s", status, int(why.size()),
+                         why.data());
+                // Summit never opened the socket: it refused to.
+                const bool refused = why.find("is not reachable") != std::string_view::npos;
+                finish({}, {}, refused ? "automation_off" : "cdp_failed");
                 return;
             }
             _wdSession = std::string(id);

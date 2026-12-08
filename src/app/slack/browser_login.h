@@ -51,7 +51,8 @@ public:
     // done(cookie, teams, error): `cookie` is the `d` value (xoxd-…) and
     // `teams` the discovered workspaces (maybe none: then ask for the
     // address). On failure cookie is "" and error one of no_browser,
-    // launch_failed, no_devtools, cdp_failed, cancelled, timeout.
+    // launch_failed, no_devtools, cdp_failed, cancelled, timeout, or (air/OS)
+    // automation_off: Summit's preference doesn't let msga drive it.
     using Done =
         std::function<void(std::string cookie, std::vector<TeamSession> teams, std::string error)>;
 

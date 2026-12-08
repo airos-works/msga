@@ -3559,6 +3559,10 @@ msgid "Couldn't read the session back from the browser window."
 msgstr "ブラウザウィンドウからセッションを読み取れませんでした。"
 
 #: src/app/screens/shell/signin_dialogs.cpp
+msgid "Summit isn't letting msga open the sign-in window. In Summit, turn on Preferences › Developer › “Allow remote automation (WebDriver) of this profile”, leave Summit open and try again. You can turn it off once you're signed in."
+msgstr "Summit が msga によるサインインウィンドウの表示を許可していません。Summit の Preferences › Developer › “Allow remote automation (WebDriver) of this profile” をオンにし、Summit を開いたままもう一度お試しください。サインイン後はオフに戻せます。"
+
+#: src/app/screens/shell/signin_dialogs.cpp
 msgid "Browser sign-in was cancelled."
 msgstr "ブラウザでのサインインがキャンセルされました。"
 

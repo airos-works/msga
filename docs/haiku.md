@@ -107,6 +107,12 @@ as above.
   `--automation` is refused as busy) and hands a start only to the copy that
   runs with the same profile: hence the fixed address, no `--profile`, and
   the driver connecting with `--target` instead of starting a browser.
+- Summit refuses `--automation` for the everyday profile unless its
+  Preferences › Developer › "Allow remote automation (WebDriver) of this
+  profile" is on, and says so only on stderr. The sign-in dialog names the
+  switch (`automation_off`), and msga doesn't start a Summit whose
+  `profile.json` has it off: refused, it would run on without a window and
+  save an empty session over the user's tabs.
 - `~/config` is packagefs: only `settings`, `cache`, `var`, `packages` and
   `non-packaged` under it are writable, and `~/config/data` (what
   `B_USER_DATA_DIRECTORY` names) is what packages put there. msga's data

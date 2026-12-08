@@ -40,6 +40,13 @@ std::string friendlyBrowserError(const std::string &reason) {
         return tr("Couldn't start your browser.");
     if (reason == "no_devtools" || reason == "cdp_failed")
         return tr("Couldn't read the session back from the browser window.");
+    if (reason == "automation_off")
+        return tr(
+            "Summit isn't letting msga open the sign-in window. In Summit, turn on "
+            "Preferences \xE2\x80\xBA Developer \xE2\x80\xBA \xE2\x80\x9C"
+            "Allow remote automation (WebDriver) of this profile\xE2\x80\x9D, leave Summit open "
+            "and try again. You can turn it off once you're signed in."
+        );
     if (reason == "cancelled")
         return tr("Browser sign-in was cancelled.");
     if (reason == "timeout")

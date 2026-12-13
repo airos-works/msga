@@ -12,14 +12,14 @@ A fast native Slack client built in C++, on its own platform, network and graphi
 <!-- airos-ci:latest-builds:start -->
 ## Latest builds
 
-Built automatically by air/OS CI from commit `4baa428` on 2026-12-13 ([all files](https://github.com/airos-works/msga/releases/tag/latest)).
+Built automatically by air/OS CI from commit `796c2a6` on 2026-12-13 ([all files](https://github.com/airos-works/msga/releases/tag/latest)).
 
 | Architecture | Package |
 |---|---|
-| arm64 | [msga-43.airos1-16-arm64.hpkg](https://github.com/airos-works/msga/releases/download/latest/msga-43.airos1-16-arm64.hpkg) |
-| x86_64 | [msga-43.airos1-16-x86_64.hpkg](https://github.com/airos-works/msga/releases/download/latest/msga-43.airos1-16-x86_64.hpkg) |
+| arm64 | [msga-43.airos1-19-arm64.hpkg](https://github.com/airos-works/msga/releases/download/latest/msga-43.airos1-19-arm64.hpkg) |
+| x86_64 | [msga-43.airos1-19-x86_64.hpkg](https://github.com/airos-works/msga/releases/download/latest/msga-43.airos1-19-x86_64.hpkg) |
 
-Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-3574-gfbeb58ce19, arm64 hrev60207-3572-g0b3e554d54.
+Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-3574-gfbeb58ce19, arm64 hrev60207-3574-gfbeb58ce19.
 <!-- airos-ci:latest-builds:end -->
 
 ## About

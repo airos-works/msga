@@ -22,13 +22,7 @@
 #include <Region.h>
 #include <Screen.h>
 
-// air/OS's Mobile Kit (header-only): the SDK's, or the copy of it for SDKs
-// from before it (Haiku R1/beta6), which run where there is no MobileShell.
-#if __has_include(<MobileKit.h>)
-#include <MobileKit.h>
-#else
 #include "haiku/compat/MobileKit.h"
-#endif
 
 namespace plat::haiku {
 

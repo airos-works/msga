@@ -12,14 +12,14 @@ A fast native Slack client built in C++, on its own platform, network and graphi
 <!-- airos-ci:latest-builds:start -->
 ## Latest builds
 
-Built automatically by air/OS CI from commit `f5a93a7` on 2026-12-13 ([all files](https://github.com/airos-works/msga/releases/tag/latest)).
+Built automatically by air/OS CI from commit `80c985f` on 2026-12-23 ([all files](https://github.com/airos-works/msga/releases/tag/latest)).
 
 | Architecture | Package |
 |---|---|
 | arm64 | [msga-43.airos1-20-arm64.hpkg](https://github.com/airos-works/msga/releases/download/latest/msga-43.airos1-20-arm64.hpkg) |
 | x86_64 | [msga-43.airos1-20-x86_64.hpkg](https://github.com/airos-works/msga/releases/download/latest/msga-43.airos1-20-x86_64.hpkg) |
 
-Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-3577-g637ce93141, arm64 hrev60207-3577-g637ce93141.
+Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-4682-gb95e8a87e6, arm64 hrev60207-4683-g837d0f9de1.
 <!-- airos-ci:latest-builds:end -->
 
 ## About

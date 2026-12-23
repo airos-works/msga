@@ -33,6 +33,19 @@ namespace {
 // flag in `repeat` (StateChanged).
 constexpr uint32 kWindowFlags = B_ASYNCHRONOUS_CONTROLS | B_NOT_ANCHORED_ON_ACTIVATE;
 
+// B_DEVICE_PIXEL_BITMAP: the bitmap has the screen's pixels already.
+constexpr uint32 kDevicePixelBitmap = 0x00001000;
+
+// Whether app_server composites the desktop from a buffer per window (air/OS;
+// the answer holds for as long as app_server runs).
+bool compositedDesktop() {
+    static const bool composited = [] {
+        const auto query = reinterpret_cast<bool (*)()>(dlsym(RTLD_DEFAULT, "is_composited_desktop"));
+        return query && query();
+    }();
+    return composited;
+}
+
 int32 utf8Count(const char *s) {
     int32 n = 0;
     for (; *s; ++s)
@@ -355,7 +368,24 @@ void PlatView::Draw(BRect update) {
                 (painted.right + 1) * scale - 1,
                 (painted.bottom + 1) * scale - 1
             );
-            DrawBitmapAsync(bitmap, source & b, painted);
+            if (compositedDesktop()) {
+                // The pixels that cover the update, one to one: the window
+                // system then has nothing to scale, and the GPU can copy
+                // large ones into the window. It puts the first pixel where
+                // the same coordinate falls, and clips to the update.
+                source = BRect(
+                    std::floor(source.left), std::floor(source.top), std::ceil(source.right + 1) - 1,
+                    std::ceil(source.bottom + 1) - 1
+                ) & b;
+                // past the corner by less than a pixel, against rounding
+                const BRect target(
+                    (source.left + 0.005) / scale, (source.top + 0.005) / scale,
+                    (source.right + 1) / scale - 1, (source.bottom + 1) / scale - 1
+                );
+                DrawBitmapAsync(bitmap, source, target, kDevicePixelBitmap);
+            } else {
+                DrawBitmapAsync(bitmap, source & b, painted);
+            }
         }
     }
     // The window grew and the next frame is not there yet: the panel colour,

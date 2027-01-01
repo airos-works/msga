@@ -12,6 +12,7 @@
 
 #include "app/model/backend.h"
 
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -21,11 +22,35 @@ class App;
 
 namespace screens {
 
+struct Context;
+
+// Open an attachment that wasn't handled by an inline viewer. Slack uploads
+// are opened from their content or saved. A native Slack link can have only
+// partial file metadata. Keep deferred actions tied to their original view.
+void openFileContent(
+    Context &ctx, const model::File &file, std::weak_ptr<void> owner, bool fromSlackLink = false
+);
+
+// Where the cache keeps such an upload, by its address, with the extension
+// `ext`; "" without a cache.
+std::string openedFilePath(Context &ctx, const model::File &file, std::string_view ext);
+
 void fetchFile(
     plat::App           &app,
     model::Backend      &backend,
     const std::string   &source,
     std::string          toPath,
+    model::Backend::Done done
+);
+
+// The same as a background job, "Downloading <name>"; a call for a `toPath`
+// already on its way joins that transfer.
+void fetchShared(
+    plat::App           &app,
+    model::Backend      &backend,
+    const std::string   &source,
+    const std::string   &toPath,
+    const std::string   &name,
     model::Backend::Done done
 );
 

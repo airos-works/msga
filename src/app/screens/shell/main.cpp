@@ -3,12 +3,20 @@
 //
 //   msga                  the saved workspace, or the logged-out page
 //   msga msga://…         also hands an OAuth callback URL to the sign-in
+//   --start-minimized     start hidden in the tray (as Settings → Start in tray)
+//   --import-theme '<theme>'
+//                         apply a custom theme (JSON or Slack's colour list, as
+//                         Settings → Import takes it); a running msga takes it
+//                         without showing its window
 //   --demo <dir>          the fake workspace in <dir>/fixture.json (only in
 //                         builds configured with -DMSGA_DEMO=ON)
 //   --demo-tour <file>    with --demo: msga's scripted walkthrough (demo/tour.json)
 //   --claude-permission-hook <dir>
 //                         Claude Code's permission hook for the sessions msga
 //                         starts (app/claude/approvals.h): no window, no app
+//   --claude-status "<line>" [--progress <p>]
+//                         a Claude Code session's progress report, shown
+//                         beside its "thinking" (app/claude/progress.h)
 //
 // Diagnostics (screenshots, measurements):
 //   --theme light|dark   override the saved theme for this run
@@ -24,20 +32,24 @@
 #include "app/auth/workspaces.h"
 #include "app/cache/workspace_cache.h"
 #include "app/claude/approvals.h"
+#include "app/claude/progress.h"
+#include "app/claude/relay_protocol.h"
+#include "app/claude/relay_server.h"
 #include "app/crash/crash_handler.h"
 #include "app/i18n/languages.h"
 #include "app/identity.h"
 #include "app/llm/service.h"
 #include "app/media/audio_player.h"
-#include "app/model/backend_proxy.h"
 #include "app/model/null_backend.h"
 #ifdef MSGA_SELF_UPDATE
 #include "app/update/updater.h"
 #endif
 #include "base/file.h"
+#include "base/host.h"
 #include "base/i18n.h"
 #include "base/time.h"
 #include "base/log.h"
+#include "base/process.h"
 #include "base/str.h"
 #include "gfx/icons_generated.h"
 #include "net/net.h"
@@ -49,9 +61,8 @@
 #include "screens/shell/desktop_entry.h"
 #include "screens/shell/settings.h"
 #include "screens/shell/shell.h"
-#ifdef MSGA_LEGACY_IMPORT
-#include "app/legacy/legacy.h"
-#endif
+#include "screens/shell/signin_dialogs.h"
+#include "screens/shell/slack_deep_link.h"
 
 #ifdef MSGA_DEMO
 #include "app/claude/backend.h"
@@ -70,6 +81,7 @@
 #include "screens/messages/debug_scroll.h"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,37 +90,43 @@
 #include <string>
 #include <string_view>
 
-#if defined(MSGA_DEMO) && defined(__linux__)
+#if defined(MSGA_DEMO) && (defined(MSGA_FREEDESKTOP) || defined(__APPLE__))
 #include <cerrno>
 #include <csignal>
 #include <dirent.h>
 #include <ftw.h>
 #include <unistd.h>
 #endif
-#if (defined(__SANITIZE_ADDRESS__) || defined(MSGA_DEV_DIAG)) && !defined(_WIN32)
+#if (defined(__SANITIZE_ADDRESS__) || defined(MSGA_DEV_DIAG)) && !defined(_WIN32) &&               \
+    !defined(MSGA_PORT) // a port OS has no signals
 #include <csignal>
+#include "prim/fn.h"
 #endif
 
 namespace {
 
-#if defined(__SANITIZE_ADDRESS__) && !defined(_WIN32)
+#if defined(__SANITIZE_ADDRESS__) && !defined(_WIN32) && !defined(MSGA_PORT)
 // ASan builds (scripts/run-asan.sh): Ctrl+C / SIGTERM quit the app normally,
 // so LeakSanitizer gets to print its report at exit.
 volatile std::sig_atomic_t gQuitSignal = 0;
 #endif
-#if defined(MSGA_DEV_DIAG) && !defined(_WIN32)
+#if defined(MSGA_DEV_DIAG) && !defined(_WIN32) && !defined(MSGA_PORT)
 // SIGUSR1: print the memory numbers (and run a LeakSanitizer pass) now.
 volatile std::sig_atomic_t gStatsSignal = 0;
 #endif
 
 #ifdef MSGA_DEMO
-// A demo run keeps nothing of the user's — its
-// HOME and XDG dirs point at a fresh <tmp>/msga-demo-state-<pid>, so the
-// settings, workspaces, caches and the credential store it reads and
-// writes are throwaway ones. Before the platform starts: it reads them on first
-// use. Per process so that demo runs can overlap (scripts/demo-video.sh in
-// parallel); the dirs of earlier runs that are gone are removed here.
-#ifdef __linux__
+// Demo mode must never touch the real signed-in state:
+// - HOME and the XDG dirs point at a fresh <tmp>/msga-demo-state-<pid>; on
+//   macOS so does CFFIXED_USER_HOME, as Foundation takes the home dir (and
+//   with it ~/Library/Application Support and ~/Library/Caches) from the user
+//   database, not from HOME.
+// - Credentials and settings go to the INI file under that XDG_CONFIG_HOME
+//   (base::markIsolatedStorage), never the keychain or CFPreferences.
+// - Before the platform starts: it reads all of these on first use.
+// - Keyed by pid, not a fixed name, so parallel demo runs don't collide.
+// - Stale dirs (pid no longer running) are GC'd here, not left to pile up.
+#if defined(MSGA_FREEDESKTOP) || defined(__APPLE__)
 bool wipeDir(const std::string &dir) {
     return nftw(
                dir.c_str(),
@@ -119,48 +137,72 @@ bool wipeDir(const std::string &dir) {
                FTW_DEPTH | FTW_PHYS
            ) == 0;
 }
+
+// Both isolation runs GC the same way: a prior run's dir whose pid is gone.
+void gcStaleDemoState(const std::string &tmp, std::string_view prefix) {
+    DIR *d = opendir(tmp.c_str());
+    if (!d)
+        return;
+    while (const dirent *e = readdir(d)) {
+        const std::string_view name = e->d_name;
+        if (!str::startsWith(name, prefix))
+            continue;
+        const int pid = std::atoi(std::string(name.substr(prefix.size())).c_str());
+        if (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH)
+            wipeDir(file::join(tmp, name));
+    }
+    closedir(d);
+}
 #endif
 
 bool isolateDemoState(std::string *error) {
-#if !defined(__linux__)
-    *error = "demo mode redirects HOME/XDG_* and is Linux-only for now";
+#if defined(__EMSCRIPTEN__)
+    // The page's file system is in memory: nothing real to touch.
+    (void)error;
+    base::markIsolatedStorage();
+    return true;
+#elif !defined(MSGA_FREEDESKTOP) && !defined(__APPLE__)
+    *error = "demo mode redirects HOME/XDG_* and is Linux/BSD/macOS-only for now";
     return false;
 #else
     const char                *tmpEnv = std::getenv("TMPDIR");
     const std::string          tmp    = tmpEnv && *tmpEnv ? tmpEnv : "/tmp";
     constexpr std::string_view prefix = "msga-demo-state-";
-    if (DIR *d = opendir(tmp.c_str())) {
-        while (const dirent *e = readdir(d)) {
-            const std::string_view name = e->d_name;
-            if (!str::startsWith(name, prefix))
-                continue;
-            const int pid = std::atoi(std::string(name.substr(prefix.size())).c_str());
-            if (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH)
-                wipeDir(file::join(tmp, name));
-        }
-        closedir(d);
-    }
+    gcStaleDemoState(tmp, prefix);
     const std::string state = file::join(tmp, str::concat({prefix, str::number(getpid())}));
     if (file::exists(state) && !wipeDir(state)) {
         *error = "cannot wipe " + state;
         return false;
     }
-    for (const char *sub : {"config", "data", "cache", "state"})
+    for (const char *sub : {
+             "config",
+             "data",
+             "cache",
+             "state",
+#ifdef __APPLE__
+             "Library/Application Support",
+             "Library/Caches",
+#endif
+         })
         if (!file::makeDirs(file::join(state, sub))) {
             *error = "cannot create " + file::join(state, sub);
             return false;
         }
     setenv("HOME", state.c_str(), 1);
+#ifdef __APPLE__
+    setenv("CFFIXED_USER_HOME", state.c_str(), 1);
+#endif
     setenv("XDG_CONFIG_HOME", file::join(state, "config").c_str(), 1);
     setenv("XDG_DATA_HOME", file::join(state, "data").c_str(), 1);
     setenv("XDG_CACHE_HOME", file::join(state, "cache").c_str(), 1);
     setenv("XDG_STATE_HOME", file::join(state, "state").c_str(), 1);
+    base::markIsolatedStorage();
     return true;
 #endif
 }
 
 std::string demoInstanceKey() {
-#ifdef __linux__
+#if defined(MSGA_FREEDESKTOP) || defined(__APPLE__)
     return str::concat({identity::instanceKey(), "-demo-", str::number(getpid())});
 #else
     return str::concat({identity::instanceKey(), "-demo"});
@@ -168,18 +210,71 @@ std::string demoInstanceKey() {
 }
 #endif
 
+// A notification click caught by a second process (macOS), handed to the
+// running msga through the single-instance channel: "<flag><id>[:<action>]".
+// A flag, never a msga:// URL: a web page can launch us with any URL of the
+// registered scheme, but only as that one argument.
+constexpr std::string_view kNotificationClickArg = "--notification-click=";
+
+[[maybe_unused]] std::string notificationClickArg(uint64_t id, const std::string &action) {
+    std::string s = str::concat({kNotificationClickArg, str::number(int64_t(id))});
+    if (!action.empty())
+        s += str::concat({":", action});
+    return s;
+}
+
+bool parseNotificationClick(std::string_view s, uint64_t *id, std::string *action) {
+    if (!str::startsWith(s, kNotificationClickArg))
+        return false;
+    s                = s.substr(kNotificationClickArg.size());
+    const size_t sep = s.find(':');
+    *id              = std::strtoull(std::string(s.substr(0, sep)).c_str(), nullptr, 10);
+    *action = sep == std::string_view::npos ? std::string() : std::string(s.substr(sep + 1));
+    return *id != 0;
+}
+
+bool linkArg(std::string_view arg) {
+    return str::startsWith(arg, "msga://") || shell::isSlackUrl(arg) ||
+           !shell::slackSigninWorkspace(arg).empty() ||
+           shell::parseSlackDeepLink(arg).kind != shell::SlackDeepLink::Kind::None;
+}
+
 } // namespace
 
+#ifdef MSGA_HOST_EXEC
+// The sandbox's /tmp is its own, which no host program sees: not the
+// browser signing in to Slack (its throwaway profile), not claude reading a
+// pasted image or a relay's upload (base/host.h). Temporary files go under
+// the app's cache folder instead, whose path is the same on the host.
+void useHostVisibleTemp() {
+    const char *cache = std::getenv("XDG_CACHE_HOME");
+    if (!cache || !*cache)
+        return;
+    const std::string tmp = file::join(cache, "tmp");
+    if (file::makeDirs(tmp))
+        setenv("TMPDIR", tmp.c_str(), 1);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef MSGA_HOST_EXEC
+    if (identity::flatpak())
+        useHostVisibleTemp();
+#endif
     if (argc == 3 && argv[1] == claude::kPermissionHookFlag)
         return claude::runPermissionHook(argv[2]);
+    if (argc >= 2 && argv[1] == claude::kStatusFlag)
+        return claude::runStatusCommand(argc, argv);
+    // Headless: serves this machine's Claude Code to an msga elsewhere (over ssh).
+    if (argc >= 2 && argv[1] == claude::relay::kFlag)
+        return claude::runRelay(argc, argv);
 #ifdef MSGA_DEMO
     std::string demo;
 #else
     constexpr std::string_view demo; // no demo mode in this build: never set
 #endif
     std::string                  theme;
-    std::vector<std::string>     urls; // msga:// from the OS (an OAuth callback)
+    std::vector<std::string>     urls; // OAuth callbacks and Slack links
     int                          exitAfter = 0;
     int                          exitCode  = 0;
     // These diagnostics act on a workspace, which only the demo provides so
@@ -188,6 +283,9 @@ int main(int argc, char **argv) {
     [[maybe_unused]] int         debugScroll = 0;
     [[maybe_unused]] int         soakRounds  = 0;
     [[maybe_unused]] bool        browseAll   = false;
+    std::string                  logPath;
+    bool                         startMinimized = false;
+    std::string                  importTheme;
     for (int i = 1; i < argc; ++i) {
         const std::string a    = argv[i];
         auto              next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -205,16 +303,29 @@ int main(int argc, char **argv) {
             openId = next();
         else if (a == "--thread")
             threadText = next();
+        else if (a == "--log")
+            logPath = next();
+        else if (str::startsWith(a, "--log="))
+            logPath = a.substr(6);
+        else if (a == "--verbose")
+            base::setLogLevel(base::LogLevel::Debug);
         else if (a == "--exit-after")
             exitAfter = std::atoi(next().c_str());
+        else if (a == shell::Shell::kStartMinimizedFlag)
+            startMinimized = true;
+        else if (a == shell::Shell::kImportThemeFlag)
+            importTheme = next();
         else if (a == "--browse-all")
             browseAll = true;
         else if (a == "--soak")
             soakRounds = std::atoi(next().c_str());
-        else if (str::startsWith(a, "msga://"))
+        else if (linkArg(a))
             urls.push_back(a);
         // Anything else is ignored.
     }
+
+    if (!logPath.empty() && !base::setLogFile(logPath.c_str()))
+        std::fprintf(stderr, "msga: cannot open log file %s\n", logPath.c_str());
 
     std::string err;
 #ifdef MSGA_DEMO
@@ -233,22 +344,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "msga: %s\n", err.c_str());
         return 1;
     }
-    plat::App  &pa    = app->platform();
-    // The app's ids (app/identity.h), which msga.desktop, the Start-menu
-    // shortcut and the bundle carry: shells find the window's, the notifications'
-    // and the launcher badge's entry by them (Linux: app_id "msga", WM_CLASS
-    // "msga", "MSGA"; elsewhere com.nisdos.msga).
-    const char *appId = identity::appId();
-    // Windows: the "MSGA" Start-menu entry (with the AUMID), always
-    // (not for a demo run).
-    pa.setAppInfo({identity::kName, appId, {}, demo.empty()});
-    // An earlier version still running takes this launch, as its own second
-    // launches did; then a second launch of ours hands its arguments to the
-    // running one (which raises its window on InstanceActivated) and exits.
-    if (demo.empty() &&
-        identity::handOffToEarlierVersion(urls.empty() ? std::string() : urls.front()))
-        return 0;
-    std::vector<std::string> args(argv + 1, argv + argc);
+    plat::App &pa = app->platform();
     // A demo run has its own channel, one per process: it neither hands off to
     // the user's msga nor takes its launches, and overlapping demo runs (the
     // socket is in $XDG_RUNTIME_DIR, which isolateDemoState leaves alone so
@@ -259,8 +355,52 @@ int main(int argc, char **argv) {
 #else
     const std::string instance(identity::instanceKey());
 #endif
-    if (!pa.claimSingleInstance(instance, args))
+    // The app's ids (app/identity.h), which msga.desktop, the Start-menu
+    // shortcut and the bundle carry: shells find the window's, the notifications'
+    // and the launcher badge's entry by them (Linux: app_id "msga", WM_CLASS
+    // "msga", "MSGA"; elsewhere com.nisdos.msga).
+    const char *appId = identity::appId();
+    // Windows: the "MSGA" Start-menu entry (with the AUMID), always
+    // (not for a demo run). Notifications are scoped to the instance, so a
+    // demo run never posts into or catches the real app's (macOS).
+    pa.setAppInfo({identity::kName, appId, {}, demo.empty(), instance});
+    // A second launch hands its arguments to the running one (which raises its
+    // window on InstanceActivated) and exits.
+    std::vector<std::string>   args(argv + 1, argv + argc);
+    // macOS: a click on one of our notifications sometimes starts a fresh
+    // process instead of waking the running msga, and only this process's
+    // delegate gets the click. A port whose OS starts the app for a click on
+    // a notification it left behind (launchedFromNotification) the same.
+    // Catch it before the single-instance check and carry it along: to the
+    // running msga as an argument only this produces (never a msga:// URL,
+    // which any web page can launch us with), or to ourselves once the Store
+    // is up. Only on a launch the notification made, so a normal start never
+    // waits.
+    std::optional<plat::Event> clicked;
+    std::vector<plat::Event>   missedEvents; // replayed once the real onEvent exists, below
+#if defined(__APPLE__) || defined(MSGA_PORT)
+    if (demo.empty() && pa.launchedFromNotification()) {
+        app->onEvent = [&](const plat::Event &e) {
+            if (e.type == plat::EventType::NotificationActivated && !clicked)
+                clicked = e;
+            else
+                // Not ours to handle yet (e.g. a deferred GetURL/OpenUrls
+                // for an OAuth callback, see cocoa_services.mm's onUrls()):
+                // kept for the real onEvent below.
+                missedEvents.push_back(e);
+        };
+        for (int i = 0; i < 15 && !clicked; ++i)
+            app->pump(20);
+        app->onEvent = nullptr;
+        if (clicked)
+            args.push_back(notificationClickArg(clicked->id, clicked->action));
+    }
+#endif
+    if (!pa.claimSingleInstance(instance, args)) {
+        // The running msga does the work: say so, or a --log file stays empty.
+        LOG_WARN("app", "msga is already running: handed over to it (quit it to log this run)");
         return 0;
+    }
     // A crash now prints a stack trace (stderr + crash.log, the file earlier
     // versions wrote too) instead of a bare "Segmentation fault", then still core-dumps.
     crash::install(identity::crashLogPath(pa));
@@ -291,15 +431,16 @@ int main(int argc, char **argv) {
 #endif
 
     const std::string settingsPath = shell::Settings::defaultPath(pa);
-#ifdef MSGA_LEGACY_IMPORT
-    // The upgrade from an earlier version: its settings, workspaces and caches.
-    if (demo.empty())
-        legacy::importOldData(pa, settingsPath, auth::WorkspaceStore::defaultPath(pa));
-#endif
-    shell::Settings settings = shell::Settings::load(settingsPath);
+    const std::string notifyPath = identity::configDir(pa).empty()
+                                       ? std::string()
+                                       : file::join(identity::configDir(pa), "notifications.json");
+    shell::Settings   settings   = shell::Settings::load(settingsPath);
     // Before any UI text exists: strings are translated when a view is built,
-    // so a changed language applies at the next start.
-    app_i18n::registerLanguages();
+    // so a changed language applies at the next start. Its table is one
+    // downloaded earlier (below); English until there is one.
+    const std::string i18nDir =
+        identity::dataDir(pa).empty() ? std::string() : file::join(identity::dataDir(pa), "i18n");
+    app_i18n::registerLanguages(i18nDir);
     if (settings.language == "system" || !i18n::setLanguage(settings.language))
         i18n::setPreferredLanguage(pa.preferredLanguages());
     // Dates follow the setting at once (Shell::applySettings re-applies it);
@@ -313,17 +454,20 @@ int main(int argc, char **argv) {
                            : settings.theme
     );
     app->setUserTextScale(settings.fontScale());
+    text::setUiFamily(settings.uiFont);
     settings.applyPalettes();
 
-    // The demo workspace, or the signed-in one (Accounts swaps it in behind
-    // the proxy the screens hold).
-    model::Store        store;
-    model::NullBackend  noWorkspace(store);
-    model::BackendProxy backend(store, noWorkspace);
-    net::Client         client(pa);
+    // The demo workspace, or the signed-in one (Accounts points the screens'
+    // backend at it, ctx.backend).
+    model::Store         store;
+    model::NullBackend   noWorkspace(store);
+    model::Backend      *backend = &noWorkspace;
+    net::Client          client(pa);
     // Pictures and the update's download on a worker pool of their own, so
     // a screenful of avatars never holds up the workspace's API calls.
-    net::Client         transfers(pa);
+    net::Client          transfers(pa);
+    // The language's table, downloaded again by each new version.
+    app_i18n::Downloader translations(pa, transfers, i18nDir, MSGA_VERSION);
 #ifdef MSGA_SELF_UPDATE
     // The update check (msga.app's manifest; the shell drives it).
     update::Updater updater(pa, transfers, MSGA_VERSION);
@@ -354,12 +498,15 @@ int main(int argc, char **argv) {
         store.workspaceName = "Claude Code";
         demoClaude =
             std::make_unique<claude::Backend>(store, pa, claude::Credentials{cd.claudePath});
-        backend.setTarget(*demoClaude);
+        backend   = demoClaude.get();
         demoStart = cd.startSession;
     } else if (!demo.empty()) {
         demoBackend.emplace(store, pa);
         demoBackend->setFixture(demo, 0);
-        backend.setTarget(*demoBackend);
+        backend                 = &*demoBackend;
+        // The message toolbar's one-click reactions (off by default), so the
+        // recording shows them. The state is fresh per run (isolateDemoState).
+        settings.quickReactions = 1;
     }
     const bool demoMode = demoBackend || demoClaude;
 #else
@@ -375,7 +522,7 @@ int main(int argc, char **argv) {
     alignas(16) static char noCache[16];
     screens::ImageCache    &imageRef = *reinterpret_cast<screens::ImageCache *>(noCache);
 #endif
-    screens::Context ctx{*app, store, backend, imageRef, {}, {}, {}, {}, {}};
+    screens::Context ctx{*app, store, *backend, imageRef, {}, {}, {}, {}, {}};
     ctx.remote = &remote;
     // The AI providers (Settings → AI assistance; the shell keeps them in step).
     llm::Service ai(pa);
@@ -397,7 +544,7 @@ int main(int argc, char **argv) {
     desc.title   = "MSGA";
     desc.appId   = appId;
     desc.wmClass = "MSGA"; // WM_CLASS res_class: the application name
-#ifdef __linux__
+#ifdef MSGA_FREEDESKTOP
     // The logo for the X11 _NET_WM_ICON, at 16 to 256 px.
     for (int n : {16, 20, 24, 32, 48, 64, 128, 256}) {
         gfx::Bitmap  b(n, n);
@@ -418,18 +565,43 @@ int main(int argc, char **argv) {
     // The shell has phone and tablet layouts (Shell::Layout): the window
     // takes the OS's touch presentation where there is one (air/OS Mobile).
     desc.mobileView = true;
+    // Hidden in the tray from the start: not for a launch that brings
+    // something to show (a link, an OAuth callback, a notification's click).
+    const bool startHidden = (startMinimized || settings.startInTray) && settings.useTray &&
+                             !demoMode && urls.empty() && !clicked;
+    desc.visible           = !startHidden;
     ui::Window win(desc);
-    if (settings.maximized)
+    if (settings.maximized && !startHidden)
         win.native().setMaximized(true);
 
-    shell::Shell sh(ctx, win, settings, settingsPath);
+    shell::Shell sh(ctx, win, settings, settingsPath, notifyPath);
+#ifdef __APPLE__
+    sh.settingsInWindow = true; // a window of its own, as Mac apps have
+#endif
     // A restart (an applied update, new Slack app keys) runs with the same
-    // arguments, minus a one-off OAuth callback URL.
-    for (const std::string &a : args)
-        if (!str::startsWith(a, "msga://"))
+    // arguments, minus a one-off deep link, OAuth callback, notification click,
+    // --start-minimized (a restart follows a choice made in the window) or
+    // --import-theme and its theme (saved by then).
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        if (a == shell::Shell::kImportThemeFlag)
+            ++i;
+        else if (
+            !linkArg(a) && !str::startsWith(a, kNotificationClickArg) &&
+            a != shell::Shell::kStartMinimizedFlag
+        )
             sh.restartArgs.push_back(a);
-#ifdef MSGA_SELF_UPDATE
+    }
+    if (!importTheme.empty())
+        sh.importTheme(importTheme);
+    if (startHidden)
+        sh.startHidden(settings.maximized);
     if (!demoMode)
+        sh.setTranslations(&translations);
+#ifdef MSGA_SELF_UPDATE
+    // In a Flatpak (FlatPark's, which runs this release binary) Flatpak
+    // updates msga: its /app is read-only anyway.
+    if (!demoMode && !identity::flatpak())
         sh.setUpdater(&updater);
 #endif
 #ifdef MSGA_DEMO
@@ -474,17 +646,44 @@ int main(int argc, char **argv) {
 #endif
 
     std::optional<shell::Accounts> accounts;
+    const auto openSlack = [&](const std::string &url, const std::string &token = {}) {
+        if ((accounts && accounts->handleUrl(url)) || sh.openLink(url)) {
+            LOG_DEBUG("shell", "Handled Slack deep link");
+            sh.restore(token);
+            return true;
+        }
+        return false;
+    };
     app->onEvent = [&](const plat::Event &e) {
-        // msga:// URLs (the OAuth callback): opened by the OS, or handed over
-        // by a second launch — which also comes as InstanceActivated with the
-        // same URL among its args, so only OpenUrls counts.
-        if (accounts && e.type == plat::EventType::OpenUrls)
-            for (const std::string &s : e.strings)
-                if (str::startsWith(s, "msga://"))
-                    accounts->handleUrl(s);
+        // Apple Events deliver slack:// URLs independently of argv. Linux
+        // and Windows launch the executable with the URL (handled below).
+        if (e.type == plat::EventType::OpenUrls)
+            for (const std::string &url : e.strings) {
+                if (str::startsWith(url, "msga://")) {
+                    if (accounts)
+                        accounts->handleUrl(url);
+#if defined(__APPLE__) || defined(MSGA_PORT)
+                } else if (shell::isSlackUrl(url)) {
+                    openSlack(url, e.activationToken);
+#endif
+                }
+            }
         if (accounts && e.type == plat::EventType::NetworkChanged)
             accounts->networkChanged(e.online);
         sh.handleAppEvent(e);
+        // A second (short-lived) process's notification click, handed over
+        // as its argument (see the probe above): after the raise above.
+        if (e.type == plat::EventType::InstanceActivated)
+            for (const std::string &s : e.strings) {
+                uint64_t    id = 0;
+                std::string action;
+                if (parseNotificationClick(s, &id, &action))
+                    sh.activateNotification(id, action, e.activationToken);
+                else if (
+                    !str::startsWith(s, "msga://") && linkArg(s) && !openSlack(s, e.activationToken)
+                )
+                    pa.openUrl(s);
+            }
     };
 
     if (!demoMode) {
@@ -497,13 +696,25 @@ int main(int argc, char **argv) {
             win,
             settings,
             [&sh] { sh.saveSettingsSoon(); },
-            backend,
             noWorkspace,
             client,
             auth::WorkspaceStore::defaultPath(pa)
         );
-        shell::Accounts &acc           = *accounts;
-        sh.onAddWorkspace              = [&acc](ui::PointF at) { acc.promptAdd(at); };
+        shell::Accounts &acc = *accounts;
+#ifdef __EMSCRIPTEN__ // the page signs in, before the app starts (web/shell.html)
+        sh.onAddWorkspace = [&win](ui::PointF) {
+            shell::showMessage(
+                win,
+                "Add workspace",
+                "The web version opens one workspace at a time. To use another one, close this tab "
+                "and connect again."
+            );
+        };
+#else
+        sh.onAddWorkspace = [&acc](ui::PointF at) { acc.promptAdd(at); };
+#endif
+        sh.addChoices                  = [&acc] { return acc.addChoices(); };
+        sh.onAddService                = [&acc](int id) { acc.add(id); };
         sh.menus().hooks.signOut       = [&acc](const std::string &key) { acc.signOut(key); };
         sh.menus().hooks.muteWorkspace = [&acc](const std::string &key, bool on) {
             acc.setMuted(key, on);
@@ -513,16 +724,44 @@ int main(int argc, char **argv) {
             acc.reorder(keys);
         };
         sh.onImportSlackSession = [&acc] { acc.importSession(); };
+        sh.onReconnectWorkspace = [&acc] { acc.connectSlack(); };
         sh.onConvertToSession   = [&acc] { acc.convertToSession(); };
         sh.oauthSlackWorkspaces = [&acc] { return acc.oauthSlackWorkspaces(); };
+        sh.claudeHost           = [&acc](std::string *dest, std::string *msga) {
+            return acc.claudeHost(dest, msga);
+        };
+        sh.setClaudeHost = [&acc](const std::string &dest, const std::string &msga) {
+            acc.setClaudeHost(dest, msga);
+        };
         acc.start();
-        for (const std::string &u : urls)
-            acc.handleUrl(u);
+        for (const std::string &url : urls) {
+            if (str::startsWith(url, "msga://"))
+                acc.handleUrl(url);
+            else if (!openSlack(url))
+                pa.openUrl(url);
+        }
+        // Whatever the probe above wasn't ready to handle yet (see
+        // missedEvents), now that the real onEvent exists.
+        for (const plat::Event &e : missedEvents)
+            app->onEvent(e);
+        // The probe's click with no msga running to hand it to: ours. After
+        // acc.start(), so the active workspace's Store is there to resolve
+        // it in; posted, as a window only comes forward once the loop runs.
+        if (clicked)
+            pa.post([&sh, id = clicked->id, action = clicked->action] {
+                sh.activateNotification(id, action);
+            });
     }
 #ifdef MSGA_DEMO
     else {
         fake::FakeBackend *fb = demoBackend ? &*demoBackend : nullptr;
         model::Backend    &db = fb ? static_cast<model::Backend &>(*fb) : *demoClaude;
+        // No accounts in a demo: say so rather than ignore the button.
+        sh.onAddWorkspace     = [&win](ui::PointF) {
+            shell::showMessage(
+                win, "Add workspace", "This is a demo. Workspaces can't be added to it."
+            );
+        };
         if (demoClaude) { // as Accounts does for a workspace
             demoClaude->onError  = [&sh](const std::string &message) { sh.showError(message); };
             demoClaude->onUnsent = [&sh, &db](
@@ -548,7 +787,8 @@ int main(int argc, char **argv) {
             if (!openId.empty())
                 if (model::ConvRef c = store.findConversation(openId); c != model::kNoConv)
                     start = c;
-            sh.open(start);
+            if (!ui::kMobile || !openId.empty()) // a phone starts on the channel list
+                sh.open(start);
             if (!threadText.empty())
                 if (model::Ts root = fake::findTs(store, start, threadText))
                     sh.openThread(start, root);
@@ -585,7 +825,7 @@ int main(int argc, char **argv) {
 #endif
             if (browseAll) {
                 // Every conversation in turn (a frame or two each), then back.
-                auto step = std::make_shared<std::function<void(model::ConvRef)>>();
+                auto step = std::make_shared<prim::Fn<void(model::ConvRef)>>();
                 *step     = [&, step, start](model::ConvRef c) {
                     if (c >= store.conversationCount()) {
                         sh.open(start);
@@ -619,7 +859,7 @@ int main(int argc, char **argv) {
     // re-arms its deadline every second; if the loop wedges, it fires.
     if (watchdog)
         app->addTimer(1000, true, [] { crash::heartbeat(); });
-#if defined(__SANITIZE_ADDRESS__) && !defined(_WIN32)
+#if defined(__SANITIZE_ADDRESS__) && !defined(_WIN32) && !defined(MSGA_PORT)
     std::signal(SIGINT, [](int) { gQuitSignal = 1; });
     std::signal(SIGTERM, [](int) { gQuitSignal = 1; });
     app->addTimer(250, true, [&] {
@@ -638,7 +878,7 @@ int main(int argc, char **argv) {
         );
         std::fflush(stderr);
     };
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(MSGA_PORT)
     std::signal(SIGUSR1, [](int) { gStatsSignal = 1; });
     app->addTimer(250, true, [&] {
         if (!gStatsSignal)

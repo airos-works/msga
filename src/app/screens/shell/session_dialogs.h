@@ -23,8 +23,9 @@
 #include "screens/shell/avatars.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace shell {
@@ -70,6 +71,9 @@ public:
         bool  onPress  = true;
         bool  fill     = true; // paints its own background (else its parent's shows)
         bool  initials = true; // the first letter on a picture still missing
+        // Multi-select: a check box at the row's end, and a click toggles the
+        // row (picked()) instead of activating it.
+        bool  multi    = false;
     };
     explicit BrowseList(Avatars &avatars);
     ~BrowseList() override;
@@ -96,56 +100,93 @@ public:
     // A search field's keys for the list: Down / Up move the selection,
     // Enter opens it (true); any other key is the field's (false).
     bool        navKey(const ui::Event &e);
-    std::function<void(const std::string &id)> onActivated;
+    prim::Fn<void(const std::string &id)> onActivated;
+
+    // Multi-select (Options::multi): the ids picked so far, in the order they
+    // were picked; onPickedChanged runs after a click toggled one, for the
+    // button a dialog labels with the count.
+    const std::vector<std::string> &picked() const { return _picked; }
+    void                            clearPicked();
+    prim::Fn<void()>                onPickedChanged;
 
     void paint(gfx::Painter &p) override;
 
 private:
     friend struct BrowseListData;
     void bindRow(ui::View &row, int index);
+    void togglePicked(int index);
 
-    Avatars &_avatars;
-    Options  _opt;
-    int      _selected  = -1;
-    float    _radius    = -1;
-    bool     _onContent = false;
+    Avatars                 &_avatars;
+    Options                  _opt;
+    int                      _selected  = -1;
+    float                    _radius    = -1;
+    bool                     _onContent = false;
+    std::vector<std::string> _picked;
 };
 
 // The finders' close button (32 px, a 14 px cross).
 ui::Clickable *addDialogCloseButton(ui::View *parent);
+// A finder's top bar: a row with the search field (`search`) first, `bottom`
+// px of padding under it. The caller adds its buttons, then the close button.
+ui::View *
+addFinderBar(ui::View *content, float bottom, const char *placeholder, ui::TextField *&search);
+// The bar's primary button (it takes no focus from the search field): closes
+// `dialog`, then calls `then`.
+ui::Button *
+addFinderButton(ui::Dialog &dialog, ui::View *bar, const char *label, prim::Fn<void()> then);
 
 // "Find a session". pick(id) after a row was chosen (the dialog is closed),
 // create() after "Create a session".
 ui::Popup *showSessionFinder(
-    screens::Context                        &ctx,
-    ui::Window                              &w,
-    Avatars                                 &avatars,
-    std::function<void(const std::string &)> pick,
-    std::function<void()>                    create
+    screens::Context                   &ctx,
+    ui::Window                         &w,
+    Avatars                            &avatars,
+    prim::Fn<void(const std::string &)> pick,
+    prim::Fn<void()>                    create
 );
 
-// "Ask agent…": the finder over `agents` (the Claude Code workspace's
-// backend, which needn't be the open one), the most recently active
-// sessions first, without "Create a session". pick(id) as the finder's.
+// An external agent (Settings → AI assistance): a Bash command that reads
+// what it is asked on its standard input.
+struct ExternalAgent {
+    std::string name, command;
+};
+// The setting's text, one agent to a line: "Name: command". Lines without
+// both are skipped.
+std::vector<ExternalAgent>        parseExternalAgents(std::string_view text);
+// The picker's id of external[i]: this prefix, then i.
+inline constexpr std::string_view kExternalAgentId = "external:";
+
+// "Ask agent…": `external` first, then the finder over `agents` (the
+// Claude Code workspace's backend, which needn't be the open one; none: the
+// external agents alone), the most recently active sessions first, without
+// "Create a session". pick(id) as the finder's.
 ui::Popup *showSessionPicker(
-    screens::Context                        &ctx,
-    ui::Window                              &w,
-    Avatars                                 &avatars,
-    model::Backend                          &agents,
-    std::function<void(const std::string &)> pick
+    screens::Context                   &ctx,
+    ui::Window                         &w,
+    Avatars                            &avatars,
+    model::Backend                     *agents,
+    const std::vector<ExternalAgent>   &external,
+    prim::Fn<void(const std::string &)> pick
 );
+
+// `prompt` to edit, with question presets. Send runs the agent's command with
+// the text on its standard input (up to 30 s); exit 0 closes the dialog.
+ui::Popup *showExternalAgentDialog(ui::Window &w, const ExternalAgent &agent, std::string prompt);
 
 // "Add a teammate" (role.id empty) / "Edit teammate". done(role, false) after
 // Save, done({}, true) after "Restore default".
 ui::Popup *showTeammateDialog(
-    ui::Window                                                          &w,
-    const model::Backend::AgentRole                                     &role,
-    std::function<void(const model::Backend::AgentRole &, bool restore)> done
+    ui::Window                                                     &w,
+    const model::Backend::AgentRole                                &role,
+    prim::Fn<void(const model::Backend::AgentRole &, bool restore)> done
 );
 
 // "Remove teammate": remove() after Remove.
 ui::Popup *
-showRemoveTeammateDialog(ui::Window &w, const std::string &name, std::function<void()> remove);
+showRemoveTeammateDialog(ui::Window &w, const std::string &name, prim::Fn<void()> remove);
+
+// A person's row: `name` over "@handle" (when that differs), their picture.
+BrowseList::Item userItem(const model::User &u, const std::string &name);
 
 // The finder's row for a session;
 // `home` is replaced by "~".

@@ -1,7 +1,9 @@
 #include "screens/shell/session_dialogs.h"
 
 #include "app/claude/avatar_glyphs.h"
+#include "app/model/jobs.h"
 #include "base/i18n.h"
+#include "base/process.h"
 #include "base/str.h"
 #include "base/time.h"
 #include "base/utf8.h"
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include "prim/fn.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -25,6 +28,28 @@ namespace {
 // The browse list's metrics.
 constexpr float kRowH = BrowseList::kRowH, kAvatar = 36;
 
+// The multi-select box at a row's end: the app's CheckBox indicator without its
+// label — an accent square and a check when picked, an empty well otherwise.
+class PickBox final : public View {
+public:
+    explicit PickBox(bool on) : _on(on) { style().size(18, 18).noShrink(); }
+    void paint(gfx::Painter &p) override {
+        const RectF r{0, 0, 18, 18};
+        if (_on) {
+            p.fillRoundRect(r, 4, color(C::Accent));
+            gfx::drawIcon(p, Icon::CheckOnAccent, {1, 1, 16, 16}, color(C::AccentText));
+        } else {
+            p.fillRoundRect(r, 4, color(C::FieldWell));
+            p.strokeRoundRect(
+                {0.75f, 0.75f, 16.5f, 16.5f}, 3.25f, 1.5f, color(C::FormDividerStrong)
+            );
+        }
+    }
+
+private:
+    bool _on;
+};
+
 // One row: the picture (or a channel's icon), the title over its subtitle,
 // the badge. Recycled: bind() refills it for another item.
 class BrowseRow final : public Clickable {
@@ -38,7 +63,8 @@ public:
         const BrowseList::Item    &it,
         const BrowseList::Options &opt,
         bool                       onContent,
-        float                      radius
+        float                      radius,
+        bool                       picked
     ) {
         // Keyboard selection reads stronger than hover; so does a press
         // where the row waits for the click.
@@ -95,6 +121,8 @@ public:
                 1
             );
         }
+        if (opt.multi)
+            add<PickBox>(picked)->style().margins(12, 0, 0, 0);
     }
     bool onEvent(Event &e) override {
         // The list activates on press (unless it waits for the click).
@@ -129,37 +157,20 @@ public:
 class SessionFinder final : public Dialog {
 public:
     SessionFinder(
-        screens::Context                        &ctx,
-        Avatars                                 &avatars,
-        std::function<void(const std::string &)> pick,
-        std::function<void()>                    create
+        screens::Context                   &ctx,
+        Avatars                            &avatars,
+        prim::Fn<void(const std::string &)> pick,
+        prim::Fn<void()>                    create,
+        std::vector<BrowseList::Item>       extras = {}
     )
         : Dialog(std::string(), 720), _ctx(ctx), _pick(std::move(pick)),
-          _create(std::move(create)) {
+          _extras(std::move(extras)) {
         // A bare card: its own chrome, the list edge to edge.
         content()->style().spacing(0).minH = 520;
 
-        auto *top = content()->add<View>();
-        top->style()
-            .row()
-            .items(Align::Center)
-            .spacing(8)
-            .padding(24, 20, 24 - Dialog::kCloseInset, 12);
-        _search = top->add<TextField>(
-            tr("Search for sessions"), TextField::Size::Normal, uint16_t(Icon::Search)
-        );
-        _search->style().flex(1).minW = 200;
-        if (_create) { // not in the session picker
-            auto *createBtn =
-                top->add<Button>(tr("Create a session"), V::Primary, Button::Form::Normal);
-            createBtn->setFocusable(false);
-            createBtn->onClick = [this] {
-                auto cb = _create;
-                reject();
-                if (cb)
-                    cb();
-            };
-        }
+        auto *top = addFinderBar(content(), 12, tr("Search for sessions"), _search);
+        if (create) // not in the session picker
+            addFinderButton(*this, top, tr("Create a session"), std::move(create));
         top->add<CloseX>()->onClick = [this] { reject(); };
 
         content()->add<Separator>(false, C::FormDivider);
@@ -188,13 +199,18 @@ public:
     void setSessions(const std::vector<model::Backend::FoundSession> &sessions) {
         const std::string home = _ctx.app.platform().standardDir(plat::StandardDir::Home);
         const int64_t     now  = base::nowSecs();
-        std::vector<BrowseList::Item> items;
-        items.reserve(sessions.size());
+        std::vector<BrowseList::Item> items = _extras; // the external agents first
+        items.reserve(_extras.size() + sessions.size());
         for (const auto &s : sessions)
             items.push_back(foundSessionItem(s, home, now));
-        _loaded = true;
+        // The sessions join below the external agents, whose rows (and so the
+        // selection made meanwhile) stay where they are.
+        const int row = _list->selectedRow();
+        _loaded       = true;
         _list->setItems(std::move(items));
         applyFilter();
+        if (row > 0)
+            _list->setSelectedRow(row);
     }
     TextField &search() { return *_search; }
 
@@ -216,13 +232,13 @@ private:
         _list->setSelectedRow(0);
     }
 
-    screens::Context                        &_ctx;
-    std::function<void(const std::string &)> _pick;
-    std::function<void()>                    _create;
-    TextField                               *_search = nullptr;
-    Label                                   *_status = nullptr;
-    BrowseList                              *_list   = nullptr;
-    bool                                     _loaded = false;
+    screens::Context                   &_ctx;
+    prim::Fn<void(const std::string &)> _pick;
+    std::vector<BrowseList::Item>       _extras;
+    TextField                          *_search = nullptr;
+    Label                              *_status = nullptr;
+    BrowseList                         *_list   = nullptr;
+    bool                                _loaded = false;
 };
 
 // ── Teammate editor ─────────────────────────────────────────────────────────
@@ -286,7 +302,7 @@ private:
 
 class TeammateDialog final : public Dialog {
 public:
-    TeammateDialog(const AgentRole &role, std::function<void(const AgentRole &, bool)> done)
+    TeammateDialog(const AgentRole &role, prim::Fn<void(const AgentRole &, bool)> done)
         : Dialog(role.id.empty() ? tr("Add a teammate") : tr("Edit teammate")), _role(role),
           _done(std::move(done)) {
         namespace ag = claude::avatar_glyphs;
@@ -422,21 +438,45 @@ private:
         _preview->setBitmap(tile(_glyph, _color, int(std::lround(kPreview * std::max(k, 1.f)))));
     }
 
-    AgentRole                                    _role;
-    std::function<void(const AgentRole &, bool)> _done;
-    std::string                                  _glyph;
-    uint32_t                                     _color   = 0;
-    Image                                       *_preview = nullptr;
-    TextField                                   *_name = nullptr, *_desc = nullptr;
-    TextField                                   *_prompt = nullptr;
-    Button                                      *_save   = nullptr;
-    std::vector<GlyphSwatch *>                   _glyphs, _colors;
+    AgentRole                               _role;
+    prim::Fn<void(const AgentRole &, bool)> _done;
+    std::string                             _glyph;
+    uint32_t                                _color   = 0;
+    Image                                  *_preview = nullptr;
+    TextField                              *_name = nullptr, *_desc = nullptr;
+    TextField                              *_prompt = nullptr;
+    Button                                 *_save   = nullptr;
+    std::vector<GlyphSwatch *>              _glyphs, _colors;
 };
 
 } // namespace
 
 Clickable *addDialogCloseButton(View *parent) {
     return parent->add<CloseX>();
+}
+
+View *addFinderBar(View *content, float bottom, const char *placeholder, TextField *&search) {
+    auto *top = content->add<View>();
+    top->style()
+        .row()
+        .items(Align::Center)
+        .spacing(8)
+        .padding(24, 20, 24 - Dialog::kCloseInset, bottom);
+    search = top->add<TextField>(placeholder, TextField::Size::Normal, uint16_t(Icon::Search));
+    search->style().flex(1).minW = 200;
+    return top;
+}
+
+Button *addFinderButton(Dialog &dialog, View *bar, const char *label, prim::Fn<void()> then) {
+    auto *b = bar->add<Button>(label, V::Primary, Button::Form::Normal);
+    b->setFocusable(false);
+    b->onClick = [&dialog, then = std::move(then)] {
+        auto cb = then; // closing tears down this button (deferred)
+        dialog.reject();
+        if (cb)
+            cb();
+    };
+    return b;
 }
 
 // ── BrowseList ──────────────────────────────────────────────────────────────
@@ -489,13 +529,49 @@ void BrowseList::applyFilter(std::string_view query) {
 }
 
 void BrowseList::bindRow(View &v, int index) {
-    auto &row = static_cast<BrowseRow &>(v);
-    row.bind(_avatars, items[shown[size_t(index)]], _opt, _onContent, _radius);
+    auto       &row = static_cast<BrowseRow &>(v);
+    const Item &it  = items[shown[size_t(index)]];
+    row.bind(
+        _avatars,
+        it,
+        _opt,
+        _onContent,
+        _radius,
+        std::find(_picked.begin(), _picked.end(), it.id) != _picked.end()
+    );
     row.setChecked(index == _selected);
-    row.onClick = [this, id = items[shown[size_t(index)]].id] {
-        if (onActivated)
+    row.onClick = [this, index, id = it.id] {
+        if (_opt.multi) // a pick, not an open: the dialog's button says what next
+            togglePicked(index);
+        else if (onActivated)
             onActivated(id);
     };
+}
+
+void BrowseList::togglePicked(int index) {
+    if (index < 0 || index >= int(shown.size()))
+        return;
+    const std::string id = items[shown[size_t(index)]].id;
+    const auto        it = std::find(_picked.begin(), _picked.end(), id);
+    if (it == _picked.end())
+        _picked.push_back(id);
+    else
+        _picked.erase(it);
+    if (View *row = viewFor(index))
+        bindRow(*row, index);
+    if (onPickedChanged)
+        onPickedChanged();
+}
+
+void BrowseList::clearPicked() {
+    if (_picked.empty())
+        return;
+    _picked.clear();
+    for (int i = 0; i < int(shown.size()); ++i)
+        if (View *row = viewFor(i))
+            bindRow(*row, i);
+    if (onPickedChanged)
+        onPickedChanged();
 }
 
 void BrowseList::setSelectedRow(int row) {
@@ -546,15 +622,30 @@ bool BrowseList::navKey(const Event &e) {
 }
 
 void BrowseList::activateSelected() {
-    if (_selected < 0 || _selected >= int(shown.size()) || !onActivated)
+    if (_selected < 0 || _selected >= int(shown.size()))
         return;
-    onActivated(items[shown[size_t(_selected)]].id);
+    if (_opt.multi) { // Enter picks, as a click does
+        togglePicked(_selected);
+        return;
+    }
+    if (onActivated)
+        onActivated(items[shown[size_t(_selected)]].id);
 }
 
 void BrowseList::paint(gfx::Painter &p) {
     if (_opt.fill)
         p.fillRect(bounds(), color(_onContent ? C::Surface : C::FormBg));
     VirtualList::paint(p);
+}
+
+BrowseList::Item userItem(const model::User &u, const std::string &name) {
+    BrowseList::Item it;
+    it.id     = u.id;
+    it.title  = name;
+    it.avatar = u.avatar;
+    if (!u.name.empty() && u.name != name)
+        it.subtitle = "@" + u.name;
+    return it;
 }
 
 BrowseList::Item
@@ -588,24 +679,33 @@ foundSessionItem(const model::Backend::FoundSession &s, const std::string &home,
 
 namespace {
 
-// The finder over `source`'s sessions; without `create`, no "Create a session".
+// The finder over `source`'s sessions, if any, with `extras` listed first;
+// without `create`, no "Create a session".
 Popup *openFinder(
-    screens::Context                        &ctx,
-    Window                                  &w,
-    Avatars                                 &avatars,
-    model::Backend                          &source,
-    std::function<void(const std::string &)> pick,
-    std::function<void()>                    create
+    screens::Context                   &ctx,
+    Window                             &w,
+    Avatars                            &avatars,
+    model::Backend                     *source,
+    prim::Fn<void(const std::string &)> pick,
+    prim::Fn<void()>                    create,
+    std::vector<BrowseList::Item>       extras = {}
 ) {
-    auto  d     = std::make_unique<SessionFinder>(ctx, avatars, std::move(pick), std::move(create));
-    auto *raw   = d.get();
-    // The list arrives later; the dialog may be closed by then.
-    auto  alive = std::make_shared<bool>(true);
-    raw->onClosed = [alive] { *alive = false; };
-    source.findAgentSessions([raw, alive](std::vector<model::Backend::FoundSession> s) {
-        if (*alive)
-            raw->setSessions(s);
-    });
+    const bool shown = !extras.empty();
+    auto       d     = std::make_unique<SessionFinder>(
+        ctx, avatars, std::move(pick), std::move(create), std::move(extras)
+    );
+    auto *raw = d.get();
+    if (shown || !source) // the external agents at once, the sessions as they come
+        raw->setSessions({});
+    if (source) {
+        // The list arrives later; the dialog may be closed by then.
+        auto alive    = std::make_shared<bool>(true);
+        raw->onClosed = [alive] { *alive = false; };
+        source->findAgentSessions([raw, alive](std::vector<model::Backend::FoundSession> s) {
+            if (*alive)
+                raw->setSessions(s);
+        });
+    }
     w.showPopup(std::move(d));
     raw->search().edit().focus();
     return raw;
@@ -614,28 +714,124 @@ Popup *openFinder(
 } // namespace
 
 Popup *showSessionFinder(
-    screens::Context                        &ctx,
-    Window                                  &w,
-    Avatars                                 &avatars,
-    std::function<void(const std::string &)> pick,
-    std::function<void()>                    create
+    screens::Context                   &ctx,
+    Window                             &w,
+    Avatars                            &avatars,
+    prim::Fn<void(const std::string &)> pick,
+    prim::Fn<void()>                    create
 ) {
-    return openFinder(ctx, w, avatars, ctx.backend, std::move(pick), std::move(create));
+    return openFinder(ctx, w, avatars, &ctx.backend(), std::move(pick), std::move(create));
 }
 
 Popup *showSessionPicker(
-    screens::Context                        &ctx,
-    Window                                  &w,
-    Avatars                                 &avatars,
-    model::Backend                          &agents,
-    std::function<void(const std::string &)> pick
+    screens::Context                   &ctx,
+    Window                             &w,
+    Avatars                            &avatars,
+    model::Backend                     *agents,
+    const std::vector<ExternalAgent>   &external,
+    prim::Fn<void(const std::string &)> pick
 ) {
-    return openFinder(ctx, w, avatars, agents, std::move(pick), nullptr);
+    std::vector<BrowseList::Item> extras;
+    for (size_t i = 0; i < external.size(); ++i) {
+        BrowseList::Item &it = extras.emplace_back();
+        it.id                = str::concat({kExternalAgentId, std::to_string(i)});
+        it.title             = external[i].name;
+        it.subtitle          = external[i].command;
+        it.titleIcon         = uint16_t(Icon::Bot);
+        it.searchKey         = utf8::foldCase(external[i].name + "\n" + external[i].command);
+    }
+    return openFinder(ctx, w, avatars, agents, std::move(pick), nullptr, std::move(extras));
 }
 
-Popup *showTeammateDialog(
-    Window &w, const AgentRole &role, std::function<void(const AgentRole &, bool)> done
-) {
+std::vector<ExternalAgent> parseExternalAgents(std::string_view text) {
+    std::vector<ExternalAgent> out;
+    for (const std::string_view line : str::split(text, '\n')) {
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos)
+            continue;
+        const std::string_view name = str::trim(line.substr(0, colon));
+        const std::string_view cmd  = str::trim(line.substr(colon + 1));
+        if (!name.empty() && !cmd.empty())
+            out.push_back({std::string(name), std::string(cmd)});
+    }
+    return out;
+}
+
+Popup *showExternalAgentDialog(Window &w, const ExternalAgent &agent, std::string prompt) {
+    auto  dialog = std::make_unique<Dialog>(i18n::arg(tr("Ask %1"), agent.name), 640);
+    auto *card   = dialog.get();
+    auto *edit   = card->content()->add<TextEdit>();
+    edit->style().padding(10);
+    edit->setFont(Font::Field);
+    edit->setBackground(C::FormBg, 6);
+    edit->setBorder(C::FieldBorder);
+    edit->setMinLines(9);
+    edit->setMaxLines(15);
+    edit->setText(std::move(prompt));
+    auto toEnd = [edit] {
+        const uint32_t end = uint32_t(edit->text().size());
+        edit->setSelection(end, end);
+        edit->focus();
+    };
+    auto *notice = styledLabel(
+        card->content(), "", pxFont(13, text::Weight::Regular, color(C::FormTextMuted))
+    );
+    auto presets = std::make_unique<View>();
+    presets->style().row().spacing(8);
+    auto preset = [&](const char *label, const char *question) {
+        presets->add<Button>(label, V::Secondary, Button::Form::Normal)->onClick = [=] {
+            toEnd();
+            edit->insertText(question);
+        };
+    };
+    preset(
+        tr("Why?"), tr("Explain why we're seeing this, why it matters, and what you need from me.")
+    );
+    preset(
+        tr("Sure"), tr("I agree with the quoted proposal. Go ahead with it and tell me the result.")
+    );
+    auto *send = Dialog::makeButton(tr("Send"), V::Primary);
+    card->addButtonRow(send, Dialog::makeButton(tr("Cancel"), V::Secondary), presets.release());
+    auto alive     = std::make_shared<bool>(true); // the command may outlive the dialog
+    card->onClosed = [alive] { *alive = false; };
+    send->onClick  = [card, edit, notice, send, command = agent.command, alive] {
+        send->setEnabled(false);
+        notice->setText(tr("Sending…"));
+        auto result = std::make_shared<base::RunResult>();
+        model::runInBackground(
+            app()->platform(),
+            [result, command, input = edit->text()] {
+                base::RunOptions options;
+                options.input     = input;
+                options.timeoutMs = 30000;
+                *result           = base::run("bash", {"-c", command}, options);
+            },
+            [card, notice, send, result, alive] {
+                if (!*alive)
+                    return;
+                if (result->started && !result->timedOut && result->code == 0) {
+                    card->accept();
+                    return;
+                }
+                notice->setText(tr("The agent's command failed."));
+                send->setEnabled(true);
+            }
+        );
+    };
+    edit->onKey = [send](const Event &e) {
+        if (e.key != plat::Key::Enter || (e.mods & kModMask) != plat::primaryMod())
+            return false;
+        if (send->enabled())
+            send->onClick();
+        return true;
+    };
+    w.showPopup(std::move(dialog));
+    toEnd();
+    return card;
+}
+
+Popup *
+showTeammateDialog(Window &w, const AgentRole &role, prim::Fn<void(const AgentRole &, bool)> done) {
     auto  d   = std::make_unique<TeammateDialog>(role, std::move(done));
     auto *raw = d.get();
     w.showPopup(std::move(d));
@@ -643,7 +839,7 @@ Popup *showTeammateDialog(
     return raw;
 }
 
-Popup *showRemoveTeammateDialog(Window &w, const std::string &name, std::function<void()> remove) {
+Popup *showRemoveTeammateDialog(Window &w, const std::string &name, prim::Fn<void()> remove) {
     auto d = Dialog::confirm(
         tr("Remove teammate"),
         i18n::arg(

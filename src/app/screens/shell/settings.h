@@ -2,7 +2,6 @@
 // Settings dialog's choices (app/screens/settings), in
 // <configDir>/settings.json (app/identity.h; tests and the demo recorder
 // point HOME/XDG_CONFIG_HOME at a throwaway directory), written owner-only.
-// The first start imports the settings of earlier versions (app/legacy).
 // The secrets — API keys, the Slack app secret and token, the GIPHY key —
 // are not in the file but in the secret store (base/secret.h), unless that
 // store refuses them.
@@ -14,9 +13,13 @@
 #include "ui/ui.h"
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+#include "prim/fn.h"
 
 namespace shell {
 
@@ -39,12 +42,17 @@ struct Settings {
     ui::ThemeMode theme       = ui::ThemeMode::System;
     int           threadWidth = 360;  // thread panel width, px
     bool          useTray     = true; // the tray icon; the window's close hides it there
+    bool          showRail    = true; // the workspace rail; the footer's toggle hides it
 
     // ── Appearance ──────────────────────────────────────────────────────────
     int                      paletteLight = 0, paletteDark = 1; // ui::Palette per content mode
     ui::CustomPalette        custom;
-    int                      fontSize = 1; // 0 small, 1 medium, 2 large (App::setUserTextScale)
-    std::string              language = "system"; // "system", "en", "ja"
+    std::string              uiFont; // font family (text::setUiFamily); empty = the default
+    int                      fontSize    = 1;   // 0 small, 1 medium, 2 large, 3 custom (fontScale)
+    int                      fontPercent = 100; // custom: % of medium
+    std::string              language    = "system"; // "system", "en", "ja" (app_i18n::known)
+    // The system language whose download offer was turned down (asked once).
+    std::string              declinedLanguage;
     bool                     use24h = false, threadsInline = false, linkPreviews = true;
     // use24h came from the file; without it the clock follows the language
     // (Japanese convention is 24-hour).
@@ -53,6 +61,12 @@ struct Settings {
     // The composer reads *x* as Markdown's italic, **x** as bold (shell::
     // markdownFormatting); what is sent is mrkdwn either way.
     bool                     markdownFormatting = false;
+    // Text smileys become emoji as they are typed ("it works :)" shows "it
+    // works 🙂" once the word ends), the pairs being smileyMap: one to a line,
+    // the smiley, then the emoji — its shortcode or the character
+    // (mrkdwn/smileys.h). Empty: the usual set.
+    bool                     smileyToEmoji      = true;
+    std::string              smileyMap;
     // The spell checker's languages (the spell backend's
     // codes, "en_US" / "en-US"); empty = the system language's.
     std::vector<std::string> spellLanguages;
@@ -61,7 +75,24 @@ struct Settings {
     // (model::Backend::NamesMode).
     int                      names        = 0;
     bool                     showAgentsApps = true, unreadsOnly = false;
+    // Slack Connect channels and DMs in their own External connections
+    // section; off, they stay in Channels / Direct messages.
+    bool                     externalSection                    = true;
+    // Direct messages/Sessions and External connections above Starred,
+    // custom sections and Channels; off, the existing order is unchanged.
+    bool                     directAndExternalFirst             = false;
+    // "Show only unread conversations" also hides the read ones in the
+    // user's own sections / in Starred (off: those are always listed).
+    bool                     unreadsOnlyAppliesToCustomSections = false;
+    bool                     unreadsOnlyAppliesToStarred        = false;
     bool                     animateEmoji = true, animateMedia = true;
+    // A GIF too long to keep decoded plays a frame at a time from its file
+    // (more CPU, so off by default); off, it shows its first frame.
+    bool                     playLargeGifs  = false;
+    // The message toolbar's one-click reactions: 0 off, 1 the most used (the
+    // emoji picker's Frequently used), 2 quickReactionNames.
+    int                      quickReactions = 0;
+    std::vector<std::string> quickReactionNames;
     bool                     customTrayIcon = false;
     // Claude Code workspaces: the footer's zen toggle (hide the tool-call
     // cards), per workspace: the keys of the
@@ -70,15 +101,36 @@ struct Settings {
     std::string              trayIconPath; // the picture for the custom tray icon
 
     // ── Composer state ──────────────────────────────────────────────────────
-    std::vector<std::string> emojiRecent;       // picked emoji names, newest first
-    int                      emojiSkinTone = 0; // 0 default, 2-6
-    std::string              lastAttachDir;     // the attach chooser's last folder
+    std::vector<std::string>                emojiRecent;       // picked emoji names, newest first
+    std::map<std::string, int, std::less<>> emojiUsage;        // counts for picker searches
+    std::map<std::string, int, std::less<>> mentionUsage;      // @ list picks, by user id
+    int                                     emojiSkinTone = 0; // 0 default, 2-6
+    std::string                             lastAttachDir;     // the attach chooser's last folder
 
     // ── Notifications ───────────────────────────────────────────────────────
     bool        notifications = true;
     int         notifyLevel   = 0; // 0 all new messages, 1 DMs and mentions only
+    // The app icon badge (Dock, taskbar, launcher): 0 all unread messages (a
+    // dot when there is no DM or mention to count), 1 DMs and mentions only.
+    int         badgeLevel    = 1;
+    // The workspace icons' dots on the rail: 0 all unread messages (blue for
+    // anything the sidebar paints unread), 1 by notification level (blue
+    // only for channels at "All new messages"). Red, DMs and mentions, either way.
+    int         railDotLevel  = 1;
     bool        notifyHuddles = true, boldMentionsOnly = true, notifySound = true;
-    std::string soundId = "bundled:notify";
+    // Off: no OS notification at all, only the sound (when that's on).
+    bool        notifyPopups        = true;
+    // On: a conversation (a thread on its own) alerts once, then stays
+    // quiet until it's read (or kNotifyOnceExpirySecs passes).
+    bool        notifyOnceUntilRead = false;
+    // On (Wayland): clicking a notification focuses msga where it already is
+    // instead of recreating its toplevel, which the compositor would open on
+    // the current workspace (Window::activateInPlace).
+    bool        notifyKeepInPlace   = false;
+    // On: a new DM, mention or reply in a followed thread flags the unfocused
+    // window (Window::requestAttention). Off by default: GNOME notifies twice.
+    bool        requestAttention    = false;
+    std::string soundId             = "bundled:notify";
 
     // ── AI assistance ───────────────────────────────────────────────────────
     std::vector<AiProvider> ai;            // presets first
@@ -86,12 +138,17 @@ struct Settings {
     std::string             aiLanguage;    // "" = follow the app language
     std::string             voiceGlossary; // one term per line
     bool                    voiceCleanup = true;
+    // Ask agent's own commands, "Name: Bash command" a line.
+    std::string             externalAgents;
 
     // ── Storage / System ────────────────────────────────────────────────────
-    int         cacheLimitMb    = 250;
+    int         cacheLimitMb = 250;
+    std::string downloadsDir; // save dialogs start here; "" = the system's Downloads
     bool        autoUpdates     = true;
     int64_t     lastUpdateCheck = 0; // unix seconds, 0 = never
     bool        minimizeToTray  = false;
+    // Start hidden in the tray (also the --start-minimized option).
+    bool        startInTray     = false;
     int         presence        = 0;    // 0 while running, 1 while using, 2 official apps
     bool        slackSession    = true; // false = app keys (OAuth + Socket Mode)
     std::string slackClientId, slackClientSecret, slackAppToken, giphyKey;
@@ -106,6 +163,12 @@ struct Settings {
     };
     std::vector<SectionSortPref> sidebarSorts;
     bool                         trayMonochrome = true; // the custom tray icon turned monochrome
+    // Collapsed sidebar sections (sectionKey), per workspace. Only collapsed
+    // sections are stored.
+    struct SectionCollapsedPref {
+        std::string workspace, section;
+    };
+    std::vector<SectionCollapsedPref> sidebarCollapsed;
 
     // ── Claude Code ─────────────────────────────────────────────────────────
     // The folder the last session started in (claudeCode/lastDir; "" = home),
@@ -119,12 +182,12 @@ struct Settings {
     std::vector<RecentDir>                           claudeRecentDirs;
     std::vector<std::pair<std::string, std::string>> claudeTeammateDirs; // role id → folder
 
-    float       fontScale() const { return fontSize == 0 ? 0.9f : fontSize == 2 ? 1.15f : 1.f; }
+    float              fontScale() const; // App::setUserTextScale
     // The palettes and custom palette into the toolkit (ui::setPalette …).
-    void        applyPalettes() const;
-    bool        zenMode(std::string_view workspaceKey) const;
-    void        setZenMode(const std::string &workspaceKey, bool on);
-    AiProvider *provider(std::string_view id);
+    void               applyPalettes() const;
+    bool               zenMode(std::string_view workspaceKey) const;
+    void               setZenMode(const std::string &workspaceKey, bool on);
+    AiProvider        *provider(std::string_view id);
     const AiProvider  *provider(std::string_view id) const;
     // The language AI features answer in: the one picked, else the app
     // language's — the OS locale's language for "system", so "sv" for a
@@ -134,6 +197,16 @@ struct Settings {
     // (MSGA_GIPHY_KEY in credentials.cmake; "" when the build has none).
     std::string        effectiveGiphyKey() const;
     static std::string buildGiphyKey();
+
+    // The three one-click reactions the toolbar shows (none when off), topped
+    // up with :white_check_mark: :eyes: :raised_hands:. With `usable`, only
+    // the names it accepts (the open workspace's emoji) are taken.
+    using EmojiFilter = prim::Fn<bool(std::string_view)>;
+    std::vector<std::string> oneClickReactions(const EmojiFilter &usable = {}) const;
+    // Keeps each of `before`'s names that `names` still has in its place, the
+    // rest filling the freed places in order: the toolbar's buttons don't
+    // move under the pointer when one use reorders the most used.
+    static void keepPlaces(const std::vector<std::string> &before, std::vector<std::string> &names);
 
     // Missing or broken files leave the defaults.
     static Settings    load(const std::string &path);

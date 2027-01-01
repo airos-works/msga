@@ -1,8 +1,11 @@
 #include "app/screens/messages/emoji_picker.h"
 
 #include "app/mrkdwn/emoji.h"
+#include "app/screens/messages/add_emoji.h"
 #include "app/screens/common/icon_button.h"
+#include "app/screens/common/service_mark.h"
 #include "app/screens/messages/image_cache.h"
+#include "app/screens/messages/rich.h"
 #include "base/i18n.h"
 #include "base/str.h"
 #include "base/utf8.h"
@@ -10,8 +13,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
+#include <tuple>
 #include <vector>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -31,6 +38,10 @@ std::vector<std::string> &recents() {
     static std::vector<std::string> r;
     return r;
 }
+EmojiPicker::Usage &usage() {
+    static EmojiPicker::Usage counts;
+    return counts;
+}
 int g_tone = 0;
 
 EmojiPicker::StateObserver &stateObserver() {
@@ -40,7 +51,7 @@ EmojiPicker::StateObserver &stateObserver() {
 
 void stateChanged() {
     if (stateObserver())
-        stateObserver()(recents(), g_tone);
+        stateObserver()(recents(), g_tone, usage());
 }
 
 std::string toneGlyph(int tone) {
@@ -159,8 +170,8 @@ public:
     }
     const std::vector<Section> &sections() const { return _sections; }
 
-    std::function<void(const std::string &)> onPick;
-    ScrollView                              *scroll = nullptr;
+    prim::Fn<void(const std::string &)> onPick;
+    ScrollView                         *scroll = nullptr;
 
     SizeF measureContent(float availW, float) override { return {availW, _contentH}; }
     bool  onEvent(Event &e) override {
@@ -201,6 +212,7 @@ public:
         const float top   = scroll ? scroll->scrollOffset() : 0,
                     vh    = scroll ? scroll->height() : height();
         const float scale = windowScale();
+        double      next  = -1;
         std::string tg; // the tone's glyph, once a cell is shaped
         for (const Row &r : _rows) {
             if (r.y + r.h < top || r.y > top + vh)
@@ -246,12 +258,14 @@ public:
                         )
                     );
                 } else if (!c.image.empty()) {
-                    const int px = int(std::lround(24 * scale));
-                    if (auto b = _ctx.images.get(ImageCache::Ref{c.image, px, px}, this))
-                        p.drawBitmap(b->view(), {cr.x + 6, cr.y + 6, 24, 24});
+                    const double left =
+                        paintEmoji(_ctx, p, c.image, {cr.x + 6, cr.y + 6, 24, 24}, this);
+                    if (left >= 0)
+                        next = next < 0 ? left : std::min(next, left);
                 }
             }
         }
+        _anim.schedule(next);
     }
 
 private:
@@ -284,6 +298,7 @@ private:
     }
 
     Context                                   &_ctx;
+    EmojiFrameTimer                            _anim{_ctx, *this};
     std::vector<Cell>                          _cells;
     std::vector<Section>                       _sections;
     std::vector<Row>                           _rows;
@@ -306,6 +321,7 @@ public:
     void paintOver(gfx::Painter &p) override {
         if (checked())
             p.fillRect({0, height() - 2, width(), 2}, color(C::Accent));
+        IconButton::paintOver(p);
     }
 };
 
@@ -325,6 +341,10 @@ constexpr CatDef kCatIcons[] = {
 };
 
 } // namespace
+
+gfx::Icon EmojiPicker::tabIcon(size_t i) const {
+    return static_cast<const CatTab *>(_tabs[i])->icon();
+}
 
 EmojiPicker::EmojiPicker(Context &ctx, Pick onPick) : _ctx(ctx), _onPick(std::move(onPick)) {
     setCard(false);
@@ -351,6 +371,27 @@ EmojiPicker::EmojiPicker(Context &ctx, Pick onPick) : _ctx(ctx), _onPick(std::mo
     // button while choosing.
     auto *bottom      = add<View>();
     bottom->style().row().padding(2, 0).spacing(2).items(Align::Center).noShrink();
+    // Left: "Add emoji", where the workspace can take one (greyed out with
+    // the reason when it can't: Slack signed in by OAuth, a server with
+    // custom emoji turned off). The picker gives way to the file chooser.
+    if (const Backend::EmojiUpload up = ctx.backend().emojiUpload(); up.shown) {
+        auto *add = bottom->add<Clickable>();
+        add->setLook({C::None, C::FormHighlight, C::FormHighlight, C::FormHighlightStrong, 4});
+        add->style().row().padding(6, 3).spacing(4).items(Align::Center);
+        add->add<IconView>(Icon::Plus, 14, C::FormTextMuted)->setHitTransparent(true);
+        add->add<Label>(tr("Add emoji"), Font::Caption, C::FormTextMuted)->setHitTransparent(true);
+        add->setTooltip(up.blocked.empty() ? std::string(tr("Add a custom emoji")) : up.blocked);
+        add->setEnabled(up.blocked.empty());
+        add->onClick = [this] {
+            ui::Window  *w = window();
+            Context     &c = _ctx;
+            PickerReturn back{anchor(), _onPick}; // back here once it's added
+            close();
+            if (w)
+                showAddEmoji(c, *w, std::move(back));
+        };
+        _addEmoji = add;
+    }
     bottom->add<View>()->style().flex(1);
     _toneRow = bottom->add<View>();
     _toneRow->style().row().spacing(2);
@@ -379,6 +420,44 @@ EmojiPicker::EmojiPicker(Context &ctx, Pick onPick) : _ctx(ctx), _onPick(std::mo
     };
     _skinBtn = skin;
     filter({});
+    // Custom emoji that change while it's open (one just added, a reload)
+    // show at once: the search, as typed, again.
+    _shownRev = ctx.store().customEmojiRevision();
+    _observer = ctx.store.observe(model::Store::kAnyConv, [this](const model::Change &) {
+        const uint64_t rev = _ctx.store().customEmojiRevision();
+        if (rev == _shownRev)
+            return;
+        _shownRev = rev;
+        filter(str::trim(_search->text()));
+    });
+}
+
+EmojiPicker::~EmojiPicker() {
+    _ctx.store.unobserve(_observer);
+}
+
+View *EmojiPicker::addGlyph(View *parent, Context &ctx, const std::string &name, float size) {
+    const model::Store::EmojiGlyph g = ctx.store().emojiFor(name);
+    if (!g.image.empty()) {
+        auto *img = parent->add<CachedImage>(ctx.images, g.image);
+        img->setPlaceholder(C::None);
+        img->setAnimated(true, true);
+        img->style().size(size, size);
+        return img;
+    }
+    if (!g.unicode.empty())
+        return parent->add<Label>(g.unicode, Font::Body);
+    // Unknown here (another workspace's emoji): the name, cut to the cell.
+    auto *l = parent->add<Label>(":" + name + ":", Font::Small, C::FormTextMuted);
+    l->setMaxLines(1);
+    l->style().maxW = size;
+    return l;
+}
+
+std::string EmojiPicker::withSkinTone(const std::string &name) {
+    if (!g_tone || name.find("::") != std::string::npos || !emoji::supportsSkinTone(name))
+        return name;
+    return str::concat({name, "::skin-tone-", str::number(int64_t(g_tone))});
 }
 
 EmojiPicker *EmojiPicker::show(Window &w, RectF anchor, Context &ctx, Pick onPick) {
@@ -387,6 +466,11 @@ EmojiPicker *EmojiPicker::show(Window &w, RectF anchor, Context &ctx, Pick onPic
     auto *raw = static_cast<EmojiPicker *>(w.showPopup(std::move(p)));
     raw->_search->focus();
     return raw;
+}
+
+void EmojiPicker::search(std::string_view query) {
+    _search->setText(query);
+    filter(query);
 }
 
 int EmojiPicker::selected() const {
@@ -412,10 +496,13 @@ int EmojiPicker::skinTone() const {
     return g_tone;
 }
 
-void EmojiPicker::restoreState(std::vector<std::string> recent, int tone) {
+void EmojiPicker::restoreState(std::vector<std::string> recent, int tone, Usage counts) {
     if (recent.size() > size_t(kRecentMax))
         recent.resize(kRecentMax);
+    for (const std::string &name : recent)
+        counts.try_emplace(name, 1); // older settings recorded picks without counts
     recents() = std::move(recent);
+    usage()   = std::move(counts);
     g_tone    = tone >= 2 && tone <= 6 ? tone : 0;
 }
 
@@ -479,13 +566,18 @@ bool EmojiPicker::onEvent(Event &e) {
 
 void EmojiPicker::pick(const std::string &name) {
     // The tone-stripped name leads "Frequently used".
-    const std::string base = name.substr(0, name.find("::"));
-    auto             &r    = recents();
-    r.erase(std::remove(r.begin(), r.end(), base), r.end());
-    r.insert(r.begin(), base);
-    if (r.size() > size_t(kRecentMax))
-        r.resize(kRecentMax);
-    stateChanged();
+    if (_remember) {
+        const std::string base  = name.substr(0, name.find("::"));
+        int              &count = usage()[base];
+        if (count < std::numeric_limits<int>::max())
+            ++count;
+        auto &r = recents();
+        r.erase(std::remove(r.begin(), r.end(), base), r.end());
+        r.insert(r.begin(), base);
+        if (r.size() > size_t(kRecentMax))
+            r.resize(kRecentMax);
+        stateChanged();
+    }
     Pick cb = std::move(_onPick);
     close(); // deferred destruction: members stay valid for the rest of this call
     if (cb)
@@ -497,6 +589,12 @@ void EmojiPicker::filter(std::string_view q) {
     std::vector<EmojiGrid::Section> sections;
     _tabSection.clear();
     std::vector<Icon> icons;
+    // ":wave:" and a ":wav" on its way there search as "wave" and "wav".
+    q = str::trim(q);
+    if (q.starts_with(':'))
+        q.remove_prefix(1);
+    if (q.ends_with(':'))
+        q.remove_suffix(1);
     _searching                  = !q.empty();
     const model::Store &store   = _ctx.store();
     const auto         &customs = store.customEmojiImages();
@@ -512,11 +610,10 @@ void EmojiPicker::filter(std::string_view q) {
             cells.push_back(std::move(c));
     };
     if (_searching) {
-        // One "Search results" section: workspace emoji first, then every
-        // built-in whose name contains the query.
-        // The query folded once, the names folded once (the workspace's per
-        // picker until they change; built-in names are folded as they are).
-        const std::string fq = utf8::foldCase(q);
+        // Match either a shortcode or its space-separated name.
+        const std::string fq        = utf8::foldCase(q);
+        std::string       shortcode = fq;
+        std::replace(shortcode.begin(), shortcode.end(), ' ', '_');
         if (_customRev != store.customEmojiRevision()) {
             _customRev = store.customEmojiRevision();
             _customFolded.clear();
@@ -524,20 +621,44 @@ void EmojiPicker::filter(std::string_view q) {
             for (const auto &c : customs)
                 _customFolded.push_back(utf8::foldCase(c.name));
         }
-        std::vector<EmojiGrid::Cell> hits;
+        struct Hit {
+            EmojiGrid::Cell             cell;
+            std::tuple<bool, int, bool> rank;
+        };
+        const auto matches = [&](std::string_view name) {
+            return utf8::containsPrefolded(name, fq) ||
+                   (shortcode != fq && utf8::containsPrefolded(name, shortcode));
+        };
+        std::vector<Hit> hits;
+        const auto       addHit = [&](EmojiGrid::Cell cell, std::string_view name) {
+            const auto count = usage().find(std::string_view(cell.name));
+            hits.push_back(
+                {std::move(cell),
+                 {name != fq && name != shortcode,
+                  count == usage().end() ? 0 : -count->second,
+                  !name.starts_with(fq) && !name.starts_with(shortcode)}}
+            );
+        };
         for (size_t i = 0; i < customs.size(); ++i)
-            if (utf8::containsPrefolded(_customFolded[i], fq))
-                hits.push_back(
-                    {std::string(customs[i].name), {}, std::string(customs[i].image), false}
+            if (matches(_customFolded[i]))
+                addHit(
+                    {std::string(customs[i].name), {}, std::string(customs[i].image), false},
+                    _customFolded[i]
                 );
         emoji::forEachName([&](std::string_view n) {
-            if (utf8::containsPrefolded(n, fq)) // only a hit's glyph is decoded
-                hits.push_back(
-                    {std::string(n), emoji::toUnicode(n), {}, emoji::supportsSkinTone(n)}
-                );
+            if (matches(n)) // only a hit's glyph is decoded
+                addHit({std::string(n), emoji::toUnicode(n), {}, emoji::supportsSkinTone(n)}, n);
             return true;
         });
-        add(tr("Search results"), Icon::Search, false, std::move(hits));
+        if (hits.size() > 1)
+            prim::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
+                return a.rank < b.rank;
+            });
+        std::vector<EmojiGrid::Cell> results;
+        results.reserve(hits.size());
+        for (Hit &hit : hits)
+            results.push_back(std::move(hit.cell));
+        add(tr("Search results"), Icon::Search, false, std::move(results));
     } else {
         std::vector<EmojiGrid::Cell> freq;
         for (const std::string &n : recents()) {
@@ -575,7 +696,11 @@ void EmojiPicker::filter(std::string_view q) {
         custom.reserve(customs.size());
         for (const auto &c : customs)
             custom.push_back({std::string(c.name), {}, std::string(c.image), false});
-        add(tr("Custom"), Icon::SlackMark, true, std::move(custom));
+        // The workspace's own emoji: under its service's mark.
+        add(tr("Custom"),
+            screens::serviceMark(_ctx.backend().service()).value_or(Icon::Sparkles),
+            true,
+            std::move(custom));
     }
     _grid->setContent(std::move(cells), std::move(sections));
     _scroll->scrollTo(0);

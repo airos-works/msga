@@ -37,9 +37,29 @@ struct AiReply {
     std::string text;
 };
 
+// A conversation's bookmarks ("bookmarks": [{title, link, emoji}]).
+struct Bookmarks {
+    model::ConvRef               conv = model::kNoConv;
+    std::vector<model::Bookmark> items;
+};
+
 struct Canvas {
     model::ConvRef conv = model::kNoConv;
     std::string    htmlPath; // absolute; the inner HTML of Slack's quip-canvas-content
+};
+
+// A workflow ("workflows": [{trigger, title, description, author, form}]),
+// featured by a conversation ("featuredWorkflows": [trigger]) or bookmarked
+// ({"workflow": trigger} in its "bookmarks"). Its form, in the model's terms:
+// {title, submit, close, fields: [{kind, label, hint, placeholder,
+// optional, multi, options: [text]}]}, kind one of text, paragraph,
+// number, people, channels, checkboxes, radio, select, date, time,
+// datetime, note. Submitted, `author` posts the answers where it started.
+// No form: it just posts that it ran.
+struct Workflow {
+    model::WorkflowLink link;
+    std::string         author; // a user id
+    model::Form         form;   // id "" = none
 };
 
 // What the fixture holds beyond the Store's data.
@@ -52,6 +72,9 @@ struct Fixture {
     std::vector<AiReply>   aiReplies;
     std::string            aiDefault;
     std::vector<Canvas>    canvases;
+    std::vector<Bookmarks> bookmarks;
+    std::vector<Workflow>  workflows;
+    const Workflow        *workflow(const std::string &trigger) const;
 };
 
 // Loads `path` (a directory holding fixture.json, or a .json file) into

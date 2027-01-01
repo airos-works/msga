@@ -1,7 +1,5 @@
 // The app's identity, shared with earlier versions (app/identity.h): its
-// directories, its launcher entry, and handing a launch to a running earlier
-// version. (The import of earlier versions' settings and caches is
-// app/legacy, tested there.)
+// directories and its launcher entry.
 #include "app/auth/workspaces.h"
 #include "app/identity.h"
 #include "base/file.h"
@@ -13,14 +11,7 @@
 #include "screens/shell/settings.h"
 #include "ui/ui.h"
 
-#include <cstring>
 #include <memory>
-#include <thread>
-#ifndef _WIN32
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -40,14 +31,18 @@ namespace {
 
 } // namespace
 
-#if !defined(_WIN32) && !defined(__APPLE__)
+#ifdef MSGA_FREEDESKTOP // a port build keeps none of them (no earlier version ran there)
 TEST("identity: the directories earlier versions used") {
     // plat's own directories (the headless backend's in tests) + the
     // organization "msga" and application "MSGA" names under them.
     plat::App        &pa     = app().platform();
     const std::string config = pa.standardDir(plat::StandardDir::Config);
     const std::string data   = pa.standardDir(plat::StandardDir::Data);
+#ifdef MSGA_FLATPAK
+    CHECK_STR(identity::appId(), "com.nisdos.msga"); // the Flatpak's .desktop id
+#else
     CHECK_STR(identity::appId(), "msga");
+#endif
     CHECK_STR(identity::configDir(pa), config + "/msga");
     CHECK_STR(identity::dataDir(pa), data + "/msga/MSGA");
     CHECK_STR(identity::cacheDir(pa), pa.standardDir(plat::StandardDir::Cache) + "/msga/MSGA");
@@ -59,18 +54,18 @@ TEST("identity: the directories earlier versions used") {
 }
 #endif
 
-TEST("desktop entry: the launcher earlier versions installed") {
+TEST("desktop entry: the launcher advertises both URL schemes") {
     const std::string e = shell::desktopEntry("/opt/my apps/msga", "/d/icons/msga.png");
     CHECK(e.find("Exec=\"/opt/my apps/msga\" %u\n") != std::string::npos);
     CHECK(e.find("Icon=/d/icons/msga.png\n") != std::string::npos);
     CHECK(e.find("Name=MSGA\n") != std::string::npos);
     CHECK(e.find("StartupWMClass=msga\n") != std::string::npos);
-    CHECK(e.find("MimeType=x-scheme-handler/msga;\n") != std::string::npos);
+    CHECK(e.find("MimeType=x-scheme-handler/msga;x-scheme-handler/slack;\n") != std::string::npos);
     CHECK(
         shell::desktopEntry("/usr/bin/msga", "msga").find("Exec=/usr/bin/msga %u\n") !=
         std::string::npos
     );
-#ifdef __linux__
+#ifdef MSGA_FREEDESKTOP
     plat::App        &pa   = app().platform();
     const std::string data = pa.standardDir(plat::StandardDir::Data);
     const std::string path = file::join(data, "applications/msga.desktop");
@@ -93,40 +88,3 @@ TEST("desktop entry: the launcher earlier versions installed") {
 #endif
 #endif
 }
-
-#if !defined(_WIN32)
-TEST("identity: a running earlier version takes the launch") {
-    // No earlier version running: nobody listens, the launch is ours.
-    CHECK_FALSE(identity::handOffToEarlierVersion("msga://x"));
-    // An earlier version's local socket: $TMPDIR/msga-<home folder name>,
-    // reading one string (a big-endian byte length, then UTF-16BE; checked
-    // against a running earlier version by hand).
-    std::string tmp = base::env("TMPDIR");
-    if (tmp.empty())
-        tmp = "/tmp";
-    const std::string path = tmp + "/msga-" + std::string(file::baseName(base::env("HOME")));
-    ::unlink(path.c_str());
-    const int srv = socket(AF_UNIX, SOCK_STREAM, 0);
-    REQUIRE(srv >= 0);
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    std::memcpy(a.sun_path, path.c_str(), path.size());
-    REQUIRE(bind(srv, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0);
-    REQUIRE(listen(srv, 1) == 0);
-    std::string got;
-    std::thread t([&] {
-        const int c = accept(srv, nullptr, nullptr);
-        char      buf[256];
-        ssize_t   n;
-        while ((n = ::read(c, buf, sizeof buf)) > 0)
-            got.append(buf, size_t(n));
-        close(c);
-    });
-    CHECK(identity::handOffToEarlierVersion("msga://o?\xC3\xA9"));
-    t.join();
-    close(srv);
-    ::unlink(path.c_str());
-    // Byte length 20, then UTF-16BE.
-    CHECK(got == std::string("\0\0\0\x14\0m\0s\0g\0a\0:\0/\0/\0o\0?\0\xE9", 24));
-}
-#endif

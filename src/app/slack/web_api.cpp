@@ -2,12 +2,29 @@
 
 #include <algorithm>
 
+#include "base/crypto.h"
 #include "base/str.h"
 #include "plat/plat.h"
 
 #include <cstdlib>
 
 namespace slack {
+namespace {
+bool isOrgMethod(std::string_view method) {
+    // TODO cache this and update as we encounter 'team_is_restricted' error?
+    static constexpr std::string_view kOrg[] = {
+        "activity.feed",
+        "client.counts",
+        "subscriptions.thread.getView",
+        "subscriptions.thread.getTimestamps",
+        "commands.list",
+        "drafts.list",
+        "messages.list",
+    };
+    return std::ranges::find(kOrg, method) != std::ranges::end(kOrg) ||
+           method.starts_with("users.channelSections.");
+}
+} // namespace
 
 std::string apiBase(const Auth &auth) {
     // Read per call (a getenv is cheap next to a request): test suites with
@@ -16,6 +33,13 @@ std::string apiBase(const Auth &auth) {
     if (override && *override)
         return override;
     return auth.base.empty() ? std::string(kApiBase) : auth.base;
+}
+
+std::string hostApiBase(std::string_view url) {
+    net::Url u;
+    if (!u.parse(str::trim(url)) || u.scheme != "https" || u.host.empty())
+        return {};
+    return str::concat({"https://", u.host, "/api/"});
 }
 
 void addAuthHeaders(std::vector<net::Header> &headers, const Auth &auth) {
@@ -73,28 +97,68 @@ downloadAuth(std::string_view url, const std::vector<TeamAuth> &signedIn, const 
     return onScreen;
 }
 
+void addFileAuthHeaders(std::vector<net::Header> &headers, const Auth &auth, std::string_view url) {
+    net::Url   file, api;
+    const bool apiOrigin = file.parse(url) && api.parse(apiBase(auth)) &&
+                           file.scheme == api.scheme && file.host == api.host &&
+                           file.port == api.port;
+    if (apiOrigin || downloadAuth(url, {}, &auth))
+        addAuthHeaders(headers, auth);
+}
+
 namespace {
 
 // The answer parsed on the net worker (a users.list page or a history
 // page is hundreds of KB of JSON); the UI thread gets the Document ready.
 class ApiAnswer final : public net::Handler {
 public:
-    void finished(net::Response &r) override { error = parseApiResponse(std::move(r), &doc); }
+    void finished(net::Response &r) override {
+        // The body's hash first (the parse consumes it): a poll tells an
+        // answer identical to the last one without mapping it again.
+        const uint64_t h = r.error.empty() ? crypto::fnv1a(r.body) : 0;
+        error            = parseApiResponse(std::move(r), &doc);
+        doc.setSourceHash(h);
+    }
     json::Document doc;
     std::string    error;
 };
 
 } // namespace
 
+void addParam(std::string &form, std::string_view key, std::string_view value) {
+    if (!form.empty())
+        form += '&';
+    form += net::percentEncode(key);
+    form += '=';
+    form += net::percentEncode(value);
+}
+
 net::RequestId apiCall(
     net::Client &client, const Auth &auth, std::string_view method, std::string form, ApiDone done
 ) {
+    // Grid: the org's methods go with the org token, on the org's host.
+    Auth       org;
+    const bool toOrg = !auth.orgToken.empty() && isOrgMethod(method);
+    if (toOrg) {
+        org.token  = auth.orgToken;
+        org.cookie = auth.cookie;
+        org.base   = auth.orgBase.empty() ? auth.base : auth.orgBase;
+
+        // This could be removed, I don't think the web client actually sends it.
+        // But it contradicts a comment in slack_backend.cpp, which states that
+        // enterprise api needs the team_id, so for now leave it in, slack doesn't
+        // seem to care
+        if (!auth.orgTeamId.empty() && form.find("team_id=") == std::string::npos)
+            addParam(form, "team_id", auth.orgTeamId);
+    }
+    const Auth &use = toOrg ? org : auth;
+
     net::Request req;
     req.method = "POST";
-    req.url    = apiBase(auth).append(method);
+    req.url    = apiBase(use).append(method);
     req.body   = std::move(form);
     req.headers.push_back({"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"});
-    addAuthHeaders(req.headers, auth);
+    addAuthHeaders(req.headers, use);
     auto answer = std::make_shared<ApiAnswer>();
     req.handler = answer;
     return client.send(std::move(req), [answer, done = std::move(done)](net::Response) {
@@ -128,21 +192,16 @@ std::string parseApiResponse(net::Response r, json::Document *doc) {
     return err.empty() ? "unknown_error" : err;
 }
 
-bool isTransportError(const std::string &e) {
-    static const char *const kReasons[] = {
-        "dns",
-        "connect",
-        "tls",
-        "timeout",
-        "protocol",
-        "too_many_redirects",
-        "bad_json",
-    };
+bool isConnectionError(const std::string &e) {
     const std::string_view head = std::string_view(e).substr(0, e.find(':'));
-    for (const char *r : kReasons)
-        if (head == r)
-            return true;
-    return false;
+    return head == "dns" || head == "connect" || head == "tls" || head == "timeout" ||
+           e == "protocol: truncated head" || e == "protocol: truncated body";
+}
+
+bool isTransportError(const std::string &e) {
+    const std::string_view head = std::string_view(e).substr(0, e.find(':'));
+    return isConnectionError(e) || head == "protocol" || head == "too_many_redirects" ||
+           head == "bad_json";
 }
 
 bool isTransientSlackError(const std::string &e) {
@@ -160,6 +219,7 @@ bool isMethodUnavailable(const std::string &e) {
         "invalid_arguments",
         "org_login_required",
         "enterprise_is_restricted",
+        "team_is_restricted",
         "user_is_restricted",
         "ekm_access_denied",
     };
@@ -171,7 +231,8 @@ bool isMethodUnavailable(const std::string &e) {
 
 bool isAuthError(const std::string &e) {
     return e == "invalid_auth" || e == "not_authed" || e == "token_revoked" ||
-           e == "token_expired" || e == "account_inactive";
+           e == "token_expired" || e == "account_inactive" ||
+           e == "dbsc_cookie_invalid"; // bound to the browser it came from
 }
 
 int retryBackoffMs(int attempt) {

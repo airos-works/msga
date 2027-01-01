@@ -3,7 +3,7 @@
 // clipboard and XDND in x11_selection.cpp.
 #include "x11/x11_internal.h"
 #include "core/pacing.h"
-#include "linux/cursor_names.h"
+#include "freedesktop/cursor_names.h"
 #include "prim/utf8.h"
 
 #include <xcb/randr.h>
@@ -27,6 +27,7 @@
 #include <cstring>
 #include <poll.h>
 #include <sys/socket.h>
+#include "prim/fn.h"
 
 namespace plat::x11 {
 
@@ -550,7 +551,7 @@ void X11App::connectionLost() {
         w->emit({.type = EventType::CloseRequested});
 }
 
-bool X11App::waitForEvent(const std::function<bool(xcb_generic_event_t *)> &match, int timeoutMs) {
+bool X11App::waitForEvent(prim::FnRef<bool(xcb_generic_event_t *)> match, int timeoutMs) {
     for (auto it = _deferred.begin(); it != _deferred.end(); ++it) {
         if (match(*it)) {
             std::free(*it);
@@ -712,6 +713,8 @@ void X11App::handle(xcb_generic_event_t *ev) {
             w->hover    = true;
             _pointerWin = w;
             _pointerPos = p;
+            if (!(_buttonsHeld & 0x30e))
+                w->pointerAt(p);
             w->emit({.type = EventType::PointerEnter, .pos = p, .mods = pointerMods(e->state)});
         } else if (type == XCB_LEAVE_NOTIFY && w->hover) {
             w->hover = false;
@@ -819,8 +822,13 @@ void X11App::handleMotion(X11Window *w, double px, double py, uint32_t mods, xcb
 void X11App::flushMotion() {
     const xcb_window_t id = _motionWin;
     _motionWin            = 0;
-    if (X11Window *w = id ? findWindow(id) : nullptr)
+    if (X11Window *w = id ? findWindow(id) : nullptr) {
+        // Not while a button is held: a press that started inside (a text
+        // selection) keeps its cursor when it crosses the border.
+        if (!(_buttonsHeld & 0x30e))
+            w->pointerAt(_motionPos);
         w->emit({.type = EventType::PointerMove, .pos = _motionPos, .mods = _motionMods});
+    }
 }
 
 void X11App::handleXkb(xcb_generic_event_t *ev) {
@@ -1009,6 +1017,8 @@ void X11App::handleKey(xcb_key_press_event_t *e, bool down) {
     auto r               = _kbd.key(code, down, false);
     if (!_kbd.hasKeymap())
         r.mods = pointerMods(e->state);
+    if (debugEnabled() && down)
+        std::fprintf(stderr, "plat/x11: key %u -> %s\n", unsigned(code), keyName(r.key));
     Event k{
         .type     = down ? EventType::KeyDown : EventType::KeyUp,
         .key      = r.key,
@@ -1125,7 +1135,7 @@ xcb_cursor_t X11App::cursor(Cursor c) {
         return _cursors[i] = cur;
     }
 
-    // Theme names (linux/cursor_names), then the core cursor-font glyph
+    // Theme names (freedesktop/cursor_names), then the core cursor-font glyph
     // (X11/cursorfont.h) for servers or setups with no theme at all.
     static constexpr uint16_t kGlyphs[] = {
         68, 152, 60, 150, 150, 34, 0, 52, 58, 52, 108, 116, 14, 12

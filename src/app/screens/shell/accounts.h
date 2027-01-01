@@ -1,13 +1,12 @@
 // Signing in and out (adding a workspace, connecting Slack or Claude Code,
 // importing sessions, signing out, switching): owns the workspace store and
 // every signed-in workspace's backend and Store. They all run —
-// the open one behind the screens' BackendProxy and StoreSlot, the others
+// the open one behind the screens' BackendSlot and StoreSlot, the others
 // in the background, still polling, counting unreads and notifying (the
 // shell's attachWorkspace). Switching only swaps what the screens show.
 #pragma once
 
 #include "app/auth/workspaces.h"
-#include "app/model/backend_proxy.h"
 #include "app/model/null_backend.h"
 #include "app/slack/credentials.h"
 #include "app/slack/session.h"
@@ -18,9 +17,13 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "prim/fn.h"
 
 namespace claude {
 class Links;
+}
+namespace mattermost {
+class Session;
 }
 namespace net {
 class Client;
@@ -39,30 +42,36 @@ struct Settings;
 class Accounts {
 public:
     Accounts(
-        screens::Context     &ctx,
-        Shell                &shell,
-        ui::Window           &win,
-        Settings             &settings,
-        std::function<void()> saveSettings,
-        model::BackendProxy  &proxy,
-        model::Backend       &none, // the proxy's target while signed out
-        net::Client          &client,
-        std::string           storePath
+        screens::Context &ctx,
+        Shell            &shell,
+        ui::Window       &win,
+        Settings         &settings,
+        prim::Fn<void()>  saveSettings,
+        model::Backend   &none, // the screens' backend while signed out
+        net::Client      &client,
+        std::string       storePath
     );
     ~Accounts();
 
     // Opens the active workspace, or the signed-out page.
-    void start();
+    void                      start();
     // The rail's "+" / "Log in to workspace": the service menu at `anchor`.
-    void promptAdd(ui::PointF anchor);
+    void                      promptAdd(ui::PointF anchor);
+    // What that menu offers (ids for add()); the macOS app menu lists them too.
+    std::vector<ui::MenuItem> addChoices() const;
+    void                      add(int id); // sign in to that service
     // Slack's sign-in (the session-import dialog first).
-    void connectSlack();
+    void                      connectSlack();
     // The Claude Code workspace: nothing to sign in to — the CLI must be
     // there and logged in.
-    void connectClaudeCode();
+    void                      connectClaudeCode();
+#ifdef MSGA_MULTIBACKEND
+    // A Mattermost server: every team of the account becomes a workspace.
+    void connectMattermost();
+#endif
     // OAuth with app keys ("Use app keys (OAuth) instead").
     void loginWithAppKeys();
-    // A msga:// URL from the OS (the OAuth callback). True if consumed.
+    // OAuth callback or HTTPS workspace sign-in handoff from the OS. True if consumed.
     bool handleUrl(std::string_view url);
     // plat's NetworkChanged: the shared Socket Mode socket reconnects when
     // the network comes back.
@@ -80,6 +89,12 @@ public:
     void importSession();
     void convertToSession();
     int  oauthSlackWorkspaces() const;
+    // Settings → Claude Code → "Runs on": where the Claude Code workspace's
+    // sessions run (false: there's no such workspace) — its SSH destination,
+    // "" for this computer. setClaudeHost saves it with the workspace and
+    // starts the workspace over there.
+    bool claudeHost(std::string *destination, std::string *msga) const;
+    void setClaudeHost(const std::string &destination, const std::string &msga);
 
     auth::WorkspaceStore &store() { return _store; }
     // Agent thread links: every running workspace is handed to them (the
@@ -113,6 +128,10 @@ private:
     void     restart(const std::string &key); // new credentials: a fresh backend
     void     startNext();                     // the background ones, one at a time
     void     connect(uint64_t serial);
+    // The workspace _signinHost names: opened if signed in, else its sign-in
+    // is offered — once every Slack workspace still connecting is known.
+    void     resolveSignin();
+    void     updateLoadingConnection();
     void     authLost(uint64_t serial, const std::string &error);
     void     fetchIcon(Running &r);
     std::shared_ptr<slack::SocketMode> socketMode(); // null: session mode / no xapp
@@ -134,8 +153,7 @@ private:
     Shell                                &_shell;
     ui::Window                           &_win;
     Settings                             &_settings;
-    std::function<void()>                 _saveSettings;
-    model::BackendProxy                  &_proxy;
+    prim::Fn<void()>                      _saveSettings;
     net::Client                          &_client;
     auth::WorkspaceStore                  _store;
     model::Backend                       &_none;  // main's: outlives the shell
@@ -143,12 +161,28 @@ private:
     std::vector<std::unique_ptr<Running>> _running;
     Running                              *_active = nullptr; // the one the screens show
     std::string                           _activeKey;
+    bool                                  _networkOffline = false;
     std::vector<std::string>              _pending; // not started yet (startNext)
     uint64_t                              _serial = 0, _staggerTimer = 0;
     std::unique_ptr<slack::OAuthFlow>     _oauth;
+    std::string                           _signinHost; // a sign-in link's, waiting or in the prompt
+    ui::Popup                            *_signinPrompt = nullptr;
     std::unique_ptr<slack::TokenDeriver>  _remint;
     std::weak_ptr<slack::SocketMode>      _socketMode; // held by the Slack backends
-    std::unique_ptr<claude::Links>        _links;
+#ifdef MSGA_MULTIBACKEND
+    // A Mattermost account's on each server: its teams share it (one
+    // socket, the DMs in every team), held by their backends.
+    std::vector<std::weak_ptr<mattermost::Session>> _mattermostSessions;
+#endif
+    std::unique_ptr<claude::Links> _links;
+
+    // Destroys *p on the next loop turn, as these are often dropped from inside
+    // one of their own callbacks, or with this: never after _client, which
+    // they still cancel their requests on.
+    template <class T>
+    void releaseLater(std::unique_ptr<T> &p);
+    using Dying                   = std::vector<std::shared_ptr<void>>;
+    std::shared_ptr<Dying> _dying = std::make_shared<Dying>();
 };
 
 } // namespace shell

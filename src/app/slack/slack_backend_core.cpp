@@ -16,9 +16,13 @@ SlackBackend::SlackBackend(
 )
     : Backend(store), _app(app), _client(client), _creds(std::move(creds)),
       _auth{_creds.token, _creds.cookie}, _alive(std::make_shared<bool>(true)) {
-    _read  = newRead(*this);
-    _write = newWrite(*this);
-    _live  = newLive(*this);
+    _auth.orgToken  = _creds.orgToken;
+    _auth.orgBase   = hostApiBase(_creds.orgUrl);
+    _auth.orgTeamId = _creds.teamId;
+    _read           = newRead(*this);
+    _write          = newWrite(*this);
+    _live           = newLive(*this);
+    _flows          = newFlows(*this);
 }
 
 SlackBackend::~SlackBackend() {
@@ -30,6 +34,7 @@ SlackBackend::~SlackBackend() {
     for (net::RequestId id : _inflight)
         _client.cancel(id);
     _inflight.clear();
+    deleteFlows(_flows); // holds the presence link: before it goes
     deleteLive(_live);
     deleteWrite(_write);
     deleteRead(_read);

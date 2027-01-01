@@ -8,9 +8,10 @@
 #include "ui/theme.h"
 
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ui {
@@ -23,6 +24,7 @@ class View;
 class Window;
 class App;
 class Popup;
+class ScrollArea;
 
 struct SizeF {
     float w = 0, h = 0;
@@ -371,6 +373,8 @@ public:
     // Tab moved the focus to `descendant`: a scroll container scrolls it into
     // view.
     virtual void    revealFocus(const View *descendant) {}
+    // A sideways swipe here scrolls it, rather than going back or forward.
+    bool            scrollsX() const { return flag(ScrollsX); }
 
     static constexpr uint8_t kCursorInherit = 0xff;
 
@@ -400,6 +404,9 @@ protected:
         HoverRepaint   = 1u << 13,
         Ticking        = 1u << 14,
         WatchesHide    = 1u << 15,
+        ScrollKeys     = 1u << 16,
+        TextEditor     = 1u << 17,
+        ScrollsX       = 1u << 18, // takes sideways swipes (an HScroll that overflows)
         UserFlag0      = 1u << 24, // free for subclasses
         UserFlag1      = 1u << 25,
         UserFlag2      = 1u << 26,
@@ -451,7 +458,7 @@ public:
 
     // ── Focus ───────────────────────────────────────────────────────────────
     View *focusView() const { return _focus; }
-    void  setFocus(View *v); // null clears
+    void  setFocus(View *v, bool visible = false); // null clears; visible: keep the focus ring
     // Next/previous focusable view in tree order (inside the top modal popup
     // if one is open). Returns false when there is none.
     bool  focusNext(bool backward);
@@ -459,19 +466,24 @@ public:
     // True when focus last moved by keyboard (Tab): draw focus rings then only.
     bool  focusVisible() const { return _focusVisible; }
 
+    // The pane the wheel gave the navigation keys while an editor keeps the
+    // focus (null: none).
+    ScrollArea *scrollKeys() const { return _scrollKeys; }
+
     // ── Shortcuts ───────────────────────────────────────────────────────────
     // Fires on an unhandled KeyDown with exactly these modifiers. kPrimary
-    // means Cmd on macOS and Ctrl elsewhere. Returns an id for removeShortcut.
+    // means Cmd on macOS and Ctrl elsewhere. Held down it fires again, unless
+    // `once`. Returns an id for removeShortcut.
     static constexpr uint32_t kPrimary = 1u << 16;
-    int                       addShortcut(plat::Key key, uint32_t mods, std::function<void()> fn);
-    void                      removeShortcut(int id);
+    int  addShortcut(plat::Key key, uint32_t mods, prim::Fn<void()> fn, bool once = false);
+    void removeShortcut(int id);
     // Sees every KeyDown before the focused view does (an app-wide key
     // filter): return true to consume it.
-    std::function<bool(const Event &)>       keyFilter;
+    prim::Fn<bool(const Event &)>       keyFilter;
     // Sees every PointerDown/PointerUp, Scroll and touchpad gesture before
     // any view does (app-wide back/forward from side buttons and swipes):
     // return true to consume it.
-    std::function<bool(const plat::Event &)> inputFilter;
+    prim::Fn<bool(const plat::Event &)> inputFilter;
 
     // ── Popups ──────────────────────────────────────────────────────────────
     // Shows p in the overlay layer, positioned by its anchor (Popup::setAnchor).
@@ -482,7 +494,7 @@ public:
     void         closeAllPopups();
     Popup       *topPopup() const;
     // The topmost popup `accept` says yes to (null when none).
-    Popup       *topPopup(const std::function<bool(const Popup &)> &accept) const;
+    Popup       *topPopup(prim::FnRef<bool(const Popup &)> accept) const;
     // The tooltip currently shown (null when none).
     const Popup *tooltip() const { return _tooltip; }
     // The hovered view's tooltip changed (a different link under the
@@ -531,8 +543,8 @@ public:
 #endif
 
     // Callbacks. onCloseRequested defaults to App::quit() when unset.
-    std::function<void()>                    onCloseRequested;
-    std::function<void(const plat::Event &)> onEvent; // StateChanged, Resized, Moved, FocusIn/Out, …
+    prim::Fn<void()>                    onCloseRequested;
+    prim::Fn<void(const plat::Event &)> onEvent; // StateChanged, Resized, Moved, FocusIn/Out, …
 
     // Diagnostics (tests, perf numbers).
     struct Stats {
@@ -560,10 +572,11 @@ public:
 private:
     friend class View;
     struct Shortcut {
-        int                   id;
-        plat::Key             key;
-        uint32_t              mods;
-        std::function<void()> fn;
+        int              id;
+        plat::Key        key;
+        uint32_t         mods;
+        prim::Fn<void()> fn;
+        bool             once;
     };
     struct Blit {
         RectF rect;
@@ -597,11 +610,11 @@ private:
     float                              _scale = 1;
     View                              *_focus = nullptr, *_capture = nullptr, *_dropView = nullptr;
     View                              *_scrollLatch = nullptr, *_handled = nullptr;
-    std::vector<View *>                _hoverChain; // leaf first
-    std::vector<View *>                _hoverNext;  // updateHover's scratch
+    ScrollArea                        *_scrollKeys = nullptr; // wheel destination while editing
+    std::vector<View *>                _hoverChain;           // leaf first
+    std::vector<View *>                _hoverNext;            // updateHover's scratch
     std::vector<View *>                _ticking, _tickScratch;
     std::vector<View *>                _hideWatchers; // watchAncestorHide()
-    std::vector<View *>                _focusStack;   // focus to restore per popup
     std::vector<std::unique_ptr<View>> _graveyard;
     std::vector<Shortcut>              _shortcuts;
     std::vector<RectF>                 _damage, _movedScratch;
@@ -620,6 +633,10 @@ private:
     bool                               _dying = false, _textInput = false, _buttonHeld = false;
     bool                               _focusVisible = false, _frameAgain = false;
     bool                               _hoverDirty = false, _pointerInside = false;
+    // A key press that was taken and moved the focus (a menu's shortcut
+    // chose an item and closed): its text, which follows it, is dropped
+    // instead of typing into the view that has the focus now.
+    bool                               _dropKeyText = false;
     gfx::PaintScratch                  _paintScratch; // the frame painters' working memory
 #ifdef MSGA_UI_VERIFY
     bool                  _verify = false;
@@ -630,6 +647,9 @@ private:
     int   _depth = 0; // handle() nesting, for the graveyard
     RectF _textCaret;
     Stats _stats;
+
+    // Focus to restore per popup, and whether it showed.
+    std::vector<std::pair<View *, bool>> _focusStack;
 };
 
 // ── App ─────────────────────────────────────────────────────────────────────
@@ -649,7 +669,7 @@ public:
     void       quit() { _plat->quit(); }
     void       pump(int timeoutMs) { _plat->pump(timeoutMs); }
 
-    plat::TimerId addTimer(int ms, bool repeat, std::function<void()> fn);
+    plat::TimerId addTimer(int ms, bool repeat, prim::Fn<void()> fn);
     void          cancelTimer(plat::TimerId id);
     double        nowMs() const; // monotonic
 
@@ -667,7 +687,7 @@ public:
 
     // App-level plat events (tray, notifications, OpenUrls, …). Unset, a
     // QuitRequested quits.
-    std::function<void(const plat::Event &)> onEvent;
+    prim::Fn<void(const plat::Event &)> onEvent;
 
     // Internal.
     void addWindow(Window *w);

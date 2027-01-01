@@ -21,7 +21,7 @@ enum FaceFlags : uint8_t {
 // POD, written to the cache file as-is (the version number guards layout).
 struct FaceRec {
     uint32_t file   = 0;             // index into Index::files
-    uint32_t family = 0;             // offset of the lowercase family name in Index::pool
+    uint32_t family = 0;             // pool offset of the family name, as the font spells it
     uint32_t covOff = 0, covLen = 0; // coverage bytes in Index::cov
     uint16_t ttc    = 0;
     uint16_t weight = 400, width = 5;
@@ -62,7 +62,8 @@ struct Index {
 bool loadIndex(Index *out, std::string *error);
 
 // The whole file mapped read-only; null when it cannot be opened or is empty.
+// A port's system faces (PORT_CAP2_FONTS) are "port-font:<name>" paths.
 const uint8_t *mapFile(const char *path, size_t *size);
-void           unmapFile(const uint8_t *p, size_t size);
+void           unmapFile(const char *path, const uint8_t *p, size_t size);
 
 } // namespace text::fonts

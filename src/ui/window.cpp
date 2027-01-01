@@ -2,16 +2,20 @@
 // DnD), the layout pass and damage-driven painting. App: the singleton that
 // owns the plat app and the theme.
 #include "base/str.h"
+#include "base/time.h"
+#include "ui/scroll.h"
+#include "ui/textedit.h"
 #include "ui/view.h"
 #include "ui/widgets.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
+#include "prim/fn.h"
 
 namespace ui {
 
@@ -186,6 +190,8 @@ void Window::forget(View *v) {
         _dropView = nullptr;
     if (_scrollLatch && v->isAncestorOf(_scrollLatch))
         _scrollLatch = nullptr;
+    if (_scrollKeys && v->isAncestorOf(_scrollKeys))
+        _scrollKeys = nullptr;
     if (_handled == v)
         _handled = nullptr;
     if (_tooltipFor && v->isAncestorOf(_tooltipFor))
@@ -203,16 +209,26 @@ void Window::forget(View *v) {
     _ticking.erase(std::remove(_ticking.begin(), _ticking.end(), v), _ticking.end());
     v->_flags &= ~View::Ticking;
     for (auto &f : _focusStack)
-        if (f == v)
-            f = nullptr;
+        if (f.first == v)
+            f.first = nullptr;
 }
 
 // ── Focus ───────────────────────────────────────────────────────────────────
 
-void Window::setFocus(View *v) {
-    if (v == _focus || (v && !v->enabled()))
+void Window::setFocus(View *v, bool visible) {
+    if (v && !v->enabled())
         return;
-    _focusVisible = false;
+    if (v == _focus) {
+        if (v && visible != _focusVisible) { // a click or the wheel on it: no ring
+            _focusVisible = visible;
+            v->update();
+            if (v->parent()) // the ring may be on the box around it (the composer's)
+                v->parent()->update();
+        }
+        return;
+    }
+    _focusVisible = visible;
+    _scrollKeys   = nullptr;
     View *old     = _focus;
     _focus        = v;
     if (old) {
@@ -242,7 +258,7 @@ bool Window::focusNext(bool backward) {
     auto                walk = [&](auto &self, View *v) -> void {
         if (!v->visible() || v->flag(View::Disabled))
             return;
-        if (v->flag(View::Focusable))
+        if (v->flag(View::Focusable) || v == _focus) // go on from a scrolled pane, too
             list.push_back(v);
         for (auto &c : v->_children)
             self(self, c.get());
@@ -266,8 +282,8 @@ bool Window::focusNext(bool backward) {
 
 // ── Shortcuts ───────────────────────────────────────────────────────────────
 
-int Window::addShortcut(plat::Key key, uint32_t mods, std::function<void()> fn) {
-    _shortcuts.push_back({_nextShortcut, key, mods, std::move(fn)});
+int Window::addShortcut(plat::Key key, uint32_t mods, prim::Fn<void()> fn, bool once) {
+    _shortcuts.push_back({_nextShortcut, key, mods, std::move(fn), once});
     return _nextShortcut++;
 }
 
@@ -287,7 +303,7 @@ Popup *Window::showPopup(std::unique_ptr<Popup> p) {
     _overlay->adopt(std::move(p));
     raw->update();
     if (raw->modal()) {
-        _focusStack.push_back(_focus);
+        _focusStack.push_back({_focus, _focusVisible});
         raw->setFocusable(true);
         setFocus(raw);
     }
@@ -300,15 +316,15 @@ void Window::closePopup(Popup *p) {
     p->willClose(); // first: a menu closes its submenu, so focus unwinds in order
     if (p->parent() != _overlay.get())
         return;
-    const bool            modal    = p->modal();
-    const bool            hadFocus = !_focus || p->isAncestorOf(_focus);
-    auto                  owned    = _overlay->remove(p);
-    std::function<void()> cb       = std::move(p->onClosed);
+    const bool       modal    = p->modal();
+    const bool       hadFocus = !_focus || p->isAncestorOf(_focus);
+    auto             owned    = _overlay->remove(p);
+    prim::Fn<void()> cb       = std::move(p->onClosed);
     if (modal && !_focusStack.empty()) {
-        View *prev = _focusStack.back();
+        const auto [prev, visible] = _focusStack.back();
         _focusStack.pop_back();
         if (hadFocus)
-            setFocus(prev);
+            setFocus(prev, visible);
     }
     // Deferred: the popup may be closing itself from its own event handler.
     _graveyard.push_back(std::move(owned));
@@ -330,7 +346,7 @@ Popup *Window::topPopup() const {
     return nullptr;
 }
 
-Popup *Window::topPopup(const std::function<bool(const Popup &)> &accept) const {
+Popup *Window::topPopup(prim::FnRef<bool(const Popup &)> accept) const {
     for (size_t i = _overlay->childCount(); i-- > 0;) {
         auto *p = static_cast<Popup *>(_overlay->child(i));
         if (p != _tooltip && accept(*p))
@@ -519,6 +535,7 @@ void Window::pointerMove(PointF pos, const plat::Event &pe) {
 }
 
 void Window::pointerDown(const plat::Event &pe) {
+    _scrollKeys = nullptr;
     _pointer    = {float(pe.pos.x), float(pe.pos.y)};
     _buttonHeld = true;
     for (View *v : std::vector<View *>(_ticking))
@@ -637,6 +654,23 @@ void Window::scroll(const plat::Event &pe) {
         latched ? (e.pos = t->mapFromWindow(_pointer), t->onEvent(e)) : dispatch(t, e);
     if (!latched)
         _scrollLatch = handled && pe.phase == plat::ScrollPhase::Begin ? _handled : nullptr;
+    // The pane that handles a vertical gesture takes the navigation keys.
+    // Keep the editor focused so it can still handle text and caret movement.
+    if (!handled || e.dy == 0 || e.phase == plat::ScrollPhase::End ||
+        e.phase == plat::ScrollPhase::Momentum)
+        return;
+    View *receiver = latched ? _scrollLatch : _handled;
+    if (!receiver || receiver->window() != this || !receiver->flag(View::ScrollKeys)) {
+        _scrollKeys = nullptr;
+        return;
+    }
+    auto *pane = static_cast<ScrollArea *>(receiver);
+    if (Popup *popup = topPopup(); popup && popup->modal() && !popup->isAncestorOf(pane))
+        return;
+    if (_focus && _focus->role() == Role::TextInput)
+        _scrollKeys = pane;
+    else
+        setFocus(pane);
 }
 
 void Window::key(const plat::Event &pe) {
@@ -652,22 +686,50 @@ void Window::key(const plat::Event &pe) {
         return;
     }
     hideTooltip();
+    // Taken, and the focus moved meanwhile: the text that follows this press
+    // is not typed (see _dropKeyText).
+    View      *focusBefore = _focus;
+    const auto taken       = [&] { _dropKeyText = _focus != focusBefore; };
     if (keyFilter) {
         auto filter = keyFilter; // may replace itself
         if (filter(e))
-            return;
+            return taken();
+        // A filter that passes the key on may have handed the focus to the
+        // view that should get it, text and all (typing on into a field).
+        focusBefore = _focus;
+    }
+    const uint32_t mods = pe.mods & kModMask;
+    if (_scrollKeys) {
+        using K = plat::Key;
+        const bool navigation =
+            e.key == K::Up || e.key == K::Down || e.key == K::PageUp || e.key == K::PageDown;
+        const auto  *editor = _focus && _focus->flag(View::TextEditor)
+                                  ? static_cast<const TextEdit *>(_focus)
+                                  : nullptr;
+        // A one-line field keeps Up/Down for the list it drives (a switcher,
+        // a picker, search results), and an open popup (the composer's @ list)
+        // keeps its keys.
+        const bool   arrow  = e.key == K::Up || e.key == K::Down;
+        const Popup *popup  = topPopup();
+        if (navigation && !mods && _scrollKeys->enabled() && _scrollKeys->canScroll() &&
+            (!editor || (editor->preedit().empty() && !(arrow && editor->maxLines() == 1))) &&
+            (!popup || popup->isAncestorOf(_scrollKeys)) && dispatch(_scrollKeys, e))
+            return taken();
+        if (e.key != K::Home && e.key != K::End)
+            _scrollKeys = nullptr;
     }
     if (_focus && dispatch(_focus, e))
-        return;
-    const uint32_t mods = pe.mods & kModMask;
+        return taken();
     for (const Shortcut &s : _shortcuts) {
         uint32_t want = s.mods & ~kPrimary;
         if (s.mods & kPrimary)
             want |= plat::primaryMod();
         if (s.key == pe.key && want == mods) {
+            if (s.once && pe.repeat)
+                return taken();
             auto fn = s.fn; // the handler may remove its own shortcut
             fn();
-            return;
+            return taken();
         }
     }
     if (pe.key == plat::Key::Tab && !(mods & ~plat::ModShift)) {
@@ -745,7 +807,11 @@ void Window::setTextInput(bool enabled, RectF caret) {
 
 void Window::handle(const plat::Event &e) {
     ++_depth;
-    using T = plat::EventType;
+    using T             = plat::EventType;
+    // Only the very next event can be that press's text: every platform
+    // sends it right after the KeyDown (a key that types nothing must not
+    // leave the next IME commit to be dropped).
+    const bool dropText = std::exchange(_dropKeyText, false);
     if (inputFilter) {
         switch (e.type) {
         case T::PointerDown:
@@ -785,6 +851,7 @@ void Window::handle(const plat::Event &e) {
         _active = e.type == T::FocusIn;
         if (!_active) {
             hideTooltip();
+            _scrollKeys = nullptr;
             _capture    = nullptr;
             _buttonHeld = false;
         }
@@ -828,6 +895,9 @@ void Window::handle(const plat::Event &e) {
         break;
     case T::TextInput:
     case T::TextPreedit:
+        if (e.type == T::TextInput && dropText)
+            break; // the text of a key press that was taken (see key())
+        _scrollKeys = nullptr;
         if (_focus && _focus->enabled()) {
             Event te{e.type == T::TextInput ? EventType::TextInput : EventType::TextPreedit};
             te.raw = &e;
@@ -1375,7 +1445,7 @@ void App::restyle() {
         w->styleChangedAll();
 }
 
-plat::TimerId App::addTimer(int ms, bool repeat, std::function<void()> fn) {
+plat::TimerId App::addTimer(int ms, bool repeat, prim::Fn<void()> fn) {
     return _plat->addTimer(ms, repeat, std::move(fn));
 }
 
@@ -1385,8 +1455,7 @@ void App::cancelTimer(plat::TimerId id) {
 }
 
 double App::nowMs() const {
-    using namespace std::chrono;
-    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+    return double(base::monotonicUs()) / 1000.0;
 }
 
 void App::addWindow(Window *w) {

@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include "prim/fn.h"
 
 namespace plat::win32 {
 
@@ -102,6 +103,19 @@ std::string xmlEscape(std::string_view s) {
 std::string toastArguments(uint64_t id, std::string_view key) {
     return "plat:" + std::to_string(id) + ":" + core::percentEncode(key);
 }
+
+#if defined(PLAT_WINRT_TOAST)
+// A toast's tag and group in the Action Centre.
+constexpr std::wstring_view kToastGroup = L"plat";
+std::wstring                toastTag(uint64_t id) {
+    std::wstring tag;
+    do {
+        tag.insert(tag.begin(), L"0123456789abcdef"[id & 15]);
+        id >>= 4;
+    } while (id);
+    return tag;
+}
+#endif
 
 bool parseToastArguments(std::string_view args, uint64_t *id, std::string *key) {
     if (args.substr(0, 5) != "plat:")
@@ -253,7 +267,7 @@ std::string fromHString(HSTRING h) {
 struct ToastSink {
     std::mutex mutex;
     Win32App  *app = nullptr;
-    void       post(std::function<void()> fn) {
+    void       post(prim::Fn<void()> fn) {
         std::lock_guard lock(mutex);
         if (app)
             app->post(std::move(fn));
@@ -366,12 +380,14 @@ struct Shell final : IconHost {
     };
     uint64_t toastNotify(const Notification &n, uint64_t id);
     void     toastForget(uint64_t id);
+    void     toastWithdraw(uint64_t id);
     void     toastActivated(uint64_t id, const std::string &args);
     bool     registerAumid();
 
     std::shared_ptr<ToastSink>     sink;
     wr::IToastNotifier            *notifier = nullptr;
     wr::IToastNotificationFactory *factory  = nullptr;
+    wr::IToastNotificationHistory *history  = nullptr; // null before 10 (no Action Centre removal)
     std::map<uint64_t, Toast>      toasts;
     int                            imageRotation = 0;
 #endif
@@ -381,12 +397,12 @@ struct Shell final : IconHost {
     std::vector<Win32Tray *>    trays;
     std::map<uint64_t, Balloon> balloons;
     UINT                        nextUid = 1;
-    uint64_t                    nextId  = 1;
 #ifdef PLAT_TEST_HOOKS
     bool forceBalloon = false;
 #endif
 
     int            badge        = 0;
+    bool           badgeDot     = false; // the count is 0
     HICON          badgeIcon    = nullptr;
     ITaskbarList3 *taskbar      = nullptr;
     bool           taskbarTried = false;
@@ -414,6 +430,8 @@ Shell::~Shell() {
         notifier->Release();
     if (factory)
         factory->Release();
+    if (history)
+        history->Release();
 #endif
     while (!balloons.empty())
         balloonRemove(balloons.begin()->first, false);
@@ -896,6 +914,18 @@ bool Shell::toastsReady() {
     registerAumid(); // best effort: a failure shows up as NotificationFailed / nothing shown
     HStr          id(toWide(app->appInfo().id));
     const HRESULT hr = mgr->CreateToastNotifierWithId(id.h, &notifier);
+    {
+        // The Action Centre's list, for withdrawing one by its tag.
+        wr::IToastNotificationManagerStatics2 *mgr2 = nullptr;
+        if (SUCCEEDED(mgr->QueryInterface(
+                __uuidof(wr::IToastNotificationManagerStatics2), reinterpret_cast<void **>(&mgr2)
+            )) &&
+            mgr2) {
+            if (FAILED(mgr2->get_History(&history)))
+                history = nullptr;
+            mgr2->Release();
+        }
+    }
     mgr->Release();
     toastsOk = SUCCEEDED(hr) && notifier;
     return toastsOk;
@@ -956,6 +986,18 @@ uint64_t Shell::toastNotify(const Notification &n, uint64_t id) {
         return 0;
     for (const auto &a : n.actions)
         t.actionKeys.push_back(a.key);
+    // Tagged with our id (hex: at most 16 characters, the limit before 1703),
+    // so withdrawing finds it in the Action Centre, also after a restart.
+    wr::IToastNotification2 *t2 = nullptr;
+    if (SUCCEEDED(t.toast->QueryInterface(
+            __uuidof(wr::IToastNotification2), reinterpret_cast<void **>(&t2)
+        )) &&
+        t2) {
+        HStr tag(toastTag(id)), group(kToastGroup);
+        t2->put_Tag(tag.h);
+        t2->put_Group(group.h);
+        t2->Release();
+    }
 
     auto *onActivated = new ToastHandler(
         __uuidof(ActivatedHandler),
@@ -1072,6 +1114,19 @@ void Shell::toastForget(uint64_t id) {
     t.toast->Release();
 }
 
+// Off the screen (Hide; its Dismissed finds nobody once forgotten) and out
+// of the Action Centre (by tag).
+void Shell::toastWithdraw(uint64_t id) {
+    if (auto it = toasts.find(id); it != toasts.end()) {
+        notifier->Hide(it->second.toast);
+        toastForget(id);
+    }
+    if (history) {
+        HStr tag(toastTag(id)), group(kToastGroup), aumid(toWide(app->appInfo().id));
+        history->RemoveGroupedTagWithId(tag.h, group.h, aumid.h);
+    }
+}
+
 void Shell::toastActivated(uint64_t id, const std::string &args) {
     uint64_t    parsed = 0;
     std::string key;
@@ -1096,14 +1151,24 @@ bool Win32App::notificationsAvailable() const {
     return self->shell().toastsReady() || self->shell().balloonsWork();
 }
 
-uint64_t Win32App::notify(const Notification &n) {
-    Shell         &s  = shell();
-    const uint64_t id = s.nextId++;
+bool Win32App::notify(uint64_t id, const Notification &n) {
+    Shell &s = shell();
 #if defined(PLAT_WINRT_TOAST)
     if (s.toastsReady())
-        return s.toastNotify(n, id);
+        return s.toastNotify(n, id) != 0;
 #endif
-    return s.balloonNotify(n, id);
+    return s.balloonNotify(n, id) != 0;
+}
+
+void Win32App::withdrawNotification(uint64_t id) {
+    Shell &s = shell();
+#if defined(PLAT_WINRT_TOAST)
+    if (s.toastsReady()) {
+        s.toastWithdraw(id);
+        return;
+    }
+#endif
+    s.balloonRemove(id, false);
 }
 
 #ifdef PLAT_TEST_HOOKS
@@ -1140,15 +1205,18 @@ void Win32App::forceBalloonNotifications(bool on) {
 
 // ── badge ───────────────────────────────────────────────────────────────────
 
-void Win32App::setBadgeCount(int count) {
+void Win32App::setBadgeCount(int count, bool dot) {
     Shell &s = shell();
     count    = std::max(0, count);
-    if (count == s.badge)
+    dot      = dot && count == 0;
+    if (count == s.badge && dot == s.badgeDot)
         return;
-    s.badge = count;
+    s.badge    = count;
+    s.badgeDot = dot;
     if (s.badgeIcon)
         DestroyIcon(s.badgeIcon);
-    s.badgeIcon = count > 0 ? iconFromImage(badgeImage(count, smallIconSize())) : nullptr;
+    s.badgeIcon =
+        count > 0 || dot ? iconFromImage(badgeImage(count, dot, smallIconSize())) : nullptr;
     for (auto *w : _windows)
         applyBadge(w->hwnd());
 }
@@ -1174,7 +1242,9 @@ void Win32App::applyBadge(HWND h) {
     if (!s.taskbar)
         return;
     // The description is what screen readers announce for the overlay.
-    const std::wstring text = s.badge > 0 ? std::to_wstring(s.badge) + L" unread" : std::wstring();
+    const std::wstring text = s.badge > 0  ? std::to_wstring(s.badge) + L" unread"
+                              : s.badgeDot ? std::wstring(L"Unread")
+                                           : std::wstring();
     s.taskbar->SetOverlayIcon(h, s.badgeIcon, text.empty() ? nullptr : text.c_str());
 }
 

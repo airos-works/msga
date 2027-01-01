@@ -1,5 +1,6 @@
 #include "app/fake/fake_backend.h"
 
+#include "app/mrkdwn/list_mark.h"
 #include "app/mrkdwn/mrkdwn.h"
 #include "base/file.h"
 #include "base/str.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include "prim/fn.h"
 
 namespace fake {
 
@@ -24,7 +26,7 @@ void FakeBackend::setFixture(std::string path, int64_t nowSecs) {
     _now  = nowSecs;
 }
 
-void FakeBackend::later(int ms, std::function<void()> fn) {
+void FakeBackend::later(int ms, prim::Fn<void()> fn) {
     _timers.after(ms, std::move(fn));
 }
 
@@ -83,12 +85,7 @@ void FakeBackend::loadThreadsView(std::string, ThreadsViewDone done) {
         for (ConvRef c = 0; c < _store.conversationCount(); ++c)
             for (const model::Thread &t : _store.conversation(c).threads) {
                 const model::Message *root = _store.findMessage(c, t.root);
-                if (t.replies.empty() || !root)
-                    continue;
-                bool mine = root->user == _store.me;
-                for (const model::Message &r : t.replies)
-                    mine = mine || r.user == _store.me;
-                if (!mine)
+                if (t.replies.empty() || !root || !follows(c, t.root))
                     continue;
                 FollowedThread f;
                 f.conv         = c;
@@ -109,9 +106,88 @@ void FakeBackend::loadThreadsView(std::string, ThreadsViewDone done) {
     });
 }
 
+// The threads I started or replied in, or follow by hand (unless I
+// turned them off by hand).
+bool FakeBackend::follows(ConvRef conv, Ts root) const {
+    for (const FollowSet &f : _followSet)
+        if (f.conv == conv && f.root == root)
+            return f.on;
+    const model::Message *r = _store.findMessage(conv, root);
+    if (!r)
+        return false;
+    bool mine = r->user == _store.me;
+    if (const std::vector<model::Message> *replies = _store.replies(conv, root))
+        for (const model::Message &m : *replies)
+            mine = mine || m.user == _store.me;
+    return mine;
+}
+
+// The Threads entry: followed threads with a reply past my cursor.
+void FakeBackend::publishUnreadThreads() {
+    int n = 0;
+    for (const ThreadRead &r : _threadRead)
+        if (const std::vector<model::Message> *replies = _store.replies(r.conv, r.root))
+            n += !replies->empty() && replies->back().ts > r.read && follows(r.conv, r.root) &&
+                 !_store.threadMuted(r.conv, r.root);
+    _store.setUnreadThreads(n);
+}
+
+void FakeBackend::setThreadFollowed(ConvRef conv, Ts root, bool follow) {
+    if (!canFollowThread(conv, root))
+        return;
+    std::erase_if(_followSet, [&](const FollowSet &f) { return f.conv == conv && f.root == root; });
+    _followSet.push_back({conv, root, follow});
+    publishUnreadThreads();
+}
+
 void FakeBackend::markThreadRead(ConvRef conv, Ts root, Ts ts) {
     Ts &cursor = threadRead(conv, root);
     cursor     = std::max(cursor, ts);
+    publishUnreadThreads();
+    _store.threadRead(conv, root, ts);
+}
+
+void FakeBackend::markAllThreadsRead(prim::Fn<void(bool ok)> done) {
+    for (ThreadRead &r : _threadRead)
+        if (const std::vector<model::Message> *replies = _store.replies(r.conv, r.root);
+            replies && !replies->empty() && replies->back().ts > r.read) {
+            r.read = replies->back().ts;
+            _store.threadRead(r.conv, r.root, r.read);
+        }
+    publishUnreadThreads();
+    if (done)
+        done(true);
+}
+
+bool FakeBackend::canMarkThreadUnread(ConvRef conv, Ts root) const {
+    return root && follows(conv, root);
+}
+
+void FakeBackend::markThreadUnread(ConvRef conv, Ts root, Ts ts) {
+    if (!canMarkThreadUnread(conv, root) || ts <= root)
+        return;
+    threadRead(conv, root) = ts - 1;
+    publishUnreadThreads();
+}
+
+void FakeBackend::findFileMessage(
+    ConvRef conv, const std::string &id, prim::Fn<void(Ts, Ts)> done
+) {
+    const auto shares = [&id](const model::Message &m) {
+        return std::any_of(m.files().begin(), m.files().end(), [&id](const model::File &f) {
+            return f.id == id;
+        });
+    };
+    const model::Conversation &c  = _store.conversation(conv);
+    Ts                         ts = 0, thread = 0;
+    for (const model::Message &m : c.messages)
+        if (!ts && shares(m))
+            ts = m.ts;
+    for (const model::Thread &t : c.threads)
+        for (const model::Message &m : t.replies)
+            if (!ts && shares(m))
+                ts = m.ts, thread = t.root;
+    later(kReadLatencyMs, [ts, thread, done = std::move(done)] { done(ts, thread); });
 }
 
 void FakeBackend::loadThread(ConvRef conv, Ts root, Done done) {
@@ -237,6 +313,12 @@ void FakeBackend::sendWithFiles(
         });
         return;
     }
+    // Replying follows the thread again, after a "Turn off notifications
+    // for replies" too.
+    if (threadTs)
+        std::erase_if(_followSet, [&](const FollowSet &f) {
+            return f.conv == conv && f.root == threadTs && !f.on;
+        });
     model::Message m;
     m.ts                     = nextTs();
     m.threadTs               = threadTs;
@@ -329,15 +411,6 @@ void FakeBackend::setConvFlag(ConvRef conv, ConvFlag f, int v) {
     });
 }
 
-void FakeBackend::setMessageFlag(ConvRef conv, Ts ts, bool pinFlag, bool on) {
-    const model::UserRef me = _store.me;
-    _store.updateMessage(conv, ts, [pinFlag, on, me](model::Message &m) {
-        (pinFlag ? m.pinned : m.saved) = on;
-        if (pinFlag)
-            m.pinnedBy = on ? me : model::kNoUser;
-    });
-}
-
 void FakeBackend::setStarred(ConvRef conv, bool starred) {
     if (starred)
         leaveSection(conv);
@@ -360,7 +433,7 @@ void FakeBackend::leave(ConvRef conv) {
     setConvFlag(conv, ConvFlag::Member, 0);
 }
 
-void FakeBackend::openDm(model::UserRef user, std::function<void(ConvRef)> done) {
+void FakeBackend::openDm(model::UserRef user, prim::Fn<void(ConvRef)> done) {
     later(kReadLatencyMs, [this, user, done = std::move(done)] {
         ConvRef found = model::kNoConv;
         if (user < _store.userCount()) {
@@ -381,6 +454,49 @@ void FakeBackend::openDm(model::UserRef user, std::function<void(ConvRef)> done)
             } else if (!_store.conversation(found).member) {
                 setConvFlag(found, ConvFlag::Member, 1);
             }
+        }
+        if (done)
+            done(found);
+    });
+}
+
+void FakeBackend::openDmGroup(
+    const std::vector<model::UserRef> &users, prim::Fn<void(ConvRef)> done
+) {
+    std::vector<model::UserRef> members;
+    for (model::UserRef u : users)
+        if (u < _store.userCount() && u != _store.me &&
+            std::find(members.begin(), members.end(), u) == members.end())
+            members.push_back(u);
+    if (members.size() == 1) { // a group of two is a DM
+        openDm(members.front(), std::move(done));
+        return;
+    }
+    later(kReadLatencyMs, [this, members = std::move(members), done = std::move(done)] {
+        ConvRef found = model::kNoConv;
+        if (!members.empty())
+            for (ConvRef c = 0; c < _store.conversationCount() && found == model::kNoConv; ++c) {
+                const auto &cv = _store.conversation(c);
+                if (cv.kind != model::ConvKind::Group || cv.members.size() != members.size() + 1)
+                    continue; // a closed one too: conversations.open reopens it
+                bool all = true;
+                for (model::UserRef u : members)
+                    all = all &&
+                          std::find(cv.members.begin(), cv.members.end(), u) != cv.members.end();
+                if (all)
+                    found = c;
+            }
+        if (found == model::kNoConv && !members.empty()) { // conversations.open creates it
+            model::Conversation c;
+            c.id      = "G" + _store.user(members.front()).id + str::number(members.size());
+            c.kind    = model::ConvKind::Group;
+            c.members = members;
+            c.members.push_back(_store.me);
+            c.memberCount   = uint32_t(c.members.size());
+            c.hasMoreBefore = false;
+            found           = _store.addConversation(std::move(c));
+        } else if (found != model::kNoConv && !_store.conversation(found).member) {
+            setConvFlag(found, ConvFlag::Member, 1);
         }
         if (done)
             done(found);
@@ -425,21 +541,20 @@ void FakeBackend::createChannel(std::string name, bool isPrivate, ConvDone done)
 }
 
 void FakeBackend::setPinned(ConvRef conv, Ts ts, bool pinned) {
-    setMessageFlag(conv, ts, true, pinned);
+    _store.updateMessage(conv, ts, [pinned, me = _store.me](model::Message &m) {
+        m.pinned   = pinned;
+        m.pinnedBy = pinned ? me : model::kNoUser;
+    });
 }
 
 void FakeBackend::setSaved(ConvRef conv, Ts ts, bool saved) {
-    setMessageFlag(conv, ts, false, saved);
-    _store.setReminderAt(conv, ts, 0);
-    _store.setSavedItem(conv, ts, saved, 0);
+    _store.setSaved(conv, ts, saved);
 }
 
 void FakeBackend::setReminder(ConvRef conv, Ts ts, int64_t due) {
     // A reminder is a saved item with a due date; removing it removes both.
     // (The fake never fires it: Slack's due time only moves it in Later.)
-    setMessageFlag(conv, ts, false, due > 0);
-    _store.setReminderAt(conv, ts, due);
-    _store.setSavedItem(conv, ts, due > 0, due);
+    _store.setSaved(conv, ts, due > 0, due);
 }
 
 void FakeBackend::deleteFile(ConvRef conv, Ts ts, const std::string &fileId) {
@@ -456,26 +571,124 @@ FakeBackend::Capabilities FakeBackend::capabilities() const {
     c.activityView     = true;
     c.messageReminders = true;
     c.canvases         = true;
+    c.bookmarks        = true;
+    c.sharedFiles      = true;
     c.fileUpload       = true;
     c.customSections   = true; // this run only
+    c.vips             = true;
+    c.groupDms         = true;
+    c.workflows        = !_fx.workflows.empty(); // the fixture's
     return c;
 }
 
-void FakeBackend::setPresence(bool, Done done) {
-    // Accepted, and nothing changes: the snapshot it
-    // reports stays phantom-away, so the toggle settles back.
-    later(kReadLatencyMs, [done = std::move(done)] {
+void FakeBackend::loadBookmarks(ConvRef conv, BookmarksDone done) {
+    std::vector<model::Bookmark> items;
+    for (const Bookmarks &b : _fx.bookmarks)
+        if (b.conv == conv)
+            items = b.items;
+    later(kReadLatencyMs, [done = std::move(done), items = std::move(items)]() mutable {
+        if (done)
+            done(true, std::move(items));
+    });
+}
+
+void FakeBackend::lookUpWorkflow(
+    const std::string &trigger, prim::Fn<void(model::WorkflowLink)> done
+) {
+    const Workflow     *w = _fx.workflow(trigger);
+    model::WorkflowLink l = w ? w->link : model::WorkflowLink{trigger, {}, {}};
+    later(kReadLatencyMs, [done = std::move(done), l = std::move(l)]() mutable {
+        if (done)
+            done(std::move(l));
+    });
+}
+
+void FakeBackend::startWorkflow(ConvRef conv, const std::string &trigger, FormDone done) {
+    const Workflow *w = _fx.workflow(trigger);
+    later(kReadLatencyMs * 2, [this, conv, w, trigger, done = std::move(done)] {
+        if (!w) {
+            if (done)
+                done({}, "trigger_not_found");
+            return;
+        }
+        if (w->form.id.empty()) { // nothing to ask: it ran
+            postAs(conv, _store.findUser(w->author), "_" + w->link.title + "_ ran.");
+            if (done)
+                done({}, {});
+            return;
+        }
+        model::Form f = w->form;
+        f.fallbackUrl = _store.conversationLink(conv);
+        std::erase_if(_openForms, [&](const auto &o) { return o.first == f.id; });
+        _openForms.push_back({f.id, conv});
+        if (done)
+            done(std::move(f), {});
+    });
+}
+
+void FakeBackend::submitForm(
+    const model::Form &form, std::vector<model::FormAnswer> answers, prim::Fn<void(FormResult)> done
+) {
+    ConvRef     conv = model::kNoConv;
+    std::string by;
+    for (const auto &o : _openForms)
+        if (o.first == form.id)
+            conv = o.second;
+    for (const Workflow &w : _fx.workflows)
+        if (w.form.id == form.id)
+            by = w.author;
+    std::erase_if(_openForms, [&](const auto &o) { return o.first == form.id; });
+    // What Slack's "send a message" step does with the answers: each field's
+    // label in bold, its answer under it.
+    std::string text;
+    using K = model::FormField::Kind;
+    for (size_t i = 0; i < form.fields.size() && i < answers.size(); ++i) {
+        const model::FormField  &f = form.fields[i];
+        const model::FormAnswer &a = answers[i];
+        if (f.kind == K::Note || f.kind == K::Unsupported)
+            continue;
+        std::string value = a.text;
+        for (const std::string &id : a.ids)
+            value +=
+                str::concat({value.empty() ? "" : " ", f.kind == K::People ? "<@" : "<#", id, ">"});
+        for (uint32_t c : a.chosen)
+            if (c < f.options.size())
+                value += str::concat({value.empty() ? "" : ", ", f.options[c].text});
+        text += str::concat({text.empty() ? "" : "\n", "*", f.label, "*\n", value});
+    }
+    later(kReadLatencyMs * 2, [this, conv, by, text = std::move(text), done = std::move(done)] {
+        if (conv == model::kNoConv) {
+            if (done)
+                done({{}, {}, "not_found"});
+            return;
+        }
+        postAs(conv, _store.findUser(by), text);
+        if (done)
+            done({});
+    });
+}
+
+void FakeBackend::closeForm(const model::Form &form) {
+    std::erase_if(_openForms, [&](const auto &o) { return o.first == form.id; });
+}
+
+void FakeBackend::setPresence(bool away, Done done) {
+    later(kReadLatencyMs, [this, away, done = std::move(done)] {
+        _hidden = away;
+        if (_store.me != model::kNoUser)
+            _store.usersChanged(_store.me); // my dots: the footer's and my own DM's
         if (done)
             done(true, {});
     });
 }
 
-void FakeBackend::setStatus(std::string emoji, std::string text, int64_t, Done done) {
-    later(kReadLatencyMs, [this, emoji = std::move(emoji), text = std::move(text), done] {
+void FakeBackend::setStatus(std::string emoji, std::string text, int64_t expiry, Done done) {
+    later(kReadLatencyMs, [this, emoji = std::move(emoji), text = std::move(text), expiry, done] {
         if (_store.me != model::kNoUser) {
             model::User &u = _store.user(_store.me);
             u.statusEmoji  = emoji;
             u.statusText   = text;
+            u.statusExpiry = text.empty() && emoji.empty() ? 0 : expiry;
             _store.usersChanged();
         }
         if (done)
@@ -503,7 +716,7 @@ int64_t FakeBackend::nowSecs() const {
     return _now ? _now : Backend::nowSecs();
 }
 
-void FakeBackend::loadMyProfile(std::function<void(MyProfile)> done) {
+void FakeBackend::loadMyProfile(prim::Fn<void(MyProfile)> done) {
     later(kReadLatencyMs, [this, done = std::move(done)] {
         const model::User &me = _store.user(_store.me);
         if (done)
@@ -543,7 +756,18 @@ void FakeBackend::setPhoto(std::string path, Done done) {
     });
 }
 
-void FakeBackend::searchGifs(std::string, std::function<void(std::vector<Gif>)> done) {
+void FakeBackend::addEmoji(std::string name, std::string path, Done done) {
+    later(
+        kReadLatencyMs,
+        [this, name = std::move(name), path = std::move(path), done = std::move(done)] {
+            _store.setCustomEmoji(name, path);
+            if (done)
+                done(true, {});
+        }
+    );
+}
+
+void FakeBackend::searchGifs(std::string, prim::Fn<void(std::vector<Gif>)> done) {
     std::vector<Gif>            gifs;
     std::vector<file::DirEntry> entries;
     const std::string           dir = _fx.gifDir;
@@ -578,7 +802,9 @@ void FakeBackend::userTyping(ConvRef, Ts) {
     // Nobody is watching the fake workspace type.
 }
 
-void FakeBackend::search(std::string query, std::function<void(std::vector<SearchHit>)> done) {
+void FakeBackend::search(
+    std::string query, prim::Fn<void(std::vector<SearchHit>)> done, ConvRef onlyIn
+) {
     std::vector<SearchHit> hits;
     // Trimmed, case-insensitive substring over the rendered text (so a query
     // never matches markup like "<@U…>").
@@ -589,6 +815,8 @@ void FakeBackend::search(std::string query, std::function<void(std::vector<Searc
         q.remove_suffix(1);
     if (!q.empty()) {
         for (ConvRef c = 0; c < _store.conversationCount(); ++c) {
+            if (onlyIn != model::kNoConv && c != onlyIn)
+                continue;
             const auto &conv = _store.conversation(c);
             auto        scan = [&](const std::vector<model::Message> &msgs, Ts thread) {
                 for (const auto &m : msgs)
@@ -688,15 +916,13 @@ std::string canvasMarkdownHtml(std::string_view md, uint32_t *seq) {
             tag = "h1", line.remove_prefix(2);
         else if (str::startsWith(line, "> "))
             tag = "blockquote", line.remove_prefix(2);
-        else if (str::startsWith(line, "- [ ] ") || str::startsWith(line, "- [x] "))
-            li = line[3] == 'x' ? "checked" : "checklist", line.remove_prefix(6);
-        else if (str::startsWith(line, "- ") || str::startsWith(line, "* "))
-            li = "ul", line.remove_prefix(2);
         else if (
-            line.size() > 2 && line[0] >= '0' && line[0] <= '9' &&
-            line.find(". ") != std::string_view::npos && line.find(". ") < 4
-        )
-            li = "ol", line.remove_prefix(line.find(". ") + 2);
+            const mrkdwn::ListMark m =
+                mrkdwn::listMark(line, mrkdwn::kStarMark | mrkdwn::kCheckMark)
+        ) {
+            li = m.check == 'x' ? "checked" : m.check ? "checklist" : m.number < 0 ? "ul" : "ol";
+            line.remove_prefix(m.end);
+        }
         if (!li.empty()) {
             const std::string_view want = li == "ol" ? "ol" : "ul";
             if (list != want) {

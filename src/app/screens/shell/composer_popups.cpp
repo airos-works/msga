@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstdio>
 #include <unordered_set>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -144,8 +146,10 @@ private:
 
 // ── PickList ────────────────────────────────────────────────────────────────
 
-PickList::PickList(Avatars *avatars, std::vector<Item> items, bool wide, Pick onPick)
-    : _avatars(avatars), _items(std::move(items)), _onPick(std::move(onPick)) {
+PickList::PickList(
+    Avatars *avatars, screens::ImageCache *images, std::vector<Item> items, bool wide, Pick onPick
+)
+    : _avatars(avatars), _images(images), _items(std::move(items)), _onPick(std::move(onPick)) {
     setModal(false); // the editor keeps the keyboard
     setCard(false);
     card(this, 6);
@@ -179,9 +183,15 @@ void PickList::update(std::vector<Item> items, bool wide, PointF anchor) {
 }
 
 PickList *PickList::show(
-    Window &w, Avatars *avatars, PointF anchor, std::vector<Item> items, bool wide, Pick onPick
+    Window              &w,
+    Avatars             *avatars,
+    screens::ImageCache *images,
+    PointF               anchor,
+    std::vector<Item>    items,
+    bool                 wide,
+    Pick                 onPick
 ) {
-    auto *p = new PickList(avatars, std::move(items), wide, std::move(onPick));
+    auto *p = new PickList(avatars, images, std::move(items), wide, std::move(onPick));
     p->setAnchor({anchor.x, anchor.y, 0, 0}, Place::Above);
     w.showPopup(std::unique_ptr<Popup>(p));
     return p;
@@ -230,7 +240,17 @@ void PickList::build() {
             confirm();
         };
         if (plain) {
-            row->style().padding(10, 0);
+            row->style().padding(10, 0).spacing(8);
+            // A custom emoji: its picture first, playing as it does in
+            // messages (Settings → Animate emoji).
+#ifdef MSGA_HAVE_MESSAGES
+            if (!it.emoji.empty() && _images) {
+                auto *pic = row->add<screens::CachedImage>(*_images, it.emoji);
+                pic->style().size(20, 20).noShrink();
+                pic->setPlaceholder(C::None); // as the picker and reactions
+                pic->setAnimated(true, true);
+            }
+#endif
             row->add<Label>(it.display, Font::Control, C::FormText)->setMaxLines(1);
             _badges.push_back(nullptr);
         } else if (it.kind == Item::Kind::Channel) {
@@ -242,10 +262,15 @@ void PickList::build() {
             _badges.push_back(enterBadge(row));
         } else {
             row->style().padding(8, 0).spacing(8);
-            if (it.kind == Item::Kind::Alias) {
+            if (it.kind == Item::Kind::Alias || it.kind == Item::Kind::Group) {
+                // A broadcast or a group: a symbol rather than a picture.
                 auto *box = row->add<View>();
                 box->style().size(26, 26).stack().items(Align::Center).noShrink();
-                box->add<IconView>(Icon::Megaphone, 20, C::FormTextMuted);
+                box->add<IconView>(
+                    it.kind == Item::Kind::Group ? Icon::Users : Icon::Megaphone,
+                    20,
+                    C::FormTextMuted
+                );
             } else {
                 auto *av = row->add<Avatar>();
                 av->style().size(26, 26).noShrink();
@@ -288,7 +313,8 @@ void PickList::build() {
                 auto *s = row->add<Label>(
                     it.subtitle,
                     Font::Field,
-                    it.kind == Item::Kind::Alias ? C::FormTextMuted : C::FormTextFaint
+                    it.kind == Item::Kind::Alias || it.kind == Item::Kind::Group ? C::FormTextMuted
+                                                                                 : C::FormTextFaint
                 );
                 s->setMaxLines(1);
                 s->style().shrink = 1;
@@ -304,6 +330,10 @@ void PickList::build() {
     }
     _scroll->style().height(h);
     select(0);
+}
+
+float PickList::scrollOffset() const {
+    return _scroll->scrollOffset();
 }
 
 void PickList::select(int i) {
@@ -381,10 +411,11 @@ Popup *framedPopup() {
 } // namespace
 
 Popup *showLinkPopup(
-    Window                                                       &w,
-    RectF                                                         anchor,
-    std::string                                                   selected,
-    std::function<void(const std::string &, const std::string &)> done
+    Window                                                  &w,
+    RectF                                                    anchor,
+    std::string                                              selected,
+    prim::Fn<void(const std::string &, const std::string &)> done,
+    std::string                                              url0
 ) {
     Popup *p = framedPopup();
     p->style().width(12 + 280 + 12); // the fields' 280 px minimum, the margins
@@ -392,6 +423,12 @@ Popup *showLinkPopup(
     TextEdit *url = field(p, "https://", 280);
     p->add<Label>(tr("Display text"), Font::Small, C::FormTextMuted);
     TextEdit *text = field(p, "", 280);
+    // Editing a link: its URL shows, its text is the label. A new one: the
+    // selection, or the URL typed in place of it, is the label.
+    if (!url0.empty())
+        url->setText(url0);
+    if (selected.empty() || selected == url0)
+        selected = url0;
     text->setText(selected);
     auto *row = p->add<View>();
     row->style().row().spacing(8).justifyContent(Justify::End);
@@ -418,9 +455,82 @@ Popup *showLinkPopup(
     return p;
 }
 
+// ── The link chip ───────────────────────────────────────────────────────────
+
+namespace {
+
+// A URL as much as the chip shows: 56 code points, then an ellipsis.
+std::string chipUrl(std::string url) {
+    constexpr size_t kMax = 56;
+    if (utf8::countCodePoints(url) <= kMax)
+        return url;
+    return url.substr(0, utf8::prefixBytes(url, kMax)) + "\xE2\x80\xA6";
+}
+
+} // namespace
+
+LinkChip::LinkChip(
+    std::string      url,
+    prim::Fn<void()> onEdit,
+    prim::Fn<void()> onUnlink,
+    prim::Fn<void()> onEnter,
+    prim::Fn<void()> onLeave
+)
+    : _enter(std::move(onEnter)), _leave(std::move(onLeave)) {
+    setModal(false); // the editor keeps the keyboard
+    setCard(false);
+    card(this, 6);
+    style().padding(8).spacing(8);
+    auto *row = add<View>();
+    row->style().row().spacing(8).items(Align::Center);
+    row->add<Label>(chipUrl(std::move(url)), Font::Small, C::FormTextMuted);
+    auto *edit    = row->add<Button>(tr("Edit"), Button::Kind::Secondary, Button::Form::Small);
+    edit->onClick = [this, onEdit] {
+        close();
+        if (onEdit)
+            onEdit();
+    };
+    auto *unlink    = row->add<Button>(tr("Unlink"), Button::Kind::Secondary, Button::Form::Small);
+    unlink->onClick = [this, onUnlink] {
+        close();
+        if (onUnlink)
+            onUnlink();
+    };
+}
+
+bool LinkChip::onEvent(Event &e) {
+    if (e.type == EventType::PointerEnter && _enter) {
+        _enter();
+    } else if (e.type == EventType::PointerLeave && _leave) {
+        _leave();
+    }
+    return Popup::onEvent(e);
+}
+
+LinkChip *showLinkChip(
+    Window          &w,
+    RectF            anchor,
+    std::string      url,
+    prim::Fn<void()> onEdit,
+    prim::Fn<void()> onUnlink,
+    prim::Fn<void()> onEnter,
+    prim::Fn<void()> onLeave
+) {
+    auto *c = new LinkChip(
+        std::move(url),
+        std::move(onEdit),
+        std::move(onUnlink),
+        std::move(onEnter),
+        std::move(onLeave)
+    );
+    c->setAnchor(anchor, Popup::Place::Below);
+    w.showPopup(std::unique_ptr<Popup>(c));
+    return c;
+}
+
 // ── Schedule popup ──────────────────────────────────────────────────────────
 
-Popup *showSchedulePopup(Window &w, RectF anchor, std::function<void(int64_t)> done) {
+Popup *showSchedulePopup(Window &w, RectF anchor, prim::Fn<void(int64_t)> done) {
     Popup *p = framedPopup();
     p->style().width(12 + 240 + 12);
     p->add<Label>(tr("Send at"), Font::Small, C::FormTextMuted);
@@ -488,7 +598,7 @@ public:
         _sel = i;
         update();
     }
-    std::function<void(int)> onPick;
+    prim::Fn<void(int)> onPick;
 
     SizeF measureContent(float availW, float) override {
         place(availW);
@@ -576,7 +686,7 @@ public:
     TextEdit *search() const { return _search; }
 
 private:
-    bool service() const { return _ctx.backend.gifSearchAvailable(); }
+    bool service() const { return _ctx.backend().gifSearchAvailable(); }
     void build() {
         clearChildren();
         _grid             = nullptr;
@@ -693,7 +803,7 @@ private:
             );
             return;
         }
-        _ctx.backend.searchGifs(q, [this, alive, q](std::vector<model::Backend::Gif> gifs) {
+        _ctx.backend().searchGifs(q, [this, alive, q](std::vector<model::Backend::Gif> gifs) {
             if (alive.expired() || q != _pending)
                 return;
             if (gifs.empty())
@@ -787,7 +897,7 @@ std::vector<std::string> queryWords(std::string_view q) {
 // closes the panel like Esc.
 class HistoryShade final : public Popup {
 public:
-    explicit HistoryShade(std::function<void()> onClick) : _onClick(std::move(onClick)) {
+    explicit HistoryShade(prim::Fn<void()> onClick) : _onClick(std::move(onClick)) {
         setModal(false);
         setCard(false);
         startTicking();
@@ -815,9 +925,9 @@ public:
     }
 
 private:
-    std::function<void()> _onClick;
-    double                _start = -1;
-    float                 _t     = 0;
+    prim::Fn<void()> _onClick;
+    double           _start = -1;
+    float            _t     = 0;
 };
 
 // A match row: the prompt in two lines at most, the query's words semibold
@@ -887,7 +997,7 @@ matchesOf(std::string_view text, const std::vector<std::vector<uint32_t>> &needl
             }
         }
     }
-    std::sort(found.begin(), found.end());
+    prim::sort(found.begin(), found.end());
     std::vector<std::pair<size_t, size_t>> merged;
     for (const auto &r : found) {
         if (!merged.empty() && r.first <= merged.back().first + merged.back().second) {

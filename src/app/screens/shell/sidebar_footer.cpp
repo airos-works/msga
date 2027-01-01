@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#include "prim/fn.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -128,8 +129,8 @@ public:
         setCursor(plat::Cursor::Arrow);
         setRole(Role::Image);
     }
-    std::function<void(bool on)> onHover;
-    void                         run() {
+    prim::Fn<void(bool on)> onHover;
+    void                    run() {
         if (!_running)
             _last = -1;
         _running = true;
@@ -231,7 +232,7 @@ SidebarFooter::SidebarFooter(Sidebar &, screens::Context &ctx, Avatars &avatars)
     style().items(Align::End);
     _avatarBtn = add<FooterAvatar>();
     _avatarBtn->style().size(kBtn, kBtn).noShrink();
-    _avatarBtn->setLook({C::None, C::None, C::None, C::None, 10});
+    _avatarBtn->setLook({C::None, C::None, C::None, C::None, 10, C::SidebarText});
     _avatarBtn->setRole(Role::Button);
     _avatar = _avatarBtn->add<Avatar>();
     _avatar->style().size(kBtn, kBtn);
@@ -317,6 +318,12 @@ void SidebarFooter::toggleZen() {
         onZenToggled(_zenOn);
 }
 
+void SidebarFooter::toggleRail() {
+    _railShown = !_railShown;
+    if (onRailToggled)
+        onRailToggled(_railShown);
+}
+
 Clickable *SidebarFooter::zenToggle() const {
     return _zen;
 }
@@ -330,8 +337,8 @@ SidebarFooter::~SidebarFooter() {
 
 void SidebarFooter::refresh() {
     const auto &store = _ctx.store();
-    const auto  caps  = _ctx.backend.capabilities();
-    const auto  sp    = _ctx.backend.selfPresence();
+    const auto  caps  = _ctx.backend().capabilities();
+    const auto  sp    = _ctx.backend().selfPresence();
     const auto &me    = store.user(store.me);
     // Presence is supported with presence && self presence: a zen-mode service
     // (Claude Code) has presence dots but no self presence to toggle.
@@ -359,7 +366,7 @@ void SidebarFooter::refresh() {
     // The presence tooltip: while away only for want of a connected client,
     // it says why the presence link isn't (yet) fixing that.
     using L          = model::Backend::PresenceLink;
-    const L     link = _ctx.backend.presenceLink();
+    const L     link = _ctx.backend().presenceLink();
     const char *tip  = nullptr;
     if (_toggle->hidden())
         tip =
@@ -407,10 +414,10 @@ void SidebarFooter::togglePresence() {
         pa.cancelTimer(_confirm);
     _confirm = pa.addTimer(kConfirmMs, false, [this] {
         _confirm = 0;
-        _toggle->show(_ctx.backend.selfPresence().manualAway, true);
+        _toggle->show(_ctx.backend().selfPresence().manualAway, true);
         refresh();
     });
-    _ctx.backend.setPresence(target, [this](bool ok, const std::string &err) {
+    _ctx.backend().setPresence(target, [this](bool ok, const std::string &err) {
         // A failure says so (with the re-sign-in
         // hint a missing scope needs).
         if (!ok && onError)
@@ -425,7 +432,7 @@ void SidebarFooter::togglePresence() {
             _ctx.app.platform().cancelTimer(_confirm);
             _confirm = 0;
         }
-        _toggle->show(_ctx.backend.selfPresence().manualAway, true);
+        _toggle->show(_ctx.backend().selfPresence().manualAway, true);
         refresh();
     });
 }
@@ -439,7 +446,7 @@ void SidebarFooter::showAvatarMenu() {
     items[0].label   = tr("Manage profile");
     items[0].icon    = uint16_t(Icon::CircleUserRound);
     items[0].enabled = bool(onManageProfile);
-    if (_ctx.backend.capabilities().selfStatus) {
+    if (_ctx.backend().capabilities().selfStatus) {
         MenuItem st;
         st.id      = 2;
         st.label   = tr("Manage status");
@@ -447,12 +454,24 @@ void SidebarFooter::showAvatarMenu() {
         st.enabled = bool(onManageStatus);
         items.push_back(std::move(st));
     }
+    // The rail on or off: ticked while it shows.
+    addMenuSeparator(items);
+    MenuItem rail;
+    rail.id      = 3;
+    rail.label   = tr("Show workspaces");
+    rail.icon    = uint16_t(Icon::PanelLeft);
+    rail.checked = _railShown;
+    items.push_back(std::move(rail));
     const RectF r = _avatarBtn->windowRect();
     Menu::show(
         *w,
         {r.x, r.y, 0, 0},
         std::move(items),
         [this](int id) {
+            if (id == 3) {
+                toggleRail();
+                return;
+            }
             auto &hook = id == 1 ? onManageProfile : onManageStatus;
             if (hook)
                 hook();

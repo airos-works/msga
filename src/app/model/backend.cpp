@@ -3,6 +3,8 @@
 #include "base/str.h"
 
 #include <algorithm>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 namespace model {
 
@@ -17,7 +19,16 @@ void Backend::setMuted(ConvRef, bool) {}
 void Backend::setNotifyLevel(ConvRef, NotifyLevel) {}
 void Backend::leave(ConvRef) {}
 
-void Backend::openDm(UserRef, std::function<void(ConvRef)> done) {
+void Backend::openDm(UserRef, prim::Fn<void(ConvRef)> done) {
+    if (done)
+        done(kNoConv);
+}
+
+void Backend::openDmGroup(const std::vector<UserRef> &users, prim::Fn<void(ConvRef)> done) {
+    // A backend without group DMs still has DMs: one person is a DM, and a
+    // list of nobody is nothing at all.
+    if (users.size() == 1)
+        return openDm(users.front(), std::move(done));
     if (done)
         done(kNoConv);
 }
@@ -30,7 +41,7 @@ void Backend::userTyping(ConvRef, Ts) {}
 
 // A reply sent to the channel too sits in the channel's list without its
 // thread (mapPage drops threadTs there): only the service knows its root.
-void Backend::resolveThreadRoot(ConvRef conv, Ts ts, std::function<void(Ts)> done) {
+void Backend::resolveThreadRoot(ConvRef conv, Ts ts, prim::Fn<void(Ts)> done) {
     if (const Message *m = _store.findMessage(conv, ts); m && m->subtype() != "thread_broadcast") {
         if (done)
             done(m->threadTs ? m->threadTs : m->ts);
@@ -46,9 +57,35 @@ std::string Backend::selfName() const {
     return std::string(_store.user(_store.me).label());
 }
 
-void Backend::search(std::string, std::function<void(std::vector<SearchHit>)> done) {
+void Backend::search(std::string, prim::Fn<void(std::vector<SearchHit>)> done, ConvRef) {
     if (done)
         done({});
+}
+
+void Backend::loadConversationFiles(ConvRef conv, int page, prim::Fn<void(FilesPage)> done) {
+    FilesPage out;
+    if (conv < _store.conversationCount() && page <= 1) {
+        const Conversation &c    = _store.conversation(conv);
+        const auto          take = [&out](const Message &m) {
+            if (m.pending)
+                return;
+            for (const File &f : m.files())
+                out.files.push_back({f, m.user, tsSecs(m.ts)});
+        };
+        for (const Message &m : c.messages)
+            take(m);
+        for (const Thread &t : c.threads)
+            for (const Message &m : t.replies)
+                if (m.ts != t.root) // the root is among the messages
+                    take(m);
+        prim::sort(
+            out.files.begin(), out.files.end(), [](const SharedFile &a, const SharedFile &b) {
+                return a.created > b.created;
+            }
+        );
+    }
+    if (done)
+        done(std::move(out));
 }
 
 // ── Sidebar sections, kept in this client ──────────────────────────────────
@@ -83,9 +120,12 @@ void Backend::deleteSection(const std::string &id) {
     sectionsChanged();
 }
 
-void Backend::moveToSection(ConvRef conv, const std::string &id) {
+void Backend::moveToSection(ConvRef conv, const std::string &sectionId) {
     if (conv >= _store.conversationCount())
         return;
+    // A copy: the caller's may be the Store's own (a menu's section id),
+    // which setSections replaces.
+    const std::string           id     = sectionId;
     const std::string           convId = _store.conversation(conv).id;
     std::vector<Store::Section> all    = _store.sections();
     for (Store::Section &s : all) {

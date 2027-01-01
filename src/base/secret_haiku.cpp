@@ -76,9 +76,8 @@ bool write(std::string_view key, std::string_view value) {
 }
 
 std::string read(std::string_view key, bool *found) {
-    const oldsettings::Value old = oldsettings::get(key);
-    std::string              v   = old.text();
-    bool                     has = old.kind != oldsettings::Value::Kind::None;
+    std::string v;
+    bool        has = oldsettings::get(key, &v);
     if (has && v == kMarker) {
         has = useKeyring() && keyringRead(key, &v);
         if (!has)
@@ -93,7 +92,8 @@ std::string read(std::string_view key, bool *found) {
 }
 
 void remove(std::string_view key) {
-    if (useKeyring() && oldsettings::get(key).text() == kMarker)
+    std::string value;
+    if (useKeyring() && oldsettings::get(key, &value) && value == kMarker)
         keyringRemove(key);
     oldsettings::remove(key);
 }

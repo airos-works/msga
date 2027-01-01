@@ -14,7 +14,7 @@
 
 #include "app/claude/roster.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +43,13 @@ std::vector<WorktreeRef> worktreesOfTranscript(const std::string &transcriptPath
 // Whether `path` is `dir` or lies inside it.
 bool pathWithin(std::string_view path, std::string_view dir);
 
+// Where a session whose folder `missing` is gone goes on: the project it
+// belongs to. The checkout a recorded worktree there was made from (see
+// worktreesOfTranscript), else the folder holding the .claude/worktrees one
+// it was in (nested ones peeled off in turn), whichever exists first; "" for
+// none. A folder that exists is its own answer.
+std::string projectFolderOf(const std::string &missing, const std::vector<WorktreeRef> &recorded);
+
 // Whether a live Claude Code session works in worktree `path`: a live
 // process (sessions/<pid>.json, a terminal or a background worker) whose cwd
 // is in it, or a background job with a live worker whose state.json names it.
@@ -68,10 +75,10 @@ std::vector<WorktreeEntry> parseWorktreeList(std::string_view porcelain);
 // on the loop, never from inside this call (not even for no `refs`). `app`
 // must outlive the run.
 void reapWorktrees(
-    plat::App                                               &app,
-    std::vector<WorktreeRef>                                 refs,
-    std::function<bool(const std::string &path)>             inUse,
-    std::function<void(std::vector<std::string> notDeleted)> done
+    plat::App                                          &app,
+    std::vector<WorktreeRef>                            refs,
+    prim::Fn<bool(const std::string &path)>             inUse,
+    prim::Fn<void(std::vector<std::string> notDeleted)> done
 );
 
 } // namespace claude

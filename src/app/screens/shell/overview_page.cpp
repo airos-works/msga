@@ -2,8 +2,14 @@
 
 #include "screens/shell/nav_chrome.h"
 #include "screens/shell/shell_text.h"
+#include "base/i18n.h"
+#include "prim/fn.h"
+#ifdef MSGA_HAVE_MESSAGES
+#include "app/screens/messages/message_list.h"
+#endif
 
 using namespace ui;
+using i18n::tr;
 
 namespace shell {
 
@@ -56,6 +62,7 @@ OverviewPage::OverviewPage(screens::Context &ctx, Avatars &avatars, std::string 
     header->add<Label>(std::move(title), Font::Title)->style().flex(1);
     _rule   = add<Separator>(false, C::FormDivider);
     _scroll = add<ScrollView>();
+    _scroll->setClickFocus(true); // a click or the wheel, and its keys scroll it
     _scroll->style().flex(1);
     View *content = _scroll->content();
     content->style().padding(24).spacing(24);
@@ -99,11 +106,59 @@ void OverviewPage::setStatus(std::string text) {
     _status->setVisible(!_statusText.empty());
 }
 
+void OverviewPage::messageMenu(model::ConvRef conv, model::Ts ts, model::Ts thread, PointF at) {
+#ifdef MSGA_HAVE_MESSAGES
+    const uint32_t ask = ++_menuAsk;
+    if (const model::Message *m = _ctx.store().findMessage(conv, ts)) {
+        std::vector<model::Message> copy;
+        copy.push_back(m->clone());
+        if (!_menu) {
+            _menu = add<screens::MessageList>(_ctx);
+            _menu->setVisible(false);
+        }
+        auto *list = static_cast<screens::MessageList *>(_menu);
+        list->showFixed(conv, std::move(copy));
+        list->openMenu(ts, at);
+        return;
+    }
+    auto loaded = [=, this, alive = std::weak_ptr(_alive), ws = _ctx.store().workspaceId](
+                      bool ok, model::Message m
+                  ) {
+        if (alive.expired() || ask != _menuAsk || _ctx.store().workspaceId != ws ||
+            window()->topPopup([](const Popup &p) { return p.modal(); }))
+            return; // too late: something else is on screen, or was asked for
+        const model::Ts root = m.isReply() ? m.threadTs : thread; // the page may not know it
+        if (ok && m.ts && !m.isReply()) // on its own, as a jump to an old message keeps it
+            _ctx.store().setThreadRoot(conv, std::move(m));
+        if (ok && (root != thread || _ctx.store().findMessage(conv, ts)))
+            messageMenu(conv, ts, root, at);
+        else if (_ctx.backend.onError)
+            _ctx.backend.onError(tr("Couldn't find the message."));
+    };
+    if (thread && thread != ts)
+        _ctx.backend().loadThread(conv, thread, [loaded](bool ok, const std::string &) {
+            loaded(ok, {});
+        });
+    else
+        _ctx.backend().loadMessage(conv, ts, loaded);
+#endif
+}
+
+// Hidden (another page, conversation or workspace): lets go of the message.
+void OverviewPage::visibilityChanged(bool on) {
+#ifdef MSGA_HAVE_MESSAGES
+    if (on)
+        return;
+    ++_menuAsk;
+    if (_menu)
+        static_cast<screens::MessageList *>(_menu)->clear();
+#endif
+}
+
 // ── Card parts ──────────────────────────────────────────────────────────────
 
-View *cardHeader(
-    View *parent, const model::Store &st, model::ConvRef conv, std::function<void()> onOpen
-) {
+View *
+cardHeader(View *parent, const model::Store &st, model::ConvRef conv, prim::Fn<void()> onOpen) {
     auto *row = parent->add<View>();
     row->style().row().spacing(4).items(Align::Center);
     row->add<IconView>(convIcon(st.conversation(conv)), 15, C::Text);

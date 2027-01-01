@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <utility>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 namespace claude {
 
@@ -309,7 +311,7 @@ void Links::resumeLink(Link &l) {
         for (Ts ts : l.asked)
             addTs(l.pending, ts);
         l.asked.clear();
-        std::sort(l.pending.begin(), l.pending.end());
+        prim::sort(l.pending.begin(), l.pending.end());
         clearStatus(l);
         save();
     }
@@ -765,7 +767,7 @@ void Links::buildTurn(
             Ws   *w = l ? wsOf(*l) : nullptr;
             if (!w)
                 return;
-            auto   after = std::make_shared<std::function<void()>>(std::move(go));
+            auto   after = std::make_shared<prim::Fn<void()>>(std::move(go));
             size_t n     = 0;
             for (const model::File &f : files) {
                 const std::string to = file::join(
@@ -855,7 +857,7 @@ void Links::turnUpdate(const std::string &id, uint32_t gen, const Turn &t) {
         for (Ts ts : l->asked)
             addTs(l->pending, ts);
         l->asked.clear();
-        std::sort(l->pending.begin(), l->pending.end());
+        prim::sort(l->pending.begin(), l->pending.end());
         clearStatus(*l);
         return endTurn(*l);
     }

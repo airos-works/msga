@@ -3,11 +3,14 @@
 #include "base/i18n.h"
 #include "base/str.h"
 #include "gfx/icons_generated.h"
+#include "screens/shell/context_menus_model.h"
 #include "screens/shell/shell.h"
 #include "screens/shell/shell_dialogs.h"
+#include "screens/shell/sidebar_model.h"
 
 #include <algorithm>
 #include <utility>
+#include "prim/fn.h"
 
 using gfx::Icon;
 using i18n::tr;
@@ -58,6 +61,7 @@ constexpr ui::MenuDef kDefs[] = {
     {Menus::kSortAlpha, kNone, N_("Alphabetically"), nullptr, nullptr},
     {Menus::kSortRecent, kNone, N_("By most recent"), nullptr, nullptr},
     {Menus::kUnreadsFirst, kNone, N_("Unreads on top"), nullptr, nullptr},
+    {Menus::kMentionsFirst, kNone, N_("Mentions on top"), nullptr, nullptr},
 };
 
 ui::MenuItem &add(std::vector<ui::MenuItem> &out, int id, bool direct = false, bool on = true) {
@@ -90,7 +94,7 @@ std::string sectionLabel(const model::Store &st, const model::Store::Section &s)
 // Under the star: "Move to section" (each section, the current one ticked,
 // then "New section…") and "Remove from <section>" while in one.
 void Menus::sectionMoves(std::vector<ui::MenuItem> &items, const model::Conversation &cv) const {
-    if (!_ctx.backend.capabilities().customSections)
+    if (!_ctx.backend().capabilities().customSections)
         return;
     const model::Store          &st  = _ctx.store();
     const model::Store::Section *cur = st.sectionOf(cv.id);
@@ -128,14 +132,22 @@ std::vector<ui::MenuItem> Menus::chatItems(ConvRef c) const {
     ui::addMenuSeparator(items);
     if (cv.kind == ConvKind::Dm) { // showDmContextMenu
         add(items, cv.muted ? kUnmute : kMute);
-        if (_ctx.backend.isAgentSession(c)) {
+        if (_ctx.backend().isAgentSession(c)) {
             // Claude Code: stop a running turn; the session stays in Claude
             // Code when it leaves the list.
-            if (_ctx.backend.canStopSession(c))
+            if (_ctx.backend().canStopSession(c))
                 add(items, kStopSession);
             add(items, kRename).label = tr("Rename session…");
             ui::addMenuSeparator(items);
             add(items, kLeave).label = tr("Remove from msga");
+        } else if (!sidebarIsApp(cv, _ctx.store())) {
+            // Off the list until a new message opens it again (or + opens it).
+            // Not an app's: Agents & apps is shown or hidden as a whole
+            // (Settings), not per conversation.
+            ui::addMenuSeparator(items);
+            ui::MenuItem &close = add(items, kLeave);
+            close.label         = tr("Close conversation");
+            close.danger        = false;
         }
         return items;
     }
@@ -157,8 +169,7 @@ std::vector<ui::MenuItem> Menus::workspaceItems(const Workspace &w) const {
     if (const model::Store *ws = w.store    ? w.store
                                  : w.active ? &st
                                             : nullptr;
-        ws && ws->me != model::kNoUser && (ws->user(ws->me).admin || ws->user(ws->me).owner) &&
-        !ws->workspaceUrl.empty())
+        ws && canManageWorkspace(*ws))
         add(items, kWorkspaceAdmin, false, bool(_ctx.openUrl));
     add(items, kChangeIcon, false, bool(hooks.changeWorkspaceIcon));
     add(items, (w.active ? st.workspaceMuted : w.muted) ? kUnmuteWorkspace : kMuteWorkspace);
@@ -203,7 +214,7 @@ void Menus::runTeammate(int id, const std::string &role) {
 
 std::vector<ui::MenuItem> Menus::sectionItems(const std::string &section, SectionSort sort) const {
     std::vector<ui::MenuItem> items;
-    if (_ctx.backend.capabilities().customSections) {
+    if (_ctx.backend().capabilities().customSections) {
         add(items, kCreateSection);
         const auto &all = _ctx.store().sections();
         for (size_t i = 0; i < all.size(); ++i)
@@ -217,13 +228,15 @@ std::vector<ui::MenuItem> Menus::sectionItems(const std::string &section, Sectio
             }
         ui::addMenuSeparator(items);
     }
-    // The sort: one of the orders ticked, and unreads on top on or off.
+    // The sort: one of the orders ticked, and unreads / mentions on top on
+    // or off.
     items.push_back(ui::MenuItem::headerItem(tr("Sort")));
     add(items, kSortDefault).checked = sort.by == SectionSort::By::Default;
     add(items, kSortAlpha).checked   = sort.by == SectionSort::By::Alpha;
     add(items, kSortRecent).checked  = sort.by == SectionSort::By::Recent;
     ui::addMenuSeparator(items);
-    add(items, kUnreadsFirst).checked = sort.unreadsFirst;
+    add(items, kUnreadsFirst).checked  = sort.unreadsFirst;
+    add(items, kMentionsFirst).checked = sort.mentionsFirst;
     return items;
 }
 
@@ -240,6 +253,9 @@ SectionSort Menus::sortAfter(int id, SectionSort sort) {
         break;
     case kUnreadsFirst:
         sort.unreadsFirst = !sort.unreadsFirst;
+        break;
+    case kMentionsFirst:
+        sort.mentionsFirst = !sort.mentionsFirst;
         break;
     }
     return sort;
@@ -258,23 +274,20 @@ void Menus::runSection(int id, const std::string &section) {
         break;
     case kSectionUp:
     case kSectionDown:
-        _ctx.backend.moveSection(section, id == kSectionUp ? -1 : 1);
+        _ctx.backend().moveSection(section, id == kSectionUp ? -1 : 1);
         break;
     }
 }
 
 void Menus::showSection(
-    const std::string               &section,
-    SectionSort                      sort,
-    ui::PointF                       at,
-    std::function<void(SectionSort)> onSort
+    const std::string &section, SectionSort sort, ui::PointF at, prim::Fn<void(SectionSort)> onSort
 ) {
     ui::Menu::popupAt(
         _win,
         at,
         sectionItems(section, sort),
         [this, section, sort, onSort = std::move(onSort)](int id) {
-            if (id >= kSortDefault && id <= kUnreadsFirst) {
+            if (id >= kSortDefault && id <= kMentionsFirst) {
                 if (onSort)
                     onSort(sortAfter(id, sort));
             } else if (id)
@@ -287,7 +300,7 @@ void Menus::run(int id, uint32_t target) {
     if (id >= kMoveToSection) { // ── "Move to section" → one of them ──
         const auto &all = _ctx.store().sections();
         if (target < _ctx.store().conversationCount() && size_t(id - kMoveToSection) < all.size())
-            _ctx.backend.moveToSection(target, all[size_t(id - kMoveToSection)].id);
+            _ctx.backend().moveToSection(target, all[size_t(id - kMoveToSection)].id);
         return;
     }
     if (id >= kFindSession) { // ── an agent workspace's "+" ──
@@ -398,14 +411,14 @@ void Menus::showWorkspace(const Workspace &w, ui::PointF at) {
 }
 
 void Menus::showSessions(ui::PointF at) {
-    if (!_ctx.backend.capabilities().agentSessions)
+    if (!_ctx.backend().capabilities().agentSessions)
         return;
     if (ui::Menu *m = show(sessionItems(), 0, at))
         m->setMinWidth(140); // at least 140 px, wider for longer labels
 }
 
 void Menus::showTeammate(const std::string &role, ui::PointF at) {
-    for (const auto &mate : _ctx.backend.agentRoles())
+    for (const auto &mate : _ctx.backend().agentRoles())
         if (mate.id == role) {
             ui::Menu::popupAt(_win, at, teammateItems(mate), [this, role](int id) {
                 if (id)

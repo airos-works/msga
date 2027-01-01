@@ -11,8 +11,10 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include "prim/fn.h"
 
 namespace claude {
 
@@ -27,8 +29,8 @@ inline constexpr char kAssistantPrefix[] = "claude:";
 inline constexpr char kGeneralist[]      = "generalist";
 inline constexpr char kNewPrefix[]       = "new-"; // conversation id of a "+" session
 
-// A turn msga sent that shows no sign of life (no prompt in the transcript, no
-// busy worker) is given up on after this long.
+// A turn msga sent that shows no sign of life (no prompt in the transcript or
+// in Claude Code's queue, no busy worker) is given up on after this long.
 inline constexpr int64_t kLaunchTimeoutMs = 60'000;
 // How long a login `claude auth status` confirmed is taken as still there
 // before a send checks again. One found missing is checked again every time.
@@ -58,6 +60,10 @@ std::string loginName();
 // question as needs) is answered by message. A worker that has exited took
 // its prompt with it: a message resumes the session.
 bool        awaitsApproval(const SessionInfo &s);
+// The approval is the account question: the session began on another
+// account than the one signed in now (needs "approve an account · open this
+// session", 2.1.352). It is no tool's, and comes through no hook.
+bool        isAccountQuestion(std::string_view needs);
 // A background session whose turn failed for want of a login reads "blocked"
 // + "login required — run /login" (verified 2.1.283): not a question for the user.
 bool        needsLogin(const SessionInfo &s);
@@ -83,7 +89,8 @@ std::string outputKey(const TranscriptItem &item, const std::string &agentId);
 
 // How many items two transcripts start with in common (a fork's copy).
 size_t      sharedStart(const std::vector<TranscriptItem> &a, const std::vector<TranscriptItem> &b);
-std::string knownSessionsPath();
+// known-sessions.json: this computer's, or a remote host's ("" = this computer).
+std::string knownSessionsPath(std::string_view host = {});
 std::string profilePath();
 
 // A transcript item as a message: made again only when the item's revision
@@ -160,30 +167,47 @@ struct Backend::Tracked {
     std::map<model::Ts, Seen> announced;
     bool                      announcedInit     = false;
     bool                      announcedAsThread = false; // how `announced` was taken
+    bool                      announcedRooted   = false; // … its thread's start known then
     bool                      lastBusy          = false;
-    int64_t     busySinceMs = 0;     // epoch ms the turn under way began (pumpTyping); 0 = not busy
-    bool        wasLive     = false; // listed or sending at the previous refresh
+    int64_t busySinceMs = 0; // epoch ms the turn under way began (pumpTyping); 0 = not busy
+    // Since when it works (a turn, or a background command), epoch ms; 0 = idle.
+    int64_t workSinceMs = 0;
+    // Its background jobs (pumpJobs) by id: running, and ended ones not yet dismissed.
+    std::map<std::string, model::BackgroundJob> jobs;
+    std::map<std::string, int64_t>              jobEndSeenMs; // when msga saw each end
+    // Reports that reached 100%, by "report:<name>": the file's time then.
+    std::map<std::string, int64_t>              reportDoneAtMs;
+    // Running commands' output files, by task id (stopJob finds the process by it).
+    std::map<std::string, std::string>          jobOutputs;
+    // Commands the user stopped: "stopped" however their notification reads.
+    std::set<std::string>                       userStopped;
+    // Commands left by a gone worker (their files deleted): when each was
+    // last looked for, and those found ended.
+    std::map<std::string, int64_t>              orphanLookedMs;
+    std::set<std::string>                       orphansGone;
+    int64_t                       jobsReadMs = 0;     // when pumpJobs last read the jobs' files
+    bool                          wasLive    = false; // listed or sending at the previous refresh
     // Its user as last pushed (syncMeta): only pushed when it changed.
-    std::string userSig;
+    std::string                   userSig;
     // `announced` changes (announcedGen), and what syncMeta counted in it as of
     // which change and read mark.
-    uint64_t    announcedGen = 0, countedGen = 0;
-    model::Ts   countedRead = -1;
-    uint32_t    unread = 0, mentions = 0;
-    model::Ts   latest    = 0;
-    uint64_t    syncedKey = 0; // syncKey() after the last sync
+    uint64_t                      announcedGen = 0, countedGen = 0;
+    model::Ts                     countedRead = -1;
+    uint32_t                      unread = 0, mentions = 0;
+    model::Ts                     latest    = 0;
+    uint64_t                      syncedKey = 0; // syncKey() after the last sync
     // Where its Subagent items are in parser.items(), as of subagentsKey
     // (the parser's revision, items and offset then).
-    std::vector<size_t>                subagentItems;
-    uint64_t                           subagentsKey = 0;
+    std::vector<size_t>           subagentItems;
+    uint64_t                      subagentsKey = 0;
     // Its transcript read anew: `p` holds its first `from` bytes (none: from
     // the start), nothing rendered of it yet.
-    void                               restart(TranscriptParser &&p = {}, int64_t from = 0);
+    void                          restart(TranscriptParser &&p = {}, int64_t from = 0);
     // The whole transcript is being read on a worker (parseOnWorker,
     // Backend::remove): nothing is read here meanwhile, nothing synced; then
     // these run.
-    bool                               parsing = false;
-    std::vector<std::function<void()>> afterParse;
+    bool                          parsing = false;
+    std::vector<prim::Fn<void()>> afterParse;
 
     // Sending: messages wait here while Claude is on a turn, and go out one
     // per turn. Each is shown as a message of msga's own from the moment it's
@@ -198,33 +222,40 @@ struct Backend::Tracked {
         std::string shown;
         Unsent      back; // the composer's, for onUnsent should it fail
     };
-    std::deque<Outgoing>       outbox;
-    std::optional<Outgoing>    flying; // taken from the outbox, prompt not landed yet
+    std::deque<Outgoing>    outbox;
+    std::optional<Outgoing> flying; // taken from the outbox, prompt not landed yet
     // The turn msga started: from launching it until its end is in the transcript.
-    bool                       sending         = false;
-    bool                       launching       = false; // the launcher hasn't reported back yet
-    bool                       stopRequested   = false; // "Stop" while launching: once it has
-    bool                       stopping        = false; // `claude stop` under way
-    int64_t                    sendStartedMs   = 0;
-    bool                       promptLanded    = false;
-    int64_t                    promptLandedMs  = 0;
+    bool                    sending         = false;
+    bool                    launching       = false; // the launcher hasn't reported back yet
+    // A resume being launched: should Claude Code start a copy instead, the
+    // copy is in the roster before the launcher says it is this session's.
+    bool                    resuming        = false;
+    bool                    stopRequested   = false; // "Stop" while launching: once it has
+    bool                    stopping        = false; // `claude stop` under way
+    int64_t                 sendStartedMs   = 0;
+    bool                    promptLanded    = false;
+    int64_t                 promptLandedMs  = 0;
     // The message on its way was typed into the live worker (typeLive):
     // Claude Code holds it now, and a turn under way takes it at its next
-    // step — however long that is — so it isn't given up on while it works.
-    bool                       handedOver      = false;
-    int64_t                    typeLiveAfterMs = 0; // not typed live before this (kTypeRetryMs)
-    Done                       inFlight;            // a /btw's done(), until its root lands
-    Unsent                     inFlightBack;        // its question, for onUnsent
+    // step — however long that is — so it isn't given up on while it works
+    // or has the message queued.
+    bool                    handedOver      = false;
+    int64_t                 noSignSinceMs   = 0; // no sign it has it since then, 0 = there is one
+    int64_t                 typeLiveAfterMs = 0; // not typed live before this (kTypeRetryMs)
+    Done                    inFlight;            // a /btw's done(), until its root lands
+    Unsent                  inFlightBack;        // its question, for onUnsent
     // typeLive's, while it runs. Weak: an AttachInput holds itself until
     // `attach` has exited (a moment after its done ran), and its done can
     // run from inside the call that starts it (nothing to type, no terminal)
     // or from cancel() — set only when it's still under way after the call,
     // dropped by its done, so a live handle means "typing now".
-    std::weak_ptr<AttachInput> typing;
+    std::weak_ptr<HostTask> typing;
     // The permission question it waits on (awaitsApproval), as read off its
-    // screen: the `needs` it was read for, and the options it offers.
-    std::string                approvalNeeds;
+    // screen: the `needs` it was read for, the options it offers, and its
+    // text (kept for the account question: isAccountQuestion).
+    std::string             approvalNeeds;
     std::vector<PermissionQuestion::Option> approvalOptions;
+    std::string                             approvalText;
     int                                     approvalReads       = 0;
     int64_t                                 approvalReadAfterMs = 0; // next try, after a failed one
     bool                                    approvalAnswered    = false;
@@ -233,7 +264,7 @@ struct Backend::Tracked {
     // (kept once answered), and what the hook prints for each option.
     std::string                             hookQuestion;
     std::vector<std::string>                hookAnswers;
-    std::weak_ptr<AttachAnswer>             answering; // reading or answering it (as `typing`)
+    std::weak_ptr<HostTask>                 answering; // reading or answering it (as `typing`)
     // A session branched off another (a /btw, or `--fork-session` anywhere):
     // shown as a thread in its parent rather than in the list (detectForks).
     std::string forkOf;          // the parent's conversation id; "" = a session of its own
@@ -242,6 +273,10 @@ struct Backend::Tracked {
     bool        standalone = false;   // "Open as session": listed as a session of its own
     bool        inFamily   = false;   // others start as it does (detectForks' last look)
     bool        awaitingRoot = false; // msga launched it: its first prompt settles the send
+    // msga launched it off forkOf (a /btw): its parent is known, not read off
+    // the transcripts — which can't tell it once the parent was compacted, a
+    // fork then starting at the summary (detectForks).
+    bool        forkPinned   = false;
     // An agent branch's (startAgentBranch): the tools it was started without.
     // Each turn of msga's goes typed into its live worker, or else as a fork
     // of it passing them again (adopted as a copy): never a plain resume,

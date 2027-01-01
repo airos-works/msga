@@ -15,7 +15,7 @@ it.
 
 | Area | air/OS | Code |
 |---|---|---|
-| Phones and tablets | The Mobile Kit: the executable declares a mobile view (`MOBV`), and the main window registers with MobileShell before it is shown (`PrepareWindow`) and follows `B_MOBILE_VIEW_CHANGED`. While mobile the window has no size limit and a normal feel, MSGA saves no geometry, a finger's scrolling comes in pixels with its phases (the touch filter's own glide, no second one), the canvas is input-method aware only while a text field has the focus (so the on-screen keyboard comes and goes with it) and the sidebar's rows are the kit's `TargetSize()` | `haiku_window.cpp`, `src/app/screens/shell/shell_mobile.cpp` |
+| Phones and tablets | The Mobile Kit: the executable declares a mobile view (`MOBV`), and the main window registers with MobileShell before it is shown (`PrepareWindow`) and follows `B_MOBILE_VIEW_CHANGED`. While mobile the window has no size limit and a normal feel, MSGA saves no geometry, a finger's scrolling comes in pixels with its phases (the touch filter's own glide, no second one), the canvas is input-method aware only while a text field has the focus (so the on-screen keyboard comes and goes with it) and the sidebar's rows are the kit's `TargetSize()` | `haiku_window.cpp`, `src/app/screens/shell/shell_adaptive.cpp` |
 | Windows and drawing | `BWindow` with one `BView`; the toolkit paints straight into a `B_RGB32` `BBitmap` (no copy), which the view draws. On air/OS's scaled desktops (the display layout's render scale) the bitmap is in device pixels, so text stays sharp. | `src/plat/src/haiku/haiku_window.cpp` |
 | Input | Key codes by position with the keymap's characters for letters and punctuation, input methods (`B_INPUT_METHOD_EVENT`), wheel, buttons 1–5, modifier keys. Command (the Alt key by default) is the shortcut key, as on macOS; the shortcut labels name the key the Keymap preferences assign to it. | same |
 | Event loop | The App thread runs msga's POSIX loop (the network layer's sockets plug in); the `BApplication` loops on a thread of its own and every window thread posts its events over. No thread ever waits for the App thread. | `src/plat/src/haiku/haiku_app.cpp` |
@@ -65,11 +65,11 @@ press is air/OS's: it selects words and offers Cut, Copy and Paste (MSGA's
 own press-and-hold menu leaves a held double click alone); a message's
 actions are on the bar a tap shows over it. Everything is the same shell in other sizes:
 quitting MobileShell gives the desktop window back with its frame, list and
-thread widths and whatever is open. `tests/app/screens/shell/test_mobile.cpp`
+thread widths and whatever is open. `tests/app/screens/shell/test_adaptive.cpp`
 drives the layouts through the headless backend's `setMobileView` hook.
 
 `src/plat/src/haiku/compat/MobileKit.h` is a copy of air/OS's header (version
-3) for SDKs without it, such as Haiku R1/beta6's; the SDK's own is used where
+6) for SDKs without it, such as Haiku R1/beta6's; the SDK's own is used where
 it has one.
 
 ## Building
@@ -88,9 +88,10 @@ version from `version.cmake`, the icon); `resources/haiku/msga.hvif` is
 `gfx/icon.svg` converted by `tools/haiku/svg2hvif.py`, so the icon is the
 logo of every other platform.
 
-airos-ci builds the packages (`apps/build-app-packages.sh`, `build_msga`):
-the workflow in `.github/workflows/airos.yml` on every push to `airos`, and
-every image at the commit pinned in airos-ci's `apps/office.lock.json`.
+Every push to `airos` runs `.github/workflows/airos.yml` to build both
+packages using airos-ci's `build_msga`. The office package set pins the
+source commit in `apps/office.lock.json`. airStore publishes reviewed
+builds separately and pins their digests in its catalog.
 
 ## Testing
 

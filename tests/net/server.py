@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Local HTTP + WebSocket server for msga_net_tests (python3 stdlib only).
 
-    server.py [--tls] [--port N] [--host 127.0.0.1]
+    server.py [--tls [--tls-cert <cert.pem> <key.pem> <ca.pem>]] [--port N] [--host 127.0.0.1]
 
 Prints, one per line, then serves until stdin closes (or it is killed):
     PORT <n>                  plain HTTP / ws:// server
     TLS <n> <ca-bundle>       with --tls and an `openssl` binary: HTTPS / wss://
                               with a fresh self-signed cert for "localhost" (no
                               IP SAN); <ca-bundle> = that cert + the system CAs
+                              (--tls-cert: that certificate and key, and the
+                              CA that signed it as <ca-bundle>)
     TLS none <why>            --tls asked, but no cert could be made
     TLS12 <n>                 with TLS: the same, capped at TLS 1.2
     READY
@@ -183,6 +185,8 @@ class Handler(BaseHTTPRequestHandler):
                 'content-type': self.headers.get('Content-Type', ''),
                 'content-length': self.headers.get('Content-Length'),
             }), ctype='application/json')
+        elif path == '/count':  # an upload: only how many bytes came
+            self.send_body(str(len(body)))
         elif path == '/post-redirect':
             self.redirect('/headers', status=302)
         elif path == '/post-307':  # the body must be sent again
@@ -331,10 +335,17 @@ def make_cert(tmp):
     if not openssl:
         return None, 'no openssl'
     key, crt = os.path.join(tmp, 'key.pem'), os.path.join(tmp, 'cert.pem')
-    r = subprocess.run([openssl, 'req', '-x509', '-newkey', 'ec', '-pkeyopt',
+    # Its own config, not the system's: OpenSSL 1.1.1 (the `openssl` on
+    # GitHub's macOS images) adds the default config's extensions to -addext
+    # ones, and a certificate with two Basic Constraints is invalid — newer
+    # OpenSSL 3 refuses to load it (X509V3: INVALID_CERTIFICATE).
+    cfg = os.path.join(tmp, 'req.cnf')
+    with open(cfg, 'w') as f:
+        f.write('[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ext\n'
+                '[dn]\nCN = localhost\n'
+                '[ext]\nsubjectAltName = DNS:localhost\nbasicConstraints = critical,CA:TRUE\n')
+    r = subprocess.run([openssl, 'req', '-x509', '-config', cfg, '-newkey', 'ec', '-pkeyopt',
                         'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2',
-                        '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
-                        '-addext', 'basicConstraints=critical,CA:TRUE',
                         '-keyout', key, '-out', crt],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if r.returncode != 0:
@@ -360,8 +371,12 @@ def main():
 
     tmp = None
     if '--tls' in args:
-        tmp = tempfile.mkdtemp(prefix='next-net-tls-')
-        files, why = make_cert(tmp)
+        if '--tls-cert' in args:  # a test PKI's certificate (PEOS's runner)
+            at = args.index('--tls-cert')
+            files, why = (args[at + 2], args[at + 1], args[at + 3]), None
+        else:
+            tmp = tempfile.mkdtemp(prefix='next-net-tls-')
+            files, why = make_cert(tmp)
         if files:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(files[1], files[0])

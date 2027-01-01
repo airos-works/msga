@@ -33,7 +33,8 @@ its media, the SVG fixtures).
 
 - Build: `-Oz` (`-Os` where the compiler has no `-Oz`), no exceptions, no RTTI,
   no unwind tables, function/data sections + gc-sections, identical-code
-  folding, packed relocations; releases build with clang. A file that is
+  folding, packed relocations; releases build with clang, the Linux and Windows
+  ones with `MSGA_LTO` (off everywhere else). A file that is
   provably hot (the rasterizer, JSON parser) may opt into `-O2` in its
   CMakeLists with a comment saying why.
 - Function bodies live in `.cpp` files; headers declare. Only trivial one-liners
@@ -42,12 +43,19 @@ its media, the SVG fixtures).
   `<iostream>`/`<fstream>`/`<sstream>`, no `std::locale`, no `std::filesystem`,
   no floating-point `std::to_chars`/`from_chars`: in a static binary each pulls
   in 50–350 KB of libstdc++). `std::vector`/`std::string`/`std::string_view`
-  /`std::unique_ptr`/`std::function` are fine; don't instantiate a container for
+  /`std::unique_ptr` are fine; don't instantiate a container for
   every tiny type when an index or a flat array would do.
 - Prefer a `switch` on an enum over `std::variant` visitors, and data tables
   over hand-written code (UI descriptions, JSON field mapping, settings).
-- Lambdas stored in `std::function` are fine where they carry real behaviour;
-  don't wrap every trivial handler in its own type-erased object.
+- Store callbacks in `prim::Fn` (`prim/fn.h`), not `std::function`: it has no
+  per-lambda manager and keeps `[this]`-sized lambdas off the heap (switching
+  the tree over saved ~100 KB). A parameter that is only called before the
+  function returns takes a `prim::FnRef`. Lambdas are fine where they carry
+  real behaviour; don't wrap every trivial handler in its own object.
+- Sort with `prim::sort` (`prim/sort.h`, stable), not `std::sort` or
+  `std::stable_sort`: those are compiled again for every element type and
+  comparator (switching the tree over saved ~74 KB). Keep `std::sort` only
+  where a measured hot path needs it.
 - No bundled data the OS already has (fonts, emoji, spell dictionaries, CAs).
   Rarely used tables are stored compressed and unpacked on first use.
 - Every module reports its size; growth beyond the module budget fails CI.
@@ -71,8 +79,25 @@ kept beside it): `scripts/release-linux-static.sh` (static musl binary, Docker),
 `scripts/release-windows.sh` (static `.exe`, cross-compiled in Docker),
 `scripts/release-mac.sh` on a Mac or `scripts/release-mac-remote.sh` from Linux
 (DMG), then `scripts/publish-release.sh`. `scripts/release.sh` is the local
-release-flags build with the size report. macOS, Windows and the static Linux
-build compile FreeType and HarfBuzz themselves (`text/font_libs.cmake`).
+release-flags build with the size report. macOS, Windows, the static Linux
+build and the BSDs compile FreeType and HarfBuzz themselves
+(`text/font_libs.cmake`).
+
+FreeBSD and OpenBSD (amd64) cross-build from Linux with the host's clang +
+lld: `scripts/build-bsd-cross.sh freebsd|openbsd [--release]` fetches a
+sysroot once (`scripts/bsd-sysroot.py` → `build-bsd-sysroot/`) and builds
+into `build-<os>/` with `plat/cmake/bsd-clang.cmake`. On a BSD itself,
+`sh scripts/configure-bsd.sh` installs the packages and `scripts/build.sh`
+builds natively with the base clang and lld. `scripts/release-bsd.sh
+freebsd|openbsd` cross-builds the release into
+`dist/msga-<os>-x86_64.tar.gz` (the binary, its icons, a
+`.desktop` file and a README naming the runtime packages; `.manifest` and
+`.debug` beside it), which `publish-release.sh --only freebsd|openbsd` uploads. Code that differs by
+desktop family tests `MSGA_FREEDESKTOP` (Linux and the BSDs: XDG, X11/Wayland,
+D-Bus); `__linux__` is only for what Linux alone has. A new OS without any of
+these backends implements the C port contract instead (`-DMSGA_PLATFORM=port`,
+`../docs/port-contract.md`); `../docs/portability.md` ties the two together
+with the Claude Code relay.
 
 The fake backend (`app/fake/`) is opt-in: `-DMSGA_BUILD_TESTS=ON` builds the
 test suites on it (on `../tests/assets/fixture.json`). Without it nothing of

@@ -20,7 +20,7 @@
 #include "ui/ui.h"
 
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <list>
 #include <memory>
 #include <string>
@@ -57,7 +57,7 @@ public:
     // notification then goes without; the next one has it); otherwise as
     // soon as the worker has decoded it (on the UI thread, never inside
     // this call). Not called once this Avatars is gone.
-    void    whenReady(const std::string &path, int px, std::function<void(Picture)> fn);
+    void    whenReady(const std::string &path, int px, prim::Fn<void(Picture)> fn);
 
     size_t size() const { return _slots.size(); }
     size_t bytes() const { return _bytes; }
@@ -68,16 +68,16 @@ public:
 
     void setRemote(screens::RemoteImages *r) { _remote = r; }
     // Pictures filled their bitmaps (UI thread, coalesced): the ones that did.
-    std::function<void(const std::vector<Picture> &landed)> onLoaded;
+    prim::Fn<void(const std::vector<Picture> &landed)> onLoaded;
 
 private:
     struct Slot {
-        std::shared_ptr<gfx::Bitmap>              bmp; // null: failed
-        std::vector<std::function<void(Picture)>> waiting;
-        std::list<std::string>::iterator          lru; // valid while `ready`
-        size_t                                    bytes       = 0;
-        bool                                      ready       = false; // filled or failed
-        bool                                      downloading = false;
+        std::shared_ptr<gfx::Bitmap>         bmp; // null: failed
+        std::vector<prim::Fn<void(Picture)>> waiting;
+        std::list<std::string>::iterator     lru; // valid while `ready`
+        size_t                               bytes       = 0;
+        bool                                 ready       = false; // filled or failed
+        bool                                 downloading = false;
     };
     void decode(const std::string &key, const std::string &file, int px);
     void landed(const std::string &key, const std::string &file, int px);
@@ -119,12 +119,15 @@ public:
     // with no official client connected, or a peer that can't be reached,
     // User::unavailable), else away. Null u: none.
     static Presence presenceOf(const model::User *u, bool hasPresence, bool phantom = false);
-    Presence        presence() const { return _presence; }
+    // The dot alone, centred at `c` on a disc of `ring` (C::None: no disc);
+    // `hollow` strokes the away ring.
+    static void paintPresence(gfx::Painter &p, ui::PointF c, Presence pr, ui::C ring, ui::C hollow);
+    Presence    presence() const { return _presence; }
     // The initial-letter placeholder: the first letter of `name` over the
     // placeholder until the photo is there.
-    void            setInitial(std::string_view name);
-    void            paintOver(gfx::Painter &p) override;
-    void            styleChanged() override;
+    void        setInitial(std::string_view name);
+    void        paintOver(gfx::Painter &p) override;
+    void        styleChanged() override;
 
 private:
     std::string                   _initial;

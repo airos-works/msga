@@ -1097,6 +1097,23 @@ TEST("transcript: files sent to a session ride the prompt as mentions") {
     CHECK(file::exists(notes));
     CHECK_STR(cacheUpload(dir + "/in/shot.png"), shot);
     CHECK(cacheUpload(dir + "/in/missing.png").empty());
+    // A macOS screenshot's name has U+202F before "am": the copy's is a
+    // plain space, so the path still leads to it when copied back as text.
+    REQUIRE(
+        file::writeAtomic(
+            dir + "/in/Shot 9.43\xE2\x80\xAF"
+                  "am.png",
+            "shot"
+        )
+    );
+    const std::string am = cacheUpload(
+        dir + "/in/Shot 9.43\xE2\x80\xAF"
+              "am.png"
+    );
+    CHECK(str::endsWith(am, "/Shot 9.43 am.png"));
+    CHECK(file::exists(am));
+    // Other characters stay as they were, a broken byte too.
+    CHECK_STR(plainSpaces("caf\xC3\xA9\xC2\xA0x\xE3\x80\x80y\xFFz"), "caf\xC3\xA9 x y\xFFz");
 
     // Mentions first — typed live, one ending the prompt would lose the Enter to
     // the completion list — a path with spaces quoted.
@@ -1360,4 +1377,167 @@ TEST("transcript: the parser knows the records it read") {
     CHECK(p.hasRecord("e1"));
     CHECK_FALSE(p.hasRecord("a1"));
     CHECK_FALSE(p.hasRecord(""));
+}
+
+namespace {
+
+// A Bash call's result as Claude Code 2.1.323 writes it for a command sent to
+// the background: the task id in toolUseResult, the output file in the text.
+std::string backgroundStarted(std::string_view toolUseId, std::string_view taskId, const char *ts) {
+    const std::string text = str::concat(
+        {"Command running in background with ID: ",
+         taskId,
+         ". Output is being written to: /tmp/claude-1000/-src-app/S1/tasks/",
+         taskId,
+         ".output. You will be notified when it completes."}
+    );
+    return str::concat(
+        {R"({"type":"user","uuid":"u-)",
+         taskId,
+         R"(","timestamp":")",
+         ts,
+         R"(","message":{"role":"user","content":[{"tool_use_id":)",
+         q(toolUseId),
+         R"(,"type":"tool_result","content":)",
+         q(text),
+         R"(,"is_error":false}]},"toolUseResult":{"stdout":"","stderr":"","interrupted":false,)",
+         R"("backgroundTaskId":)",
+         q(taskId),
+         "}}\n"}
+    );
+}
+
+} // namespace
+
+TEST("transcript: a background command runs until its notification") {
+    TranscriptParser p;
+    p.feed(
+        // The command, not its description, names the job.
+        toolUse(
+            "t1",
+            "Bash",
+            R"({"command":"ctest -j8","description":"Run the tests"})",
+            "2026-09-25T10:00:00.000Z"
+        ) +
+        backgroundStarted("t1", "bq1", "2026-09-25T10:00:01.000Z") +
+        toolUse("t2", "Bash", R"({"command":"make docs"})", "2026-09-25T10:00:02.000Z") +
+        backgroundStarted("t2", "bq2", "2026-09-25T10:00:03.000Z")
+    );
+    auto running = p.runningCommands();
+    REQUIRE(running.size() == 2);
+    CHECK_STR(running[0].taskId, "bq1");
+    CHECK_STR(running[0].outputPath, "/tmp/claude-1000/-src-app/S1/tasks/bq1.output");
+    CHECK_STR(running[0].command, "ctest -j8");
+    CHECK(running[0].startedAt == 1790330401000000);
+    CHECK_STR(running[1].taskId, "bq2");
+    // The tool calls show as ever.
+    REQUIRE(!p.items().empty());
+
+    // One stops: the other runs on.
+    p.feed(taskStopped("bq1", "2026-09-25T10:05:00.000Z"));
+    running = p.runningCommands();
+    REQUIRE(running.size() == 1);
+    CHECK_STR(running[0].taskId, "bq2");
+    p.feed(taskStopped("bq2", "2026-09-25T10:06:00.000Z"));
+    CHECK(p.runningCommands().empty());
+
+    // A plain tool result starts nothing.
+    TranscriptParser q2;
+    q2.feed(
+        toolUse("t1", "Bash", R"({"command":"ls"})", "2026-09-25T10:00:00.000Z") +
+        str::concat(
+            {R"({"type":"user","timestamp":"2026-09-25T10:00:01.000Z","message":{"content":[{"type":"tool_result",)",
+             R"("tool_use_id":"t1","content":"bq9.output"}]},"toolUseResult":{"stdout":"x"}})",
+             "\n"}
+        )
+    );
+    CHECK(q2.runningCommands().empty());
+}
+
+TEST("transcript: a prompt waits in Claude Code's queue until a turn takes it") {
+    const auto op = [](std::string_view operation, std::string_view content) {
+        return str::concat(
+            {R"({"type":"queue-operation","operation":)",
+             q(operation),
+             content.empty() ? "" : R"(,"content":)",
+             content.empty() ? std::string() : q(content),
+             "}\n"}
+        );
+    };
+    TranscriptParser p;
+    CHECK_FALSE(p.promptQueued("look at this"));
+    p.feed(op("enqueue", "look at  this\nplease") + op("enqueue", "and this"));
+    CHECK(p.promptQueued("look at this please ")); // white space aside
+    CHECK(p.promptQueued("and this"));
+    CHECK_FALSE(p.promptQueued("look at"));
+    CHECK(p.items().empty()); // not a prompt yet
+    // The turn under way takes one, which names it.
+    p.feed(op("remove", "look at  this\nplease"));
+    CHECK_FALSE(p.promptQueued("look at this please"));
+    CHECK(p.promptQueued("and this"));
+    p.feed(op("remove", "something else"));
+    CHECK(p.promptQueued("and this"));
+    // The next turn's prompt goes unnamed: nothing is known to wait.
+    p.feed(op("dequeue", {}));
+    CHECK_FALSE(p.promptQueued("and this"));
+    p.feed(op("enqueue", "and this"));
+    p.forgetQueued();
+    CHECK_FALSE(p.promptQueued("and this"));
+}
+
+TEST("transcript: how a background command ended") {
+    const auto notice =
+        [](std::string_view id, std::string_view status, std::string_view summary, const char *ts) {
+            return str::concat(
+                {R"({"type":"queue-operation","operation":"enqueue","timestamp":")",
+                 ts,
+                 R"(","content":)",
+                 q(str::concat(
+                     {"<task-notification>\n<task-id>",
+                      id,
+                      "</task-id>\n<status>",
+                      status,
+                      "</status>\n<summary>",
+                      summary,
+                      "</summary>\n</task-notification>"}
+                 )),
+                 "}\n"}
+            );
+        };
+    using Kind = TranscriptParser::TaskEnd::Kind;
+    TranscriptParser p;
+    p.feed(
+        toolUse("t1", "Bash", R"({"command":"ok"})", "2026-09-25T10:00:00.000Z") +
+        backgroundStarted("t1", "bq1", "2026-09-25T10:00:01.000Z") +
+        toolUse("t2", "Bash", R"({"command":"bad"})", "2026-09-25T10:00:02.000Z") +
+        backgroundStarted("t2", "bq2", "2026-09-25T10:00:03.000Z") +
+        toolUse("t3", "Bash", R"({"command":"sleep 300"})", "2026-09-25T10:00:04.000Z") +
+        backgroundStarted("t3", "bq3", "2026-09-25T10:00:05.000Z")
+    );
+    CHECK(p.taskEnd("bq1") == nullptr);
+    p.feed(
+        notice(
+            "bq1",
+            "completed",
+            "Background command \"ok\" completed (exit code 0)",
+            "2026-09-25T10:01:00.000Z"
+        ) +
+        notice(
+            "bq2",
+            "failed",
+            "Background command \"bad\" failed with exit code 3",
+            "2026-09-25T10:02:00.000Z"
+        ) +
+        // Claude stops one itself: no notification follows (2.1.323).
+        toolUse("t4", "TaskStop", R"({"task_id":"bq3"})", "2026-09-25T10:03:00.000Z")
+    );
+    REQUIRE(p.taskEnd("bq1") != nullptr);
+    CHECK(p.taskEnd("bq1")->kind == Kind::Done);
+    CHECK(p.taskEnd("bq1")->at == 1790330460000000);
+    REQUIRE(p.taskEnd("bq2") != nullptr);
+    CHECK(p.taskEnd("bq2")->kind == Kind::Failed);
+    CHECK(p.taskEnd("bq2")->exitCode == 3);
+    REQUIRE(p.taskEnd("bq3") != nullptr);
+    CHECK(p.taskEnd("bq3")->kind == Kind::Stopped);
+    CHECK(p.runningCommands().empty());
 }

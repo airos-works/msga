@@ -31,6 +31,7 @@
 #pragma once
 
 #include "app/claude/cli.h"
+#include "app/claude/host.h"
 #include "app/claude/launcher.h"
 #include "app/claude/outputs.h"
 #include "app/claude/roles.h"
@@ -49,10 +50,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "prim/fn.h"
 
 namespace plat {
 class App;
-}
+struct DirChange;
+} // namespace plat
 
 namespace claude {
 
@@ -72,6 +75,8 @@ struct Unsent {
 class Backend final : public model::Backend {
 public:
     Backend(model::Store &store, plat::App &app, Credentials creds);
+    // On a host of the caller's (tests: a relay over a pipe).
+    Backend(model::Store &store, plat::App &app, Credentials creds, std::unique_ptr<Host> host);
     ~Backend() override; // stops its timers; no callback runs afterwards
 
     // The conversation open when the workspace was last shown (kNoConv).
@@ -115,21 +120,28 @@ public:
         std::vector<std::string> files,
         Done                     done
     ) override;
+    // How long a message that shows no sign of having arrived is waited for
+    // (tests shorten it; 0 = as it was).
+    static void setLaunchTimeoutMs(int64_t ms);
+
     // "Stop": a background session's worker is stopped (`claude stop`) with
     // all it runs, mid-turn, waiting on an approval or idle. Sessions a
     // terminal or another program drives are theirs to stop.
     bool canStopSession(model::ConvRef conv) const override;
     void stopSession(model::ConvRef conv) override;
+    bool canStopJob(model::ConvRef conv, const std::string &jobId) const override;
+    void stopJob(model::ConvRef conv, const std::string &jobId) override;
     // The buttons on "Waiting for your approval": each one is an option of
     // the permission question on Claude Code's screen, picked there.
     void
     pressButton(model::ConvRef conv, model::Ts ts, const std::string &buttonId, Done done) override;
     std::string agentSessionBlocker(const std::string &dir) const override;
+    std::string agentHost() const override { return _host->name(); }
     void        startAgentSession(
-        const std::string                                       &dir,
-        bool                                                     skipPermissionChecks,
-        const std::string                                       &role,
-        std::function<void(model::ConvRef, const std::string &)> done
+        const std::string                                  &dir,
+        bool                                                skipPermissionChecks,
+        const std::string                                  &role,
+        prim::Fn<void(model::ConvRef, const std::string &)> done
     ) override;
 
     // ── Agent branches (backend_branch.cpp) ─────────────────────────────────
@@ -151,7 +163,7 @@ public:
     ) override;
     void watchAgentBranch(const std::string &branch, AgentTurnFn turn) override;
     void agentSessionMovedOn(
-        const std::string &session, const std::string &forkPoint, std::function<void(bool)> done
+        const std::string &session, const std::string &forkPoint, prim::Fn<void(bool)> done
     ) override;
     void setAgentBranchLabel(const std::string &branch, std::string label) override;
 
@@ -167,21 +179,29 @@ public:
     // Your reactions, for you alone: Claude never hears of them, and they're
     // kept in memory only — gone when msga quits.
     void react(model::ConvRef conv, model::Ts ts, std::string_view name, bool add) override;
-    void search(std::string query, std::function<void(std::vector<SearchHit>)> done) override;
+    void search(
+        std::string                            query,
+        prim::Fn<void(std::vector<SearchHit>)> done,
+        model::ConvRef                         onlyIn = model::kNoConv
+    ) override;
     std::vector<AgentRole> agentRoles() const override;
     std::string            saveAgentRole(const AgentRole &role, std::string *error) override;
     void                   removeAgentRole(const std::string &id) override;
     void                   restoreAgentRole(const std::string &id) override;
-    void           findAgentSessions(std::function<void(std::vector<FoundSession>)> done) override;
-    model::ConvRef addFoundSession(const std::string &id) override;
+    void                 findAgentSessions(prim::Fn<void(std::vector<FoundSession>)> done) override;
+    model::ConvRef       addFoundSession(const std::string &id) override;
     std::vector<Command> commands(model::ConvRef conv) override;
     uint64_t             commandsRevision(model::ConvRef conv) override;
     LocalResult          runLocalCommand(
-        model::ConvRef conv, model::Ts thread, const std::string &name, const std::string &args
+        model::ConvRef     conv,
+        model::Ts          thread,
+        const std::string &name,
+        const std::string &args,
+        FormDone           formDone = nullptr
     ) override;
     std::vector<std::string> promptHistory(model::ConvRef conv) override;
     std::vector<std::string> folderPromptHistory(const std::string &dir) override;
-    void                     loadMyProfile(std::function<void(MyProfile)> done) override;
+    void                     loadMyProfile(prim::Fn<void(MyProfile)> done) override;
     void updateProfile(std::string name, std::string email, std::string phone, Done done) override;
     void setPhoto(std::string path, Done done) override;
 
@@ -203,23 +223,26 @@ public:
 
 private:
     // ── backend.cpp ─────────────────────────────────────────────────────────
-    void                       loadKnown();
-    void                       saveKnown();
-    void                       scheduleSaveKnown();
-    void                       sectionsChanged() override; // kept with the known sessions
-    Tracked                   &ensureTracked(const std::string &convId);
-    Tracked                   *find(std::string_view convId);
-    const Tracked             *find(std::string_view convId) const;
-    Tracked                   *findRef(model::ConvRef conv);
-    const Tracked             *findRef(model::ConvRef conv) const;
-    std::string                convIdFor(const std::string &sessionId) const;
-    void                       tail(Tracked &t);
+    void           loadKnown();
+    void           saveKnown();
+    void           scheduleSaveKnown();
+    void           sectionsChanged() override; // kept with the known sessions
+    Tracked       &ensureTracked(const std::string &convId);
+    Tracked       *find(std::string_view convId);
+    const Tracked *find(std::string_view convId) const;
+    Tracked       *findRef(model::ConvRef conv);
+    const Tracked *findRef(model::ConvRef conv) const;
+    std::string    convIdFor(const std::string &sessionId) const;
+    void           tail(Tracked &t);
+    // What a transcript `size` bytes long has past `offset`, fed to `parser`.
+    void
+    feedAppended(const std::string &path, int64_t size, int64_t &offset, TranscriptParser &parser);
     // A whole transcript (re)read from its start: on a worker (parseOnWorker,
     // when it's big), the session read nothing meanwhile (Tracked::parsing).
     void                       parseOnWorker(Tracked &t);
     // `then` once the session's transcript is read (now, when it isn't being
     // read on a worker).
-    void                       whenParsed(Tracked &t, std::function<void()> then);
+    void                       whenParsed(Tracked &t, prim::Fn<void()> then);
     // What sync() made of the session last time (refreshScan skips a session
     // whose key is the same).
     uint64_t                   syncKey(Tracked &t);
@@ -233,25 +256,37 @@ private:
     void                       refresh();
     void                       refreshScan(); // refresh()'s body
     void                       scheduleRefresh();
+    // One watched transcript grew (the usual while an answer streams): only
+    // its session is read and synced, not the roster and every session. The
+    // full pass runs instead when anything else asked for one meanwhile.
+    void                       scheduleGrown(const std::string &transcript);
+    void                       armRefresh();
+    bool                       refreshGrown(const std::unordered_set<std::string> &transcripts);
     void                       watchTick();
     void                       watchCheck(); // the look: what changed since the last
     void                       syncWatches();
-    void                       readWatchEvents();
-    std::vector<std::string>   watchedFiles(bool *anyBusy) const;
+    void                       dirChanged(const std::string &dir, const plat::DirChange &c);
+    std::vector<std::string>   watchedFiles() const;
     // `looked`: findSubagentRuns has just run (the refresh's own look).
     void                       pumpTyping(bool looked = false);
-    void                       announceRoles();
+    // Its background jobs into the Store (progress.h): the commands it runs
+    // in the background, its own reports, and those it saw end until the
+    // user is done with them. True while any runs.
+    bool                       pumpJobs(Tracked &t);
+    // A gone worker's command: still running? (on a worker; orphansGone)
+    void lookForOrphan(const Tracked &t, const std::string &taskId, const std::string &output);
+    void announceRoles();
     // Puts what the session shows into the Store: its messages (where its
     // history was loaded), its conversation and its user.
-    void                       sync(Tracked &t);
-    void                       syncMeta(Tracked &t);
-    void                       syncThreads(Tracked &t);
-    void           syncList(model::ConvRef conv, model::Ts root, const std::vector<Visible> &want);
-    void           syncUsers();
+    void sync(Tracked &t);
+    void syncMeta(Tracked &t);
+    void syncThreads(Tracked &t);
+    void syncList(model::ConvRef conv, model::Ts root, const std::vector<Visible> &want);
+    void syncUsers();
     // Puts a user into the Store and tells its observers (Store::addUser
     // alone fires nothing: a dot or a name would change unseen). Inside a
     // roster refresh the users change once, at its end.
-    void           putUser(model::User u);
+    void putUser(model::User u);
     model::UserRef userRef(const std::string &id);
     model::UserRef roleUser(const std::string &role);
     model::UserRef sessionUser(const Tracked &t);
@@ -373,7 +408,7 @@ private:
     void        failSends(Tracked &t, const std::string &reason);
     void        giveBack(Unsent back); // to onUnsent, if anything was in it
     bool        loginKnownGood() const;
-    void        whenLoggedIn(std::function<void(bool loggedIn)> then);
+    void        whenLoggedIn(prim::Fn<void(bool loggedIn)> then);
     bool        typesLive(const Tracked &t) const;
     void        typeLive(Tracked &t);
     void        dispatch(Tracked &t);
@@ -382,6 +417,7 @@ private:
     void        stopWorker(Tracked &t);
     void        adoptCopy(Tracked &t, const std::string &copyId);
     void        settleTurn(Tracked &t); // msga's turn: ended, or given up on
+    bool        givenUpOn(Tracked &t);  // its prompt never landed, and won't
     std::string cannotStartIn(const std::string &dir) const;
     Tracked &
     createSession(const std::string &dir, bool skipPermissionChecks, const std::string &role);
@@ -399,8 +435,8 @@ private:
     // Files copied into the cache on a worker (sending them): then(copies,
     // ""), or then({}, the path that couldn't be read).
     void uploadFiles(
-        std::vector<std::string>                                                 files,
-        std::function<void(std::vector<std::string> copies, std::string failed)> then
+        std::vector<std::string>                                            files,
+        prim::Fn<void(std::vector<std::string> copies, std::string failed)> then
     );
     // msga's copy of a message to `target` (a reply relayed to a subagent of
     // it: relayRoot, shown as `shown`), queued; it goes when Claude is free.
@@ -448,7 +484,7 @@ private:
         const std::string              &cwd,
         bool                            background,
         const std::shared_ptr<Cleanup> &cleanup,
-        std::function<void()>           otherwise = {}
+        prim::Fn<void()>                otherwise = {}
     );
     const TranscriptItem *deletableItem(Tracked &t, model::Ts ts);
     Tracked              *queuedHolder(const std::string &convId, model::Ts ts, size_t *index);
@@ -464,10 +500,12 @@ private:
     void saveProfile() const;
     void reportError(const std::string &message);
 
+    // The host's link changed: said once in the error banner when it's down.
+    void hostStateChanged();
     // Calls fn later on the loop unless this backend is gone by then.
-    void post(std::function<void()> fn);
+    void post(prim::Fn<void()> fn);
     // A one-shot timer that dies with the backend.
-    void after(int ms, std::function<void()> fn);
+    void after(int ms, prim::Fn<void()> fn);
 
     plat::App                                                   &_app;
     Credentials                                                  _creds;
@@ -475,7 +513,10 @@ private:
     // Where the permission hook leaves its questions (approvals.h).
     std::string                                                  _approvalsDir;
     Team                                                         _team;
-    std::unique_ptr<Launcher>                                    _launcher;
+    // The machine the sessions run on (host.h): this one, or one msga reaches
+    // through its relay.
+    std::unique_ptr<Host>                                        _host;
+    std::string                                                  _knownPath; // known-sessions.json
     std::shared_ptr<bool>                                        _alive;
     // By conversation id — the session id, except for a session started with
     // "+": its conversation exists before Claude Code picks the session's id on
@@ -521,36 +562,36 @@ private:
     std::vector<model::ConvRef> _copying;
 
     uint64_t _debounce = 0, _watchTimer = 0, _safetyPoll = 0, _saveTimer = 0, _typingTimer = 0;
-    model::OneShotTimers                                         _oneShots{_app};
-    bool                                                         _started       = false;
-    bool                                                         _firstScanDone = false;
-    int                                                          _batchUsers    = 0;
-    bool                                                         _usersDirty    = false;
+    bool     _fullRefresh = false;          // a full pass asked for since the debounce began
+    std::unordered_set<std::string> _grown; // transcripts that grew meanwhile (scheduleGrown)
+    model::OneShotTimers            _oneShots{_app};
+    bool                            _started       = false;
+    bool                            _firstScanDone = false;
+    int                             _batchUsers    = 0;
+    bool                            _usersDirty    = false;
     // What the watcher saw last (path → size + mtime), and when it last looked.
     std::unordered_map<std::string, std::pair<int64_t, int64_t>> _watched;
     int64_t                                                      _watchCheckedMs = 0;
-    // inotify (Linux): its descriptor (-1 = not yet, -2 = none to have), its
-    // watch on the loop (0: no loop to wake, read by watchTick), the folders
-    // watched and the files in them looked at; _watchAll: every one is.
-    int                                                          _inotify        = -1;
-    uint64_t                                                     _inotifyWatch   = 0;
-    std::unordered_map<std::string, int64_t>                     _watchDirs;
+    // The folders watched (plat::App::watchDirectory ids) and the files in
+    // them looked at; _watchAll: every one is; _watchClosed: no new ones.
+    std::unordered_map<std::string, uint64_t>                    _watchDirs;
     std::unordered_set<std::string>                              _watchFiles;
     bool                                                         _watchAll           = false;
+    bool                                                         _watchClosed        = false;
     // Typing into live workers (typeLive): misses in a row, and off until when.
     int                                                          _typeLiveMisses     = 0;
     int64_t                                                      _typeLiveOffUntilMs = 0;
     // The CLI's login (whenLoggedIn): the last check's answer and when it came.
     Login                                                        _login = Login::Unknown;
-    int64_t                                _loginCheckedMs = 0; // 0 = never, or to be checked again
-    bool                                   _loginChecking  = false;
-    std::vector<std::function<void(bool)>> _loginWaiters;
-    int64_t                                _loginFailedSeen = 0; // newest parser loginFailedAt seen
-    bool                                   _zen             = false;
-    std::string                            _myName;       // "" = the login name
-    std::string                            _myAvatarPath; // a copy in msga's data; "" = initials
-    std::string                            _lastConv;     // the conversation open last
-    std::vector<model::Store::Section>     _sections;     // the sidebar's own (Store::sections)
+    int64_t                            _loginCheckedMs = 0; // 0 = never, or to be checked again
+    bool                               _loginChecking  = false;
+    std::vector<prim::Fn<void(bool)>>  _loginWaiters;
+    int64_t                            _loginFailedSeen = 0; // newest parser loginFailedAt seen
+    bool                               _zen             = false;
+    std::string                        _myName;       // "" = the login name
+    std::string                        _myAvatarPath; // a copy in msga's data; "" = initials
+    std::string                        _lastConv;     // the conversation open last
+    std::vector<model::Store::Section> _sections;     // the sidebar's own (Store::sections)
     std::unordered_map<std::string, std::unique_ptr<SubagentFeed>> _subagents; // by transcript path
     uint64_t                        _subagentParses = 0; // parseSubagentOnWorker's, numbered
     std::vector<std::string>        _subagentsReadFor; // conversations synced again (subagentsRead)
@@ -604,7 +645,7 @@ private:
     std::vector<Done> _connectDone; // connect()s waiting for the first scan
     struct CommandList {
         std::vector<SlashCommand> commands;
-        int64_t                   fetchedMs = 0;
+        int64_t                   fetchedMs = 0; // when asked again (0: now)
         uint64_t                  rev       = 0; // commandsRevision: unique across folders
         bool                      loading   = false;
     };

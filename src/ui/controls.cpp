@@ -1,3 +1,4 @@
+#include "ui/form_factor.h"
 #include "ui/controls.h"
 
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include "prim/fn.h"
 
 namespace ui {
 
@@ -71,6 +73,7 @@ void innerStroke(gfx::Painter &p, RectF r, float radius, Color c) {
 CheckBox::CheckBox(std::string label, bool on) : _label(std::move(label)) {
     setRole(Role::CheckBox);
     setLook({C::None, C::None, C::None, C::None, 0});
+    setPaintOutset(2); // the focus ring, around the box
     setFlag(UserFlag0, on);
 }
 
@@ -105,16 +108,22 @@ void CheckBox::styleChanged() {
 }
 
 const text::Layout *CheckBox::labelFor(float w) {
-    const float tw = std::max(1.f, w - kBox - kBoxGap);
+    const float tw    = std::max(1.f, w - kBox - kBoxGap);
+    // One physical pixel of slack, as Label has: snapping flex edges to the
+    // pixel grid can give the box a frame that much narrower than it
+    // measured, which must not wrap the label's last word (issue #240).
+    const float slack = 1.f / windowScale();
     // Wrapped text that fits lays out the same at any width between its own
     // and the one it was built for (wider too, as a single line).
     const bool  same =
         _l && _builtW >= 0 &&
-        (tw == _builtW ||
-         (_l->width() + 0.01f < tw && (tw <= _builtW || _l->lineCount() <= 1) && !_l->truncated()));
+        (tw == _builtW || (_l->width() <= tw + slack + 0.01f &&
+                           (tw <= _builtW || _l->lineCount() <= 1) && !_l->truncated()));
     if (!same) {
         _builtW = tw;
-        _l = layoutText(_label, _font, enabled() ? _color : C::FormTextFaint, windowScale(), tw);
+        _l      = layoutText(
+            _label, _font, enabled() ? _color : C::FormTextFaint, windowScale(), tw + slack
+        );
     }
     return _l.get();
 }
@@ -211,13 +220,24 @@ void RadioGroup::setSelected(int i) {
         static_cast<Radio *>(child(k))->setChecked(int(k) == i);
 }
 
-void RadioGroup::choose(int i) {
-    const bool changed = i != _selected;
-    setSelected(i);
-    if (changed && onChange) {
+namespace {
+
+// A choice made: the callback copied first, so it may replace or drop
+// itself (a dialog closing on the pick) while it runs.
+void notifyChosen(const prim::Fn<void(int)> &onChange, int i) {
+    if (onChange) {
         auto cb = onChange;
         cb(i);
     }
+}
+
+} // namespace
+
+void RadioGroup::choose(int i) {
+    const bool changed = i != _selected;
+    setSelected(i);
+    if (changed)
+        notifyChosen(onChange, i);
 }
 
 // ── Choice / Dropdown ───────────────────────────────────────────────────────
@@ -250,10 +270,7 @@ void Choice::choose(int i) {
     if (i < 0 || i >= int(_options.size()) || i == _selected)
         return;
     setSelected(i);
-    if (onChange) {
-        auto cb = onChange;
-        cb(i);
-    }
+    notifyChosen(onChange, i);
 }
 
 void Choice::styleChanged() {
@@ -302,10 +319,6 @@ void Dropdown::paint(gfx::Painter &p) {
          kChevron},
         color(en ? C::FormTextMuted : C::FormTextFaint)
     );
-}
-
-void Dropdown::paintOver(gfx::Painter &p) {
-    paintFocusRing(*this, p, bounds(), metric(M::RadiusM));
 }
 
 void Dropdown::activate() {
@@ -447,11 +460,17 @@ bool SpinBox::onEvent(Event &e) {
     switch (e.type) {
     case EventType::FocusIn:
         _fresh = true;
+        if (window()) { // typed digits arrive as TextInput only while this is on
+            const PointF o = mapToWindow({0, 0});
+            window()->setTextInput(true, {o.x, o.y, width(), height()});
+        }
         update();
         return false;
     case EventType::FocusOut:
         _fresh = false;
         commit();
+        if (window())
+            window()->setTextInput(false, {});
         update();
         return false;
     case EventType::PointerMove: {
@@ -728,13 +747,10 @@ void SectionList::setSelected(int i) {
 }
 
 void SectionList::choose(int i) {
-    if (i < 0 || i >= int(_items.size()) || i == _selected)
-        return;
+    if (i < 0 || i >= int(_items.size()) || (!kMobile && i == _selected))
+        return; // on a phone the list opens the page: any tap does
     setSelected(i);
-    if (onChange) {
-        auto cb = onChange;
-        cb(i);
-    }
+    notifyChosen(onChange, i);
 }
 
 void SectionList::styleChanged() {
@@ -915,12 +931,12 @@ Button *Dialog::makeButton(std::string label, Button::Kind k) {
 }
 
 std::unique_ptr<Dialog> Dialog::confirm(
-    std::string                               title,
-    std::string                               text,
-    std::string                               confirmLabel,
-    Button::Kind                              kind,
-    Color                                     textColor,
-    const std::function<void(View *content)> &extra
+    std::string                          title,
+    std::string                          text,
+    std::string                          confirmLabel,
+    Button::Kind                         kind,
+    Color                                textColor,
+    const prim::Fn<void(View *content)> &extra
 ) {
     auto d = std::make_unique<Dialog>(std::move(title));
     styledLabel(d->content(), std::move(text), pxFont(15, text::Weight::Regular, textColor));
@@ -986,9 +1002,18 @@ Dialog::Dialog(float w, float h) : _w(w), _h(h) {
 
 Dialog::~Dialog() = default;
 
+void Dialog::setFillsWindow(bool on) {
+    _fills = on;
+    _panel->setBackground(C::FormBg, on ? 0 : metric(M::RadiusL));
+    _panel->setBorder(on ? C::None : C::FormDividerStrong);
+    _panel->style().padding(on ? 0 : 1);
+    invalidateLayout();
+    update();
+}
+
 void Dialog::layout() {
     if (_h <= 0) { // the titled card: as tall as its content
-        const float W = width(), H = height(), avail = std::max(0.f, W - 80);
+        const float W = width(), H = height(), avail = std::max(0.f, W - (kMobile ? 24 : 80));
         const float w =
             _w > 0 ? std::min(_w, avail) : std::clamp(avail, std::min(480.f, avail), 560.f);
         const float need = _panel->measure(w, kInf).h;
@@ -999,6 +1024,10 @@ void Dialog::layout() {
         if (!sameRect(f, _panel->frame()))
             update(); // the backdrop and the shadow cover the whole window
         _panel->setFrame(f);
+        return;
+    }
+    if (_fills || kMobile) { // a phone has no room beside a panel
+        _panel->setFrame(bounds());
         return;
     }
     const float w = std::min(_w, std::max(0.f, width() - 2 * kScrimMargin));
@@ -1017,13 +1046,15 @@ void Dialog::paint(gfx::Painter &p) {
         p.dropShadow(_panel->frame(), kCardRadius, 40, {0, 6}, 0x46000000U);
         return;
     }
+    if (_fills)
+        return;
     p.fillRect(bounds(), kScrim);
     p.dropShadow(_panel->frame(), metric(M::RadiusL), 16, color(C::Shadow));
 }
 
 bool Dialog::onEvent(Event &e) {
     // A press on the backdrop (not on the card) dismisses, like Escape.
-    if (e.type == EventType::PointerDown && !_panel->frame().contains(e.pos)) {
+    if (e.type == EventType::PointerDown && !_fills && !_panel->frame().contains(e.pos)) {
         reject();
         return true;
     }

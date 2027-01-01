@@ -6,6 +6,7 @@
 #include "app/mrkdwn/mrkdwn.h"
 #include "base/i18n.h"
 #include "base/str.h"
+#include "prim/sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -126,7 +127,9 @@ void richText(std::string &out, const Value &block) {
         if (stype == "rich_text_preformatted") {
             std::string body;
             richInlines(body, section["elements"]);
-            out.append(str::concat({"```", body, "```\n"}));
+            std::string fence = str::concat({"```", body, "```\n"});
+            mrkdwn::keepFenceHints(fence);
+            out += fence;
         } else if (stype == "rich_text_quote") {
             std::string body;
             richInlines(body, section["elements"]);
@@ -139,14 +142,21 @@ void richText(std::string &out, const Value &block) {
             }
             out += '\n';
         } else if (stype == "rich_text_list") {
+            // The official client's fallback: 4 spaces a level, "•" "◦" "▪"
+            // by level; the renderer draws nested numbers as "a." / "i.".
+            static constexpr std::string_view kBullets[] = {
+                "\xE2\x80\xA2 ", "\xE2\x97\xA6 ", "\xE2\x96\xAA "
+            };
             const bool        ordered = section["style"].str() == "ordered";
             int64_t           n       = section["offset"].integer();
-            const std::string indent(
-                size_t(std::clamp<int64_t>(section["indent"].integer(), 0, 3)) * 4, ' '
-            );
+            const int64_t     level   = std::clamp<int64_t>(section["indent"].integer(), 0, 7);
+            const std::string indent(size_t(level) * 4, ' ');
             for (const Value item : section["elements"]) {
                 out += indent;
-                out.append(ordered ? str::concat({str::number(++n), ". "}) : std::string("• "));
+                out.append(
+                    ordered ? str::concat({str::number(++n), ". "})
+                            : std::string(kBullets[level % 3])
+                );
                 richInlines(out, item["elements"]);
                 out += '\n';
             }
@@ -168,19 +178,85 @@ void textObject(std::string &out, const Value &o) {
         out += mrkdwn::escapeEntities(t);
 }
 
-// Block types whose content `text` already mirrors (most rich_text blocks
-// mirror the fallback text) or that carry nothing renderable here.
+// One place for what each block type is, so a new type is placed once
+// instead of in whichever of these three subsets its handling happens to
+// touch:
+// - mirrorsText: `text` already says what it would (most rich_text blocks
+//   mirror the fallback text), or it carries nothing renderable here
+// - shownElsewhere: drawn some other way (buttons, a call's card, an
+//   image, a file's chip) or has nothing to show as text
+// - structural: toBlocks keeps it as a model::Block, not just mrkdwn text
+struct BlockKind {
+    std::string_view type;
+    bool             mirrorsText, shownElsewhere, structural;
+};
+constexpr BlockKind kBlockKinds[] = {
+    {"rich_text", true, false, false},
+    {"divider", true, true, true},
+    {"actions", true, true, false},
+    {"input", true, true, false},
+    {"image", false, true, true},
+    {"call", false, true, false},
+    {"file", false, true, false},
+    {"header", false, false, true},
+    {"table", false, false, true},
+};
+
 bool mirrorsText(std::string_view type) {
-    return type == "rich_text" || type == "divider" || type == "actions" || type == "input";
+    for (const BlockKind &k : kBlockKinds)
+        if (k.type == type)
+            return k.mirrorsText;
+    return false;
 }
 
 } // namespace
 
 namespace {
 
-// One block's text as mrkdwn (rich_text, section, header, context, table);
-// "" for blocks without text.
-std::string blockMrkdwn(const Value &b) {
+bool shownElsewhere(std::string_view type) {
+    for (const BlockKind &k : kBlockKinds)
+        if (k.type == type)
+            return k.shownElsewhere;
+    return false;
+}
+
+bool isStructuralBlock(std::string_view type) {
+    for (const BlockKind &k : kBlockKinds)
+        if (k.type == type)
+            return k.structural;
+    return false;
+}
+
+// A block type msga doesn't know: never dropped without a trace.
+// - its own text when it has one (a "markdown" block's text, a video's title)
+// - else the message's fallback text (`*fallback`, used once: what Slack
+//   sends for clients that can't draw the blocks)
+// - else a note that it can't be shown
+std::string unknownBlockMrkdwn(const Value &b, std::string_view *fallback) {
+    std::string part;
+    if (b["text"].isString())
+        part = owned(b["text"]);
+    else if (b["text"].isObject())
+        textObject(part, b["text"]);
+    else if (b["title"].isObject())
+        textObject(part, b["title"]);
+    if (!part.empty())
+        return part;
+    if (fallback && !fallback->empty()) {
+        part      = std::string(*fallback);
+        *fallback = {};
+        return part;
+    }
+    // Its type as words: "poll_widget" reads "poll widget".
+    std::string kind(b["type"].str());
+    std::replace(kind.begin(), kind.end(), '_', ' ');
+    return str::concat({"_", i18n::arg(i18n::tr("(A %1 block msga can't show yet)"), kind), "_"});
+}
+
+// One block's text as mrkdwn (rich_text, section, header, context, table;
+// an unknown type's best effort, unknownBlockMrkdwn); "" for blocks without
+// text.
+std::string blockMrkdwn(const Value &b, std::string_view *fallback) {
     const std::string_view type = b["type"].str();
     std::string            part;
     if (type == "rich_text") {
@@ -231,16 +307,51 @@ std::string blockMrkdwn(const Value &b) {
                 part += '\n';
             part += line;
         }
+    } else if (!shownElsewhere(type)) {
+        part = unknownBlockMrkdwn(b, fallback);
     }
     return part;
 }
 
+// The message's fallback is for an unknown block only when no block says it
+// already: a rich_text "hello" next to an unknown block, with text "hello",
+// is "hello" once. Cleared (`*fallback` = {}) when a text block holds it.
+void dropShownFallback(const Value &blocks, std::string_view *fallback) {
+    if (!fallback || fallback->empty())
+        return;
+    const auto isText = [](std::string_view t) {
+        return t == "rich_text" || t == "header" || t == "section" || t == "context" ||
+               t == "table";
+    };
+    // Only an unknown block reads the fallback: without one, nothing to drop
+    // (and no block rendered just to search it).
+    bool unknown = false;
+    for (const Value b : blocks) {
+        const std::string_view t = b["type"].str();
+        if (!isText(t) && !shownElsewhere(t)) {
+            unknown = true;
+            break;
+        }
+    }
+    if (!unknown)
+        return;
+    for (const Value b : blocks) {
+        if (!isText(b["type"].str()))
+            continue;
+        if (blockMrkdwn(b, nullptr).find(*fallback) != std::string::npos) {
+            *fallback = {};
+            return;
+        }
+    }
+}
+
 } // namespace
 
-std::string blocksToMrkdwn(const json::Value &blocks) {
+std::string blocksToMrkdwn(const json::Value &blocks, std::string_view *fallback) {
+    dropShownFallback(blocks, fallback);
     std::string out;
     for (const Value b : blocks) {
-        std::string part = blockMrkdwn(b);
+        std::string part = blockMrkdwn(b, fallback);
         if (part.empty())
             continue;
         if (!out.empty())
@@ -283,13 +394,12 @@ std::string structureMrkdwn(const std::vector<model::Block> &blocks) {
     return out;
 }
 
-std::vector<model::Block> toBlocks(const json::Value &blocks) {
+std::vector<model::Block> toBlocks(const json::Value &blocks, std::string_view *fallback) {
+    dropShownFallback(blocks, fallback);
     // Only where the shape matters: a header, a divider, an image or a table.
     bool structural = false;
-    for (const Value b : blocks) {
-        const std::string_view t = b["type"].str();
-        structural = structural || t == "header" || t == "divider" || t == "image" || t == "table";
-    }
+    for (const Value b : blocks)
+        structural = structural || isStructuralBlock(b["type"].str());
     std::vector<model::Block> out;
     if (!structural)
         return out;
@@ -329,7 +439,7 @@ std::vector<model::Block> toBlocks(const json::Value &blocks) {
             if (x.rows.empty())
                 continue;
         } else {
-            x.text = blockMrkdwn(b);
+            x.text = blockMrkdwn(b, fallback);
             if (x.text.empty())
                 continue;
         }
@@ -371,6 +481,9 @@ model::User toUser(const json::Value &o) {
     u.owner       = o["is_owner"].boolean() || o["is_primary_owner"].boolean();
     u.deleted     = o["deleted"].boolean();
     u.stranger    = o["is_stranger"].boolean();
+    // Only while there is a status: Slack may leave a stale expiry behind.
+    if (!u.statusText.empty() || !u.statusEmoji.empty())
+        u.statusExpiry = epochSecs(p["status_expiration"]);
     return u;
 }
 
@@ -391,6 +504,31 @@ int realNamesFrom(int override, int teamDefault) {
     if (override == 1 || override == -1)
         return override == 1;
     return override == 0 ? teamDefault : kNoPref;
+}
+
+std::vector<std::string> vipUsers(const json::Value &prefs) {
+    std::vector<std::string> out;
+    for (const std::string_view id : str::split(prefs["vip_users"].str(), ','))
+        if (!id.empty())
+            out.emplace_back(id);
+    return out;
+}
+
+bool mutedChannels(const json::Value &prefs, std::vector<std::string> &out) {
+    const Value v = prefs["muted_channels"];
+    if (!v.exists())
+        return false;
+    out.clear();
+    if (v.isArray()) { // defensive: the pref travels as a string today
+        for (const Value id : v)
+            if (!id.str().empty())
+                out.emplace_back(id.str());
+        return true;
+    }
+    for (const std::string_view id : str::split(v.str(), ','))
+        if (!id.empty())
+            out.emplace_back(id);
+    return true;
 }
 
 model::Conversation toConversation(const json::Value &o, model::Store &store) {
@@ -414,10 +552,11 @@ model::Conversation toConversation(const json::Value &o, model::Store &store) {
     c.lastRead              = model::parseTs(o["last_read"].str());
     c.latest                = latestTs(o);
     const int64_t unread    = o["unread_count"].integer();
-    c.unread   = unread > 0 ? uint32_t(unread) : (c.latest && c.lastRead && c.latest > c.lastRead);
-    c.mentions = uint32_t(o["mention_count"].integer());
-    c.muted    = o["is_muted"].boolean();
-    c.starred  = o["is_starred"].boolean();
+    c.unread    = unread > 0 ? uint32_t(unread) : (c.latest && c.lastRead && c.latest > c.lastRead);
+    c.mentions  = uint32_t(o["mention_count"].integer());
+    c.muted     = o["is_muted"].boolean();
+    c.starred   = o["is_starred"].boolean();
+    c.extShared = o["is_ext_shared"].boolean();
     const std::string_view pref = o["notification_preference"].str();
     c.notify                    = pref == "everything" ? model::NotifyLevel::All
                                   : pref == "mentions" ? model::NotifyLevel::Mentions
@@ -432,6 +571,15 @@ model::Conversation toConversation(const json::Value &o, model::Store &store) {
             c.canvasId = std::string(tab["data"]["file_id"].str());
     if (!c.canvasId.empty())
         c.canvasTitle = "Canvas";
+    // Featured workflows: [{workflow_trigger_id, title}], the composer's
+    // start buttons. Not in conversations.list (no properties there).
+    for (const Value w : props["channel_workflows"]) {
+        model::WorkflowLink l;
+        l.trigger = owned(w["workflow_trigger_id"]);
+        l.title   = mrkdwn::decodeEntities(w["title"].str());
+        if (!l.trigger.empty())
+            c.featuredWorkflows.push_back(std::move(l));
+    }
     // conversations.info's room (the list has none: Read::carryLocal keeps it).
     if (HuddleRoom h; toHuddleRoom(o["room"], store, h)) {
         c.huddleActive       = h.active;
@@ -477,7 +625,8 @@ model::Button toButton(const Value &el, std::string_view blockId) {
     return b;
 }
 
-// The buttons of a blocks list: an actions block's, a section's accessory.
+// The buttons of a blocks list: an actions block's, a section's accessory,
+// a call's Join.
 void blockButtons(const Value &blocks, std::vector<model::Button> &out) {
     for (const Value b : blocks) {
         const std::string_view type = b["type"].str(), id = b["block_id"].str();
@@ -489,8 +638,52 @@ void blockButtons(const Value &blocks, std::vector<model::Button> &out) {
             (type == "section" || type == "header") && b["accessory"]["type"].str() == "button"
         ) {
             out.push_back(toButton(b["accessory"], id));
+        } else if (type == "call") {
+            // A Calls API call (Zoom's "/zoom", …): Slack's call card has a
+            // Join that opens the call's join_url (no button element), none
+            // once it has ended.
+            // A web link only, as Slack's clients open it: never a local
+            // file or an app's own scheme from a message.
+            const Value            call = b["call"]["v1"];
+            const std::string_view url  = call["join_url"].str();
+            if ((str::startsWith(url, "https://") || str::startsWith(url, "http://")) &&
+                !roomEnded(call)) {
+                model::Button j;
+                j.label      = i18n::tr("Join");
+                j.url        = owned(call["join_url"]);
+                j.style      = model::Button::Style::Primary;
+                j.attachment = -1; // drawn in the call card
+                out.push_back(std::move(j));
+            }
         }
     }
+}
+
+// A call block's call (history's expanded call.v1). Participants are
+// {"slack_id"} objects; ones from outside Slack have none and are left out.
+// ponytail: a bare {call_id} (no v1) would need calls.info.
+model::Call toCall(const Value &b, model::Store &store) {
+    const Value c = b["call"]["v1"];
+    model::Call x;
+    // The id only marks the message as having a call (its card, where the
+    // Join is drawn): never "", or the Join would have nowhere to go.
+    x.id = owned(b["call_id"].str().empty() ? c["id"] : b["call_id"]);
+    if (x.id.empty())
+        x.id = "call";
+    x.name             = owned(c["name"]);
+    x.displayId        = owned(c["display_id"]);
+    x.icon             = firstIcon(c["app_icon_urls"]);
+    // Live: who is in it; ended: everyone who was (active_participants
+    // empties when it ends), as a huddle's room.
+    x.ended            = roomEnded(c);
+    const Value people = c[x.ended ? "all_participants" : "active_participants"];
+    x.peopleKnown      = people.isArray();
+    for (const Value u : people)
+        if (!u["slack_id"].str().empty())
+            x.people.push_back(store.internUser(u["slack_id"].str()));
+    x.startSec = epochSecs(c["date_start"]);
+    x.endSec   = x.ended ? epochSecs(c["date_end"]) : 0;
+    return x;
 }
 
 // An attachment's buttons (its blocks', its legacy actions', which have no
@@ -502,7 +695,8 @@ void attachmentButtons(const Value &a, int32_t index, std::vector<model::Button>
         if (act["type"].str() == "button")
             out.push_back(toButton(act, {}));
     for (size_t i = first; i < out.size(); ++i)
-        out[i].attachment = index;
+        if (out[i].attachment != -1) // a call's Join: stays the card's, not this attachment's
+            out[i].attachment = index;
 }
 
 } // namespace
@@ -577,6 +771,9 @@ File toFile(const Value &o) {
     f.original   = owned(o["url_private_download"]);
     if (f.original.empty())
         f.original = f.path;
+    // A Google Doc (Dropbox, Box…) shared into Slack: its page there.
+    if (o["is_external"].boolean())
+        f.external = owned(o["external_url"]);
     if (str::startsWith(f.mime, "image/") && f.mime != "image/gif")
         for (const char *key : kThumbs)
             if (const std::string_view t = o[key].str(); !t.empty()) {
@@ -588,9 +785,15 @@ File toFile(const Value &o) {
         f.thumb  = owned(o["thumb_pdf"]);
         f.width  = int32_t(o["thumb_pdf_w"].integer());
         f.height = int32_t(o["thumb_pdf_h"].integer());
+    } else if (str::startsWith(f.mime, "video/")) {
+        // A still from it; none until Slack has processed the upload.
+        f.thumb  = owned(o["thumb_video"]);
+        f.width  = int32_t(o["thumb_video_w"].integer());
+        f.height = int32_t(o["thumb_video_h"].integer());
     }
-    if (f.isCanvas())
-        f.title = mrkdwn::decodeEntities(o["title"].str()); // entity-escaped
+    f.title = mrkdwn::decodeEntities(o["title"].str()); // entity-escaped
+    if (f.title == f.name)
+        f.title.clear(); // most uploads: not kept twice
     if (f.original == f.path)
         f.original.clear(); // source() falls back to path
     return f;
@@ -603,6 +806,43 @@ std::string hexColor(std::string_view c) {
         return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
     });
     return hex ? str::concat({"#", c}) : std::string(c); // "good" / "danger" stay names
+}
+
+// A Work Object (Linear's issue card, …): an attachment with none of the
+// legacy fields, its card in work_object_entity.layouts: title, subtitle,
+// the app's name and icon, and labelled rich-text fields. A lone link gets
+// the "expanded" layout; several links in one message get "compact" ones.
+void workObject(const Value &w, model::Attachment &a) {
+    if (!w.isObject())
+        return;
+    const Value layouts = w["layouts"];
+    const Value l       = layouts.has("expanded") ? layouts["expanded"] : layouts["compact"];
+    if (a.title.empty())
+        a.title = owned(l["title"]["text"]);
+    if (a.text.empty())
+        a.text = owned(l["subtitle"]["text"]);
+    if (a.link.empty())
+        a.link = owned(w["external_url"]);
+    if (a.service.empty()) {
+        a.service = owned(l["header_title"]["text"]);
+        if (a.service.empty())
+            a.service = owned(w["product_name"]);
+    }
+    if (a.favicon.empty()) {
+        a.favicon = owned(l["product_icon"]["image_url"]);
+        if (a.favicon.empty())
+            a.favicon = owned(w["app_icons"]["image_36"]["image_url"]);
+    }
+    for (const Value f : l["fields"]["elements"]) {
+        std::string value;
+        if (f.has("rich_text"))
+            richText(value, f["rich_text"]);
+        else
+            value = owned(f["text"].isObject() ? f["text"]["text"] : f["text"]);
+        trimTrailingNewlines(value);
+        if (!value.empty())
+            a.fields.push_back({owned(f["label"]), std::move(value)});
+    }
 }
 
 model::Attachment toAttachment(const Value &o) {
@@ -619,6 +859,7 @@ model::Attachment toAttachment(const Value &o) {
     };
     model::Attachment a;
     readStrings(o, a, kStrings);
+    mrkdwn::keepFenceHints(a.text);
     a.color = hexColor(o["color"].str());
     if (a.link.empty())
         a.link = owned(o.has("original_url") ? o["original_url"] : o["from_url"]);
@@ -633,8 +874,10 @@ model::Attachment toAttachment(const Value &o) {
     }
     for (const Value f : o["fields"])
         a.fields.push_back({owned(f["title"]), owned(f["value"])});
-    a.id        = int32_t(o["id"].integer());
-    a.msgUnfurl = o["is_msg_unfurl"].boolean();
+    a.id             = int32_t(o["id"].integer());
+    // Forwarded into the conversation, not a card for a link in the text.
+    const bool share = o["is_share"].boolean();
+    a.msgUnfurl      = share || o["is_msg_unfurl"].boolean();
     if (a.msgUnfurl) {
         // A shared message: who wrote it, where and when, and its files.
         a.authorIcon = owned(o["author_icon"]);
@@ -644,20 +887,25 @@ model::Attachment toAttachment(const Value &o) {
         for (const Value f : o["files"])
             a.files.push_back(toFile(f));
     }
-    a.blocks      = toBlocks(o["blocks"]);
+    workObject(o["work_object_entity"], a);
+    std::string_view fallback = o["fallback"].str();
+    a.blocks                  = toBlocks(o["blocks"], &fallback);
     // Generated previews: app cards, shared-message links, URL unfurls. Bot
-    // attachments without unfurl metadata stay standalone content.
-    a.linkPreview = o["is_msg_unfurl"].boolean() || o["is_app_unfurl"].boolean() ||
-                    o["is_unfurl"].boolean() || !o["original_url"].str().empty() ||
-                    !o["from_url"].str().empty();
+    // attachments without unfurl metadata stay standalone content, and so
+    // does a forwarded message (it has a from_url too).
+    a.linkPreview =
+        !share && (a.msgUnfurl || o["is_app_unfurl"].boolean() || o["is_unfurl"].boolean() ||
+                   !o["original_url"].str().empty() || !o["from_url"].str().empty());
+    // A card of buttons alone shows them, not the fallback ("[no preview
+    // available]"); text blocks next to buttons are read all the same.
+    std::vector<model::Button> buttons;
+    attachmentButtons(o, 0, buttons);
+    if (!buttons.empty())
+        fallback = {};
     // A blocks-only attachment (its blocks shown as structure, or as
     // their mrkdwn), else the fallback when the card would otherwise be empty.
     if (a.text.empty() && a.blocks.empty())
-        a.text = blocksToMrkdwn(o["blocks"]);
-    // A card of buttons alone shows them, not the fallback ("[no preview
-    // available]").
-    std::vector<model::Button> buttons;
-    attachmentButtons(o, 0, buttons);
+        a.text = blocksToMrkdwn(o["blocks"], &fallback);
     if (a.text.empty() && a.title.empty() && a.pretext.empty() && a.fields.empty() &&
         a.image.empty() && a.blocks.empty() && buttons.empty())
         a.text = owned(o["fallback"]);
@@ -682,6 +930,54 @@ void noteLinkedAuthors(const Value &v, model::Store &store, int depth = 0) {
 }
 
 } // namespace
+
+model::SharedFile toSharedFile(const json::Value &f, model::Store &store) {
+    model::SharedFile s;
+    s.file    = toFile(f);
+    s.user    = f.has("user") ? store.internUser(f["user"].str()) : model::kNoUser;
+    s.created = f["created"].integer(f["timestamp"].integer());
+    return s;
+}
+
+std::vector<model::Bookmark> toBookmarks(const json::Value &list) {
+    struct Ranked {
+        std::string     rank;
+        model::Bookmark b;
+    };
+    std::vector<Ranked> ranked;
+    for (const Value o : list) {
+        // Links and workflows (shortcut, `workflow` set): the pins marker
+        // has a tab of its own in Slack. A bookmark inside a folder
+        // (parent_id) is listed too; the folders themselves are not in the
+        // answer.
+        const std::string_view type = o["type"].str();
+        if ((type != "link" && type != "shortcut") || o["link"].str().empty())
+            continue;
+        model::Bookmark b;
+        b.id      = owned(o["id"]);
+        b.title   = mrkdwn::decodeEntities(o["title"].str());
+        b.link    = owned(o["link"]);
+        b.emoji   = owned(o["emoji"]);
+        b.iconUrl = owned(o["icon_url"]);
+        if (type == "shortcut") {
+            b.workflow = owned(o["shortcut_id"]);
+            if (b.workflow.empty()) // "https://slack.com/shortcuts/Ft0…/<hash>"
+                b.workflow = workflowTriggerOf(b.link);
+            if (b.workflow.empty())
+                continue;
+        }
+        ranked.push_back({owned(o["rank"]), std::move(b)});
+    }
+    // Slack's order: rank, a string compared bytewise.
+    prim::sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
+        return a.rank < b.rank;
+    });
+    std::vector<model::Bookmark> out;
+    out.reserve(ranked.size());
+    for (Ranked &r : ranked)
+        out.push_back(std::move(r.b));
+    return out;
+}
 
 model::Message toMessage(const json::Value &in, model::Store &store) {
     const Value    o = in["subtype"].str() == "message_changed" ? in["message"] : in;
@@ -712,18 +1008,24 @@ model::Message toMessage(const json::Value &in, model::Store &store) {
     // raw text is kept unless some block says more (or the text is empty).
     const Value blocks = o["blocks"];
     bool        richer = false, rich = false;
+    Value       callBlock;
     for (const Value b : blocks) {
         richer = richer || !mirrorsText(b["type"].str());
+        if (!callBlock.isObject() && b["type"].str() == "call")
+            callBlock = b;
         if (b["type"].str() == "rich_text") {
             rich = true;
             noteLinkedAuthors(b, store);
         }
     }
-    std::vector<model::Block> structure = toBlocks(blocks);
+    // An unknown block without text of its own shows `text`, the fallback.
+    std::string_view          fallback  = o["text"].str();
+    std::vector<model::Block> structure = toBlocks(blocks, &fallback);
     m.text                              = owned(o["text"]);
+    mrkdwn::keepFenceHints(m.text);
     if (richer || m.text.empty()) {
         std::string fromBlocks =
-            structure.empty() ? blocksToMrkdwn(blocks) : structureMrkdwn(structure);
+            structure.empty() ? blocksToMrkdwn(blocks, &fallback) : structureMrkdwn(structure);
         if (!fromBlocks.empty())
             m.text = std::move(fromBlocks);
     } else if (rich) {
@@ -737,10 +1039,13 @@ model::Message toMessage(const json::Value &in, model::Store &store) {
 
     const std::string_view subtype = o["subtype"].str();
     const bool             bot     = o.has("bot_id");
-    if (!subtype.empty() || bot || o["files"].size() || o["attachments"].size() ||
-        !structure.empty()) {
+    // A call block's card lives in the extras too, whoever posted it.
+    if (!subtype.empty() || bot || callBlock.isObject() || o["files"].size() ||
+        o["attachments"].size() || !structure.empty()) {
         model::MessageExtras &x = m.extras();
         x.subtype               = std::string(subtype);
+        if (subtype == "channel_join" && o.has("inviter"))
+            x.inviter = store.internUser(o["inviter"].str());
         if (bot) {
             // username (a custom per-post name) > bot_profile.name; icons
             // image_72 > 48 > 36 > the post's icon_url.
@@ -762,6 +1067,8 @@ model::Message toMessage(const json::Value &in, model::Store &store) {
         x.botId  = owned(o["bot_id"]);
         // Buttons: the message's blocks, then each attachment's.
         blockButtons(blocks, x.buttons);
+        if (callBlock.isObject())
+            x.call = toCall(callBlock, store);
         int32_t n = 0;
         for (const Value a : o["attachments"])
             attachmentButtons(a, ++n, x.buttons);
@@ -877,7 +1184,7 @@ void toSections(
 }
 
 std::string firstIcon(const Value &icons) {
-    for (const char *k : {"image_72", "image_48", "image_36"})
+    for (const char *k : {"image_72", "image_64", "image_48", "image_36"})
         if (const std::string_view v = icons[k].str(); !v.empty())
             return std::string(v);
     return {};
@@ -892,17 +1199,17 @@ int64_t epochSecs(const Value &v) {
 
 bool toFeedThread(const Value &t, model::Store &store, FeedThread &out) {
     const Value rootObj = t["root_msg"];
-    if (rootObj.has("subscribed") && !rootObj["subscribed"].boolean())
-        return false;
     // root_msg is a whole message and, unlike history ones, names its channel.
-    out.conv     = store.findConversation(rootObj["channel"].str());
-    out.root     = model::parseTs(rootObj["ts"].str());
-    out.lastRead = model::parseTs(rootObj["last_read"].str());
-    if (out.conv == model::kNoConv || !out.root)
+    out.conv            = store.findConversation(rootObj["channel"].str());
+    out.root            = model::parseTs(rootObj["ts"].str());
+    out.lastRead        = model::parseTs(rootObj["last_read"].str());
+    out.subscribed      = !rootObj.has("subscribed") || rootObj["subscribed"].boolean();
+    if (!out.subscribed || out.conv == model::kNoConv || !out.root)
         return false;
     // latest_replies on a read thread, unread_replies (alone) on one with
     // news: both, deduplicated.
-    const std::string &me = store.user(store.me).id;
+    // A copy: toMessage may intern a user, which moves the users.
+    const std::string me = store.user(store.me).id;
     for (const char *k : {"latest_replies", "unread_replies"})
         for (const Value r : t[k]) {
             model::Message m = toMessage(r, store);
@@ -921,6 +1228,18 @@ bool toFeedThread(const Value &t, model::Store &store, FeedThread &out) {
             std::swap(out.parentIsMe[j], out.parentIsMe[j - 1]);
         }
     return true;
+}
+
+std::string nextFeedCursor(const Value &answer, std::string_view current) {
+    if (!answer["has_more"].boolean())
+        return {};
+    Value last;
+    for (const Value t : answer["threads"])
+        last = t["root_msg"];
+    std::string_view next = last["latest_reply"].str();
+    if (next.empty())
+        next = last["ts"].str();
+    return next == current ? std::string() : std::string(next);
 }
 
 bool toThreadSub(const Value &t, model::Store &store, ThreadSub &out) {
@@ -1039,6 +1358,322 @@ int activityUnread(const Value &resp) {
         types = comma == std::string_view::npos ? std::string_view() : types.substr(comma + 1);
     }
     return n;
+}
+
+// ── Workflows and forms ─────────────────────────────────────────────────────
+
+std::string workflowTriggerOf(std::string_view link) {
+    constexpr std::string_view kPrefix = "https://slack.com/shortcuts/";
+    if (!link.starts_with(kPrefix))
+        return {};
+    link.remove_prefix(kPrefix.size());
+    const std::string_view id = link.substr(0, link.find('/'));
+    return id.starts_with("Ft") ? std::string(id) : std::string();
+}
+
+namespace {
+
+using Field = model::FormField;
+using FKind = model::FormField::Kind;
+
+// A text object's words: plain_text / mrkdwn {text}, or a rich_text's text
+// runs joined (Workflow Builder gives dropdown options as rich_text).
+void appendText(const Value &v, std::string &out) {
+    if (v.isString()) {
+        out += v.str();
+        return;
+    }
+    const std::string_view type = v["type"].str();
+    if (type == "text" || type == "plain_text" || type == "mrkdwn") {
+        out += v["text"].str();
+        return;
+    }
+    if (type == "emoji") {
+        out += str::concat({":", v["name"].str(), ":"});
+        return;
+    }
+    if (type == "link") {
+        out += v.has("text") ? v["text"].str() : v["url"].str();
+        return;
+    }
+    for (const Value e : v["elements"])
+        appendText(e, out);
+}
+
+std::string textOf(const Value &v) {
+    std::string out;
+    appendText(v, out);
+    return mrkdwn::decodeEntities(out);
+}
+
+// What a select element offers: its options, or its groups' flattened.
+void readOptions(const Value &el, Field &f) {
+    auto add = [&](const Value &o) { f.options.push_back({textOf(o["text"]), json::write(o)}); };
+    for (const Value o : el["options"])
+        add(o);
+    for (const Value g : el["option_groups"])
+        for (const Value o : g["options"])
+            add(o);
+}
+
+// An initial option (or several) by its value: the index of the one offered.
+void chooseInitial(const Value &chosen, Field &f) {
+    auto pick = [&](const Value &o) {
+        const std::string_view v = o["value"].str();
+        for (size_t i = 0; i < f.options.size(); ++i) {
+            json::Document d;
+            if (d.parse(std::string_view(f.options[i].raw), nullptr) &&
+                d.root()["value"].str() == v) {
+                f.initial.chosen.push_back(uint32_t(i));
+                return;
+            }
+        }
+    };
+    if (chosen.isArray())
+        for (const Value o : chosen)
+            pick(o);
+    else if (chosen.isObject())
+        pick(chosen);
+}
+
+std::vector<std::string> stringList(const Value &list) {
+    std::vector<std::string> out;
+    for (const Value s : list)
+        if (!s.str().empty())
+            out.emplace_back(s.str());
+    return out;
+}
+
+// A conversations select that lists people only (filter include ["im"]).
+bool peopleOnly(const Value &el) {
+    const Value include = el["filter"]["include"];
+    if (!include.isArray() || include.size() == 0)
+        return false;
+    for (const Value t : include)
+        if (t.str() != "im")
+            return false;
+    return true;
+}
+
+// An input block's element as a field.
+void readElement(const Value &el, Field &f) {
+    const std::string_view type = el["type"].str();
+    f.type                      = std::string(type);
+    f.actionId                  = owned(el["action_id"]);
+    f.placeholder               = textOf(el["placeholder"]);
+    if (type == "plain_text_input" || type == "email_text_input" || type == "url_text_input" ||
+        type == "rich_text_input") {
+        f.kind =
+            type == "rich_text_input" || el["multiline"].boolean() ? FKind::Paragraph : FKind::Text;
+        f.minLength = int32_t(el["min_length"].integer());
+        f.maxLength = int32_t(el["max_length"].integer());
+        f.initial.text =
+            type == "rich_text_input" ? textOf(el["initial_value"]) : owned(el["initial_value"]);
+    } else if (type == "number_input") {
+        f.kind         = FKind::Number;
+        f.decimal      = el["is_decimal_allowed"].boolean();
+        f.initial.text = owned(el["initial_value"]);
+    } else if (type == "checkboxes" || type == "radio_buttons") {
+        f.kind = type == "checkboxes" ? FKind::Checkboxes : FKind::Radio;
+        readOptions(el, f);
+        chooseInitial(el[type == "checkboxes" ? "initial_options" : "initial_option"], f);
+    } else if (type == "static_select" || type == "multi_static_select") {
+        f.kind  = FKind::Select;
+        f.multi = type == "multi_static_select";
+        readOptions(el, f);
+        chooseInitial(el[f.multi ? "initial_options" : "initial_option"], f);
+    } else if (type == "users_select" || type == "multi_users_select") {
+        f.kind  = FKind::People;
+        f.multi = type == "multi_users_select";
+        if (f.multi)
+            f.initial.ids = stringList(el["initial_users"]);
+        else if (el.has("initial_user"))
+            f.initial.ids.push_back(owned(el["initial_user"]));
+    } else if (
+        type == "conversations_select" || type == "multi_conversations_select" ||
+        type == "channels_select" || type == "multi_channels_select"
+    ) {
+        const bool conv = type.ends_with("conversations_select");
+        f.kind          = conv && peopleOnly(el) ? FKind::People : FKind::Channels;
+        f.multi         = type.starts_with("multi_");
+        const char *one = conv ? "initial_conversation" : "initial_channel";
+        const char *all = conv ? "initial_conversations" : "initial_channels";
+        if (f.multi)
+            f.initial.ids = stringList(el[all]);
+        else if (el.has(one))
+            f.initial.ids.push_back(owned(el[one]));
+    } else if (type == "datepicker") {
+        f.kind         = FKind::Date;
+        f.initial.text = owned(el["initial_date"]);
+    } else if (type == "timepicker") {
+        f.kind         = FKind::Time;
+        f.initial.text = owned(el["initial_time"]);
+    } else if (type == "datetimepicker") {
+        f.kind = FKind::DateTime;
+        if (const int64_t t = el["initial_date_time"].integer(); t > 0)
+            f.initial.text = str::number(t);
+    } else {
+        f.kind = FKind::Unsupported; // file_input, external selects, …
+    }
+    std::erase(f.initial.ids, std::string());
+}
+
+// Text between the fields (section, header, context): a Note, or false.
+bool readNote(const Value &b, Field &f) {
+    const std::string_view type = b["type"].str();
+    std::string            text;
+    if (type == "section" || type == "header") {
+        text = type == "header" ? str::concat({"*", textOf(b["text"]), "*"})
+                                : std::string(b["text"]["text"].str());
+        for (const Value fl : b["fields"]) {
+            if (!text.empty())
+                text += '\n';
+            text += fl["text"].str();
+        }
+    } else if (type == "context") {
+        for (const Value e : b["elements"])
+            if (e.has("text")) {
+                if (!text.empty())
+                    text += ' ';
+                text += e["text"].str();
+            }
+    }
+    if (text.empty())
+        return false;
+    f.kind    = FKind::Note;
+    f.blockId = owned(b["block_id"]);
+    f.label   = std::move(text);
+    f.type    = std::string(type);
+    return true;
+}
+
+} // namespace
+
+model::Form toForm(const Value &view) {
+    model::Form form;
+    form.id     = owned(view["id"]);
+    form.title  = textOf(view["title"]);
+    form.submit = textOf(view["submit"]);
+    form.close  = textOf(view["close"]);
+    for (const Value b : view["blocks"]) {
+        Field f;
+        if (b["type"].str() == "input") {
+            f.blockId  = owned(b["block_id"]);
+            f.label    = textOf(b["label"]);
+            f.hint     = textOf(b["hint"]);
+            f.optional = b["optional"].boolean();
+            readElement(b["element"], f);
+            form.fields.push_back(std::move(f));
+        } else if (readNote(b, f)) {
+            form.fields.push_back(std::move(f));
+        }
+    }
+    return form;
+}
+
+namespace {
+
+// One option given back as it came; null when it no longer parses.
+void writeOption(json::Writer &w, const Field &f, uint32_t i) {
+    json::Document d;
+    if (i < f.options.size() && d.parse(std::string_view(f.options[i].raw), nullptr))
+        w.value(d.root());
+    else
+        w.null();
+}
+
+void writeIds(json::Writer &w, const std::vector<std::string> &ids) {
+    w.beginArray();
+    for (const std::string &id : ids)
+        w.value(id);
+    w.endArray();
+}
+
+// "value": the text, or null when nothing is typed (as Slack's own client).
+void writeText(json::Writer &w, const char *key, const std::string &text) {
+    w.key(key);
+    if (text.empty())
+        w.null();
+    else
+        w.value(text);
+}
+
+} // namespace
+
+std::string formState(const model::Form &form, const std::vector<model::FormAnswer> &answers) {
+    static const model::FormAnswer kNone;
+    json::Writer                   w;
+    w.beginObject().key("values").beginObject();
+    for (size_t i = 0; i < form.fields.size(); ++i) {
+        const Field &f = form.fields[i];
+        if (f.kind == FKind::Note || f.kind == FKind::Unsupported || f.blockId.empty() ||
+            f.actionId.empty())
+            continue;
+        const model::FormAnswer &a = i < answers.size() ? answers[i] : kNone;
+        w.key(f.blockId).beginObject().key(f.actionId).beginObject().key("type").value(f.type);
+        const std::string_view t = f.type;
+        if (t == "rich_text_input") {
+            // The typed text as one rich_text section (Slack's own shape).
+            w.key("rich_text_value").beginObject().key("type").value("rich_text");
+            w.key("elements").beginArray();
+            if (!a.text.empty()) {
+                w.beginObject().key("type").value("rich_text_section").key("elements").beginArray();
+                w.beginObject().key("type").value("text").key("text").value(a.text).endObject();
+                w.endArray().endObject();
+            }
+            w.endArray().endObject();
+        } else if (f.kind == FKind::Text || f.kind == FKind::Paragraph || f.kind == FKind::Number) {
+            writeText(w, "value", a.text);
+        } else if (f.kind == FKind::Checkboxes || (f.kind == FKind::Select && f.multi)) {
+            w.key("selected_options").beginArray();
+            for (uint32_t c : a.chosen)
+                writeOption(w, f, c);
+            w.endArray();
+        } else if (f.kind == FKind::Radio || f.kind == FKind::Select) {
+            w.key("selected_option");
+            if (a.chosen.empty())
+                w.null();
+            else
+                writeOption(w, f, a.chosen.front());
+        } else if (f.kind == FKind::People || f.kind == FKind::Channels) {
+            // The element's own key: selected_user(s), _conversation(s), _channel(s).
+            const std::string noun = t.find("users") != std::string_view::npos ? "user"
+                                     : t.find("conversations") != std::string_view::npos
+                                         ? "conversation"
+                                         : "channel";
+            if (f.multi) {
+                w.key(str::concat({"selected_", noun, "s"}));
+                writeIds(w, a.ids);
+            } else {
+                w.key(str::concat({"selected_", noun}));
+                if (a.ids.empty())
+                    w.null();
+                else
+                    w.value(a.ids.front());
+            }
+        } else if (f.kind == FKind::Date) {
+            writeText(w, "selected_date", a.text);
+        } else if (f.kind == FKind::Time) {
+            writeText(w, "selected_time", a.text);
+        } else if (f.kind == FKind::DateTime) {
+            w.key("selected_date_time");
+            if (a.text.empty())
+                w.null();
+            else
+                w.value(int64_t(std::strtoll(a.text.c_str(), nullptr, 10)));
+        }
+        w.endObject().endObject();
+    }
+    w.endObject().endObject();
+    return w.take();
+}
+
+std::vector<std::string> formErrors(const model::Form &form, const Value &errors) {
+    std::vector<std::string> out(form.fields.size());
+    for (size_t i = 0; i < form.fields.size(); ++i)
+        if (!form.fields[i].blockId.empty())
+            out[i] = owned(errors[form.fields[i].blockId]);
+    return out;
 }
 
 } // namespace slack::mapjson

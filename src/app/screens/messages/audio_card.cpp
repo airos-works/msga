@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include "prim/fn.h"
 
 namespace screens {
 
@@ -313,6 +314,8 @@ public:
             });
     }
     ~AudioCard() override {
+        if (_list)
+            _list->fileGone(this);
         if (_ctx.audio)
             _ctx.audio->unobserve(_audioObs);
         if (_ctx.ai)
@@ -611,11 +614,11 @@ localCopy(Context &ctx, const model::File &f, const std::string &url, std::strin
 // The bytes of `url` in the audio cache, then done(path, ok) — one
 // background job ("Downloading …") while it comes down.
 void download(
-    Context                     &ctx,
-    const model::File           &f,
-    const std::string           &url,
-    const std::string           &path,
-    std::function<void(bool ok)> done
+    Context                &ctx,
+    const model::File      &f,
+    const std::string      &url,
+    const std::string      &path,
+    prim::Fn<void(bool ok)> done
 ) {
     if (path.empty()) {
         done(false);

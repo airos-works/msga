@@ -8,9 +8,13 @@
 #include "base/time.h"
 #include "screens/shell/nav_chrome.h"
 #include "screens/shell/recent_folders.h"
+#include "screens/shell/shell_dialogs.h"
 #include "screens/shell/shell_text.h"
+#include "screens/shell/teammate_page_model.h"
 
 #include <algorithm>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using i18n::tr;
@@ -23,15 +27,10 @@ namespace {
 
 constexpr float kAvatar = 56, kAvatarRadius = 12;
 
-// Last activity of a conversation, epoch micros: the later of the latest message and the last read.
-model::Ts activityOf(const model::Conversation &c) {
-    return std::max(c.latest, c.lastRead);
-}
-
 } // namespace
 
 TeammatePage::TeammatePage(
-    screens::Context &ctx, Avatars &avatars, Settings &settings, std::function<void()> saveSettings
+    screens::Context &ctx, Avatars &avatars, Settings &settings, prim::Fn<void()> saveSettings
 )
     : _ctx(ctx), _avatars(avatars), _settings(settings), _saveSettings(std::move(saveSettings)) {
     style().column().flex(1);
@@ -130,7 +129,7 @@ void TeammatePage::open(const model::Backend::AgentRole &mate) {
     const std::string home  = _ctx.app.platform().standardDir(plat::StandardDir::Home);
     const std::string dir   = recent_folders::teammateFolder(_settings, mate.id, home);
     // Moved or deleted since: start in what is left of it, and stop offering it.
-    const auto        isDir = [](const std::string &p) { return file::isDir(p); };
+    const auto        isDir = folderCheck();
     std::string       here  = dir;
     if (!isDir(dir)) {
         here = recent_folders::existingFolder(dir, home, isDir);
@@ -172,19 +171,18 @@ void TeammatePage::rebuild(bool fresh) {
         model::Ts        activity = 0;
     };
     std::vector<Row> rows;
-    const int64_t    now = _ctx.backend.nowSecs();
+    const int64_t    now = _ctx.backend().nowSecs();
     for (ConvRef c = 0; c < st.conversationCount(); ++c) {
-        const model::Conversation &cv = st.conversation(c);
-        if (!cv.member || cv.kind != model::ConvKind::Dm || cv.dmUser >= st.userCount() ||
-            _ctx.backend.agentSessionRole(c) != _mate.id)
+        if (!isTeammateConversation(st, c, _mate.id, _ctx.backend().agentSessionRole(c)))
             continue;
-        const model::User &u = st.user(cv.dmUser);
-        Row                r;
+        const model::Conversation &cv = st.conversation(c);
+        const model::User         &u  = st.user(cv.dmUser);
+        Row                        r;
         r.item.id     = cv.id;
         r.item.avatar = u.avatar.empty() ? _mate.avatar : u.avatar;
         r.item.title  = st.displayName(c);
         r.working     = u.active;
-        r.activity    = activityOf(cv);
+        r.activity    = cv.activity();
         std::vector<std::string> sub;
         if (!cv.topic.empty())
             sub.push_back(cv.topic); // the folder (and "no permission checks")
@@ -203,7 +201,7 @@ void TeammatePage::rebuild(bool fresh) {
         rows.push_back(std::move(r));
     }
     // Working ones on top, then the most recent.
-    std::stable_sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+    prim::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
         if (a.working != b.working)
             return a.working;
         return a.activity > b.activity;
@@ -223,7 +221,7 @@ void TeammatePage::rebuild(bool fresh) {
 
 void TeammatePage::setFolder(const std::string &dir) {
     _folder                  = dir;
-    _blocker                 = _ctx.backend.agentSessionBlocker(dir);
+    _blocker                 = _ctx.backend().agentSessionBlocker(dir);
     // "Start new session in <b>~/src/x</b>".
     const std::string    fmt = tr("Start new session in %1");
     const size_t         at  = fmt.find("%1");
@@ -249,11 +247,11 @@ std::vector<MenuItem> TeammatePage::folderMenuItems(std::vector<std::string> *pa
         const model::Conversation &cv = st.conversation(c);
         if (cv.kind != model::ConvKind::Dm)
             continue;
-        const std::string dir = _ctx.backend.agentSessionFolder(c);
+        const std::string dir = _ctx.backend().agentSessionFolder(c);
         if (!dir.empty())
-            sessions.push_back({dir, model::tsSecs(activityOf(cv))});
+            sessions.push_back({dir, model::tsSecs(cv.activity())});
     }
-    const auto        isDir   = [](const std::string &p) { return file::isDir(p); };
+    const auto        isDir   = folderCheck();
     auto              choices = recent_folders::rank(_settings.claudeRecentDirs, sessions, isDir);
     // The current one is always there to see (e.g. home, never picked).
     const std::string current = recent_folders::normalized(_folder);
@@ -264,7 +262,7 @@ std::vector<MenuItem> TeammatePage::folderMenuItems(std::vector<std::string> *pa
         choices.insert(choices.begin(), recent_folders::Choice{current});
 
     std::vector<MenuItem> items;
-    const int64_t         now = _ctx.backend.nowSecs();
+    const int64_t         now = _ctx.backend().nowSecs();
     for (const auto &c : choices) {
         MenuItem it;
         it.id      = int(items.size()) + 1;
@@ -310,13 +308,24 @@ void TeammatePage::showFolderMenu() {
     });
 }
 
+prim::Fn<bool(const std::string &)> TeammatePage::folderCheck() const {
+    // Another machine's folders can't be looked at from here: any absolute
+    // path may be one (starting a session there says if it isn't).
+    if (!_ctx.backend().agentHost().empty())
+        return [](const std::string &p) { return !p.empty() && p.front() == '/'; };
+    return [](const std::string &p) { return file::isDir(p); };
+}
+
 void TeammatePage::chooseFolder() {
     plat::FileDialogDesc d;
     d.mode                   = plat::FileDialogDesc::Mode::PickFolder;
     d.title                  = i18n::arg(tr("Folder for new sessions with the %1"), _mate.name);
     d.initialDir             = _folder;
     std::weak_ptr<int> alive = _alive;
-    screens::fileDialog(_ctx, std::move(d), [this, alive](std::vector<std::string> paths) {
+    Window            *w     = window();
+    if (!w)
+        return;
+    pickAgentFolder(_ctx, *w, std::move(d), [this, alive](std::vector<std::string> paths) {
         if (!alive.expired() && !paths.empty() && !paths.front().empty())
             pickFolder(paths.front());
     });

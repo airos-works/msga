@@ -16,7 +16,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,7 +57,7 @@ TestApp headlessApp() {
     return app;
 }
 
-bool waitFor(plat::App &app, const std::function<bool()> &pred, int ms = 10'000) {
+bool waitFor(plat::App &app, const prim::Fn<bool()> &pred, int ms = 10'000) {
     const int64_t until = base::monotonicMs() + ms;
     while (!pred() && base::monotonicMs() < until)
         app.pump(10);
@@ -501,6 +501,37 @@ TEST("launcher: stop waits for the worker; remove says why it kept a job") {
     CHECK_STR(*refusal, "");
     CHECK_FALSE(file::exists(f.home + "/jobs/abcdef11"));
     CHECK_STR(f.calls().back(), "rm abcdef11");
+
+    // The session's folder gone (a worktree removed): the session goes on
+    // in its project. With no project to tell, stop goes all the same (run
+    // from elsewhere), and a resume says why it can't, not that the CLI
+    // couldn't start.
+    const std::string gone = f.work + "/.claude/worktrees/removed";
+    DoneResult        resumed;
+    launcher.resume(kSid1, gone, "again", true, false, collect(resumed));
+    REQUIRE(waitFor(*app, [&] { return resumed.called; }));
+    CHECK_STR(resumed.error, "");
+    CHECK_STR(f.calls().back(), "--bg --resume " + std::string(kSid1) + " -- again");
+    CHECK_STR(resumed.id, kSid1);
+    // Run in the project, named as the script's shell sees it: macOS's /tmp is a link.
+    const std::string ranIn = "\"cwd\":\"" + base::test::realPath(f.work) + "\"";
+    CHECK(f.text("jobs/abcdef11/state.json").find(ranIn) != std::string::npos);
+    const std::string nowhere = f.home + "/never-there";
+    size_t            calls   = f.calls().size();
+    stopped                   = false;
+    launcher.stop(kSid1, nowhere, [&] { stopped = true; });
+    REQUIRE(waitFor(*app, [&] { return stopped; }));
+    REQUIRE(f.calls().size() == calls + 1);
+    CHECK_STR(f.calls().back(), "stop abcdef11");
+    calls   = f.calls().size();
+    resumed = {};
+    launcher.resume(kSid1, nowhere, "again", true, false, collect(resumed));
+    REQUIRE(waitFor(*app, [&] { return resumed.called; }));
+    CHECK(resumed.id.empty());
+    CHECK(
+        str::startsWith(resumed.error, "This session's folder, " + nowhere + ", no longer exists")
+    );
+    CHECK(f.calls().size() == calls); // never started
 }
 
 TEST("launcher: the login and the command list are asked of the CLI") {

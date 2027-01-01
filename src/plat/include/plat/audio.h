@@ -29,7 +29,7 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -84,9 +84,9 @@ public:
     virtual int64_t positionMs() const            = 0;
     virtual int64_t durationMs() const            = 0; // 0 = unknown
 
-    std::function<void()>                onLoaded;
-    std::function<void()>                onEnded; // played to the end
-    std::function<void(const Failure &)> onFailed;
+    prim::Fn<void()>                onLoaded;
+    prim::Fn<void()>                onEnded; // played to the end
+    prim::Fn<void(const Failure &)> onFailed;
 };
 
 // Whether this platform's player can decode files with this lower-case
@@ -115,10 +115,10 @@ public:
     virtual void cancel()            = 0;
     virtual bool isRecording() const = 0;
 
-    std::function<void()>                onStarted;
-    std::function<void(float peak)>      onLevel;    // latest peak 0..1, about 20 times a second
-    std::function<void(std::string wav)> onFinished; // a RIFF/WAVE file, 16 kHz mono s16le
-    std::function<void(const Failure &)> onFailed;
+    prim::Fn<void()>                onStarted;
+    prim::Fn<void(float peak)>      onLevel;    // latest peak 0..1, about 20 times a second
+    prim::Fn<void(std::string wav)> onFinished; // a RIFF/WAVE file, 16 kHz mono s16le
+    prim::Fn<void(const Failure &)> onFailed;
 };
 
 // Raw little-endian s16 PCM wrapped in a 44-byte RIFF/WAVE header.
@@ -135,7 +135,7 @@ struct SystemSound {
 std::vector<SystemSound> systemSounds();
 
 // Fire and forget: the system sound `name` when it is non-empty and plays,
-// else the sound file `fallbackFile` (a WAV every backend can play). Returns
+// else the sound file `fallbackFile` (a WAV or MP3 every backend can play). Returns
 // at once; on Linux the lookup and the helper run on a short-lived thread.
 void playSound(const std::string &name, const std::string &fallbackFile);
 

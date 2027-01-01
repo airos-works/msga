@@ -6,9 +6,13 @@
 #include "base/time.h"
 
 #include <algorithm>
+#include <cctype>
 #include <tuple>
 #include <charconv>
+#include <limits>
 #include <cstdio>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 namespace model {
 
@@ -92,9 +96,10 @@ MessageExtras &Message::extras() {
 }
 
 namespace {
-const MessageExtras       kNoExtras;
-const User                kNoUserRecord;
-const std::vector<Typing> kNoTyping;
+const MessageExtras              kNoExtras;
+const User                       kNoUserRecord;
+const std::vector<Typing>        kNoTyping;
+const std::vector<BackgroundJob> kNoJobs;
 } // namespace
 
 const std::string &Message::subtype() const {
@@ -120,6 +125,7 @@ Message Message::clone() const {
     m.text        = text;
     m.edited      = edited;
     m.pinned      = pinned;
+    m.saved       = saved;
     m.pending     = pending;
     m.replyUsers  = replyUsers;
     m.reactions   = reactions;
@@ -135,6 +141,7 @@ bool Block::operator==(const Block &) const                     = default;
 bool Attachment::operator==(const Attachment &) const           = default;
 bool Button::operator==(const Button &) const                   = default;
 bool Huddle::operator==(const Huddle &) const                   = default;
+bool Call::operator==(const Call &) const                       = default;
 bool MessageExtras::operator==(const MessageExtras &) const     = default;
 
 bool Message::operator==(const Message &o) const {
@@ -155,11 +162,14 @@ Store::Store()  = default;
 Store::~Store() = default;
 
 void Store::clear() {
+    _msgRev.clear(); // the clock runs on: no old value comes back
     _users.clear();
     _userIndex.clear();
     _convs.clear();
     _convIndex.clear();
     _typing.clear();
+    _jobs.clear();
+    _jobsDismissed.clear();
     _customEmoji.clear();
     customEmojiChanged();
     myGroups.clear();
@@ -168,11 +178,13 @@ void Store::clear() {
     workspaceIcon.clear();
     workspaceUrl.clear();
     _mutedThreads.clear();
+    _hiddenThreads.clear();
     _aiTranscripts.clear();
     _reminders.clear();
     _saved.clear();
     _scheduled.clear();
     _sections.clear();
+    _sectionsComplete = false;
     ++_sectionsRev;
     _usergroups.clear();
     _channelNames.clear();
@@ -194,8 +206,11 @@ void Store::clear() {
 UserRef Store::addUser(User u) {
     u.resolveName(_realNames);
     if (const auto it = _userIndex.find(u.id); it != _userIndex.end()) {
+        // vip is local, never a fact a backend JSON carries: a replace must not wipe it.
+        const bool vip                 = _users[it->second].vip;
         _users[it->second]             = std::move(u); // same ref: messages keep pointing at it
         _users[it->second].placeholder = false;
+        _users[it->second].vip         = vip;
         _touchedUsers.push_back(it->second);
         return it->second;
     }
@@ -220,10 +235,31 @@ void Store::usersChanged() {
     emit({ChangeKind::Users});
 }
 
+void Store::usersTouched() {
+    emit({ChangeKind::Users});
+}
+
 void Store::usersChanged(UserRef u) {
     if (u < _users.size())
         _touchedUsers.push_back(u);
     emit({ChangeKind::Users});
+}
+
+bool Store::clearEndedStatuses(int64_t nowSecs) {
+    bool any = false;
+    for (size_t i = 0; i < _users.size(); ++i) {
+        User &u = _users[i];
+        if (u.statusExpiry == 0 || u.statusExpiry > nowSecs)
+            continue;
+        u.statusEmoji.clear();
+        u.statusText.clear();
+        u.statusExpiry = 0;
+        _touchedUsers.push_back(UserRef(i));
+        any = true;
+    }
+    if (any)
+        emit({ChangeKind::Users});
+    return any;
 }
 
 namespace {
@@ -275,10 +311,12 @@ void Store::noteUserRevisions() {
             char(u.placeholder),
             char(u.unavailable),
             char(u.deleted),
-            char(u.stranger)
+            char(u.stranger),
+            char(u.vip)
         };
         h = mixHash(h, std::string_view(flags, sizeof flags));
         h = mixHash(h, std::string_view(reinterpret_cast<const char *>(&u.tzOffset), 4));
+        h = mixHash(h, std::string_view(reinterpret_cast<const char *>(&u.statusExpiry), 8));
         h |= 1; // never 0: a new slot always differs
         if (h != _profileHash[i]) {
             _profileHash[i] = h;
@@ -333,35 +371,43 @@ namespace {
 
 // Every Conversation field but the loaded messages and threads. A field added
 // to Conversation belongs here too, or changing only it emits no Meta.
+auto metaOf(const Conversation &c) {
+    return std::tie(
+        c.id,
+        c.name,
+        c.topic,
+        c.kind,
+        c.dmUser,
+        c.members,
+        c.memberCount,
+        c.unread,
+        c.mentions,
+        c.lastRead,
+        c.latest,
+        c.starred,
+        c.muted,
+        c.member,
+        c.extShared,
+        c.notify,
+        c.canvasTitle,
+        c.canvasId,
+        c.localName,
+        c.featuredWorkflows,
+        c.readOnly,
+        c.huddleActive,
+        c.huddleLink,
+        c.huddleParticipants,
+        c.hasMoreBefore
+    );
+}
+
 bool sameMeta(const Conversation &a, const Conversation &b) {
-    const auto meta = [](const Conversation &c) {
-        return std::tie(
-            c.id,
-            c.name,
-            c.topic,
-            c.kind,
-            c.dmUser,
-            c.members,
-            c.memberCount,
-            c.unread,
-            c.mentions,
-            c.lastRead,
-            c.latest,
-            c.starred,
-            c.muted,
-            c.member,
-            c.notify,
-            c.canvasTitle,
-            c.canvasId,
-            c.localName,
-            c.readOnly,
-            c.huddleActive,
-            c.huddleLink,
-            c.huddleParticipants,
-            c.hasMoreBefore
-        );
-    };
-    return meta(a) == meta(b);
+    return metaOf(a) == metaOf(b);
+}
+
+// …a copy of them, to tell an edit's changes by.
+auto metaCopy(const Conversation &c) {
+    return std::apply([](const auto &...f) { return std::make_tuple(f...); }, metaOf(c));
 }
 
 } // namespace
@@ -464,11 +510,15 @@ std::string Store::displayName(ConvRef ref) const {
     }
 }
 
-void Store::updateConversation(ConvRef c, const std::function<void(Conversation &)> &fn) {
+void Store::updateConversation(ConvRef c, prim::FnRef<void(Conversation &)> fn) {
     if (c >= _convs.size())
         return;
+    // An edit that changed nothing (the same flag again, a page that says
+    // what the last one did) is no news: every Meta costs the sidebar a pass.
+    const auto before = metaCopy(_convs[c]);
     fn(_convs[c]);
-    emit({ChangeKind::Meta, c});
+    if (metaOf(_convs[c]) != before)
+        emit({ChangeKind::Meta, c});
 }
 
 Thread *Store::findThread(Conversation &c, Ts root) {
@@ -520,9 +570,12 @@ Message *Store::findMessage(ConvRef ref, Ts ts) {
     Conversation &c = _convs[ref];
     if (auto it = lowerByTs(c.messages, ts); it != c.messages.end() && it->ts == ts)
         return &*it;
-    for (auto &t : c.threads)
+    for (auto &t : c.threads) {
         if (auto it = lowerByTs(t.replies, ts); it != t.replies.end() && it->ts == ts)
             return &*it;
+        if (t.root == ts && t.detachedRoot)
+            return t.detachedRoot.get();
+    }
     return nullptr;
 }
 
@@ -604,8 +657,13 @@ void Store::addPage(ConvRef ref, std::vector<Message> page) {
         list.insert(
             list.end(), std::make_move_iterator(after.begin()), std::make_move_iterator(after.end())
         );
-    if (!thread && !list.empty())
+    if (!thread && !list.empty()) {
         c.latest = std::max(c.latest, list.back().ts);
+        // Older history reached a detached root: the list's copy is the one.
+        for (Thread &t : c.threads)
+            if (t.detachedRoot && indexOf(ref, t.root) != SIZE_MAX)
+                t.detachedRoot.reset();
+    }
 
     for (Ts ts : updated)
         emit({ChangeKind::Update, ref, thread, ts});
@@ -636,7 +694,13 @@ void Store::addMessage(ConvRef ref, Message m) {
         });
     const bool typingChanged = typers.size() != typersBefore;
 
-    if (Message *existing = findMessage(ref, ts)) {
+    Message *existing = findMessage(ref, ts);
+    // The channel's copy of a reply sent to both is not the reply itself.
+    if (thread && existing && existing->extra && existing->extra->broadcastRoot) {
+        const size_t i = indexOf(ref, ts, thread);
+        existing       = i == SIZE_MAX ? nullptr : &(*listFor(c, thread, false))[i];
+    }
+    if (existing) {
         // A push for something we have (our own send echoed back): replace.
         *existing = std::move(m);
         emit({ChangeKind::Update, ref, thread, ts});
@@ -645,6 +709,16 @@ void Store::addMessage(ConvRef ref, Message m) {
         return;
     }
 
+    // At the end of its list (the usual): one appended; else inserted at ts.
+    const auto added = [&](Ts list, bool atEnd) {
+        emit(
+            {atEnd ? ChangeKind::Append : ChangeKind::Insert,
+             ref,
+             list,
+             atEnd ? 0 : ts,
+             atEnd ? 1u : 0u}
+        );
+    };
     if (thread) {
         Message   *root  = findMessage(ref, thread);
         auto      &list  = *listFor(c, thread, true);
@@ -658,13 +732,7 @@ void Store::addMessage(ConvRef ref, Message m) {
                     root->replyUsers.end())
                 root->replyUsers.push_back(author);
         }
-        emit(
-            {atEnd ? ChangeKind::Append : ChangeKind::Insert,
-             ref,
-             thread,
-             atEnd ? 0 : ts,
-             atEnd ? 1u : 0u}
-        );
+        added(thread, atEnd);
         if (root)
             emit({ChangeKind::Update, ref, 0, thread});
     } else {
@@ -680,35 +748,93 @@ void Store::addMessage(ConvRef ref, Message m) {
             if (mention)
                 ++c.mentions;
         }
-        emit(
-            {atEnd ? ChangeKind::Append : ChangeKind::Insert,
-             ref,
-             0,
-             atEnd ? 0 : ts,
-             atEnd ? 1u : 0u}
-        );
+        added(0, atEnd);
         emit({ChangeKind::Meta, ref});
     }
     if (typingChanged)
         emit({ChangeKind::Typing, ref, thread});
 }
 
-bool Store::updateMessage(ConvRef ref, Ts ts, const std::function<void(Message &)> &fn) {
+void Store::addOne(ConvRef ref, Message m) {
+    std::vector<Message> page;
+    page.push_back(std::move(m));
+    addPage(ref, std::move(page));
+}
+
+void Store::addBroadcast(ConvRef ref, Message m) {
+    if (ref >= _convs.size())
+        return;
+    m.extras().subtype          = "thread_broadcast"; // as the server marks it
+    Message copy                = m.clone();
+    copy.extras().broadcastRoot = std::exchange(copy.threadTs, 0);
+    addMessage(ref, std::move(m));
+    addOne(ref, std::move(copy)); // mine: nothing to count as unread
+    emit({ChangeKind::Meta, ref});
+}
+
+void Store::setThreadRoot(ConvRef ref, Message root) {
+    if (ref >= _convs.size() || !root.ts)
+        return;
+    const Ts ts   = root.ts;
+    root.threadTs = ts;
+    if (indexOf(ref, ts) != SIZE_MAX) {
+        updateMessage(ref, ts, [&](Message &r) {
+            r.replyCount  = root.replyCount;
+            r.latestReply = root.latestReply;
+            r.replyUsers  = std::move(root.replyUsers);
+            r.threadTs    = ts;
+        });
+        return;
+    }
+    Conversation &c = _convs[ref];
+    listFor(c, ts, true);
+    Thread *t = findThread(c, ts);
+    if (t->detachedRoot) {
+        root.saved = t->detachedRoot->saved; // app-side state the server doesn't send
+        if (*t->detachedRoot == root)
+            return;
+        *t->detachedRoot = std::move(root);
+    } else {
+        root.saved      = findSaved(ref, ts) != nullptr;
+        t->detachedRoot = std::make_unique<Message>(std::move(root));
+    }
+    emit({ChangeKind::Update, ref, 0, ts});
+}
+
+bool Store::updateMessage(ConvRef ref, Ts ts, prim::FnRef<void(Message &)> fn) {
     Message *m = findMessage(ref, ts);
     if (!m)
         return false;
     fn(*m);
-    emit({ChangeKind::Update, ref, m->isReply() ? m->threadTs : 0, ts});
+    const Ts thread = m->isReply() ? m->threadTs : 0;
+    syncReply(ref, *m);
+    emit({ChangeKind::Update, ref, thread, ts});
     return true;
 }
 
-bool Store::removeMessage(ConvRef ref, Ts ts) {
+void Store::syncReply(ConvRef ref, const Message &m) {
+    const Ts root = m.extra ? m.extra->broadcastRoot : 0;
+    if (!root || indexOf(ref, m.ts, root) == SIZE_MAX)
+        return;
+    Message reply  = m.clone();
+    reply.threadTs = std::exchange(reply.extra->broadcastRoot, 0);
+    addOne(ref, std::move(reply));
+}
+
+bool Store::removeMessage(ConvRef ref, Ts ts, bool fromThread) {
     Message *m = findMessage(ref, ts);
     if (!m)
         return false;
     Conversation &c      = _convs[ref];
     const Ts      thread = m->isReply() ? m->threadTs : 0;
+    const Ts      root   = m->extra ? m->extra->broadcastRoot : 0;
     auto         &list   = *listFor(c, thread, false);
+    if (!thread && indexOf(ref, ts) == SIZE_MAX) {
+        // A detached root (setThreadRoot): it goes with its replies.
+        std::erase_if(c.threads, [&](const Thread &t) { return t.root == ts; });
+        emit({ChangeKind::Remove, ref, 0, ts});
+        return true;
+    }
     list.erase(lowerByTs(list, ts));
     if (thread) {
         if (Message *root = findMessage(ref, thread)) {
@@ -727,29 +853,141 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
     emit({ChangeKind::Remove, ref, thread, ts});
     if (!thread)
         emit({ChangeKind::Meta, ref});
+    // Also sent to the channel, and that was the channel's copy: the thread's.
+    if (fromThread && root && indexOf(ref, ts, root) != SIZE_MAX)
+        removeMessage(ref, ts);
+    return true;
+}
+
+size_t Store::trimHistory(ConvRef ref, size_t keep, Ts quietBefore, std::vector<Ts> *dropped) {
+    if (ref >= _convs.size())
+        return 0;
+    Conversation &c = _convs[ref];
+    for (const Message &m : c.messages)
+        if (m.pending)
+            return 0;
+    for (const Thread &t : c.threads)
+        for (const Message &m : t.replies)
+            if (m.pending)
+                return 0;
+    // The newest `keep`, and every unread one (what the counts are read from).
+    const auto firstUnread = std::upper_bound(
+        c.messages.begin(), c.messages.end(), c.lastRead, [](Ts t, const Message &m) {
+            return t < m.ts;
+        }
+    );
+    const size_t cut = std::min(
+        c.messages.size() > keep ? c.messages.size() - keep : 0,
+        size_t(firstUnread - c.messages.begin())
+    );
+    const Ts oldestKept =
+        cut < c.messages.size() ? c.messages[cut].ts : std::numeric_limits<Ts>::max();
+    // Threads of older roots go once quiet; a moving one stays.
+    size_t     gone  = 0;
+    const auto quiet = [&](const Thread &t) {
+        const Ts newest = t.replies.empty() ? t.root : t.replies.back().ts;
+        return t.root < oldestKept && newest < quietBefore;
+    };
+    std::erase_if(c.threads, [&](Thread &t) {
+        if (!quiet(t))
+            return false;
+        gone += t.replies.size() + (t.detachedRoot ? 1 : 0);
+        if (dropped) {
+            for (const Message &m : t.replies)
+                dropped->push_back(m.ts);
+            if (t.detachedRoot)
+                dropped->push_back(t.detachedRoot->ts);
+        }
+        return true;
+    });
+    for (size_t i = 0; i < cut; ++i) {
+        Message &m = c.messages[i];
+        Thread  *t = findThread(c, m.ts);
+        if (!t) {
+            ++gone;
+            if (dropped)
+                dropped->push_back(m.ts);
+            continue;
+        }
+        // A root whose thread stays: kept beside the replies (unless they
+        // hold it), as when the thread was opened from older history
+        // (setThreadRoot). Not gone.
+        const bool inReplies =
+            std::any_of(t->replies.begin(), t->replies.end(), [&](const Message &r) {
+                return r.ts == m.ts;
+            });
+        if (!inReplies && !t->detachedRoot)
+            t->detachedRoot = std::make_unique<Message>(std::move(m));
+    }
+    if (!gone && !cut)
+        return 0;
+    if (cut) {
+        c.messages.erase(c.messages.begin(), c.messages.begin() + ptrdiff_t(cut));
+        c.messages.shrink_to_fit();
+        c.hasMoreBefore = true;
+    }
+    emit({ChangeKind::Reset, ref});
+    emit({ChangeKind::Meta, ref});
+    return gone;
+}
+
+bool Store::watched(ConvRef ref) const {
+    for (const std::vector<Slot> *list : {&_observers, &_joining})
+        for (const Slot &s : *list)
+            if (s.id && s.conv == ref)
+                return true;
+    return false;
+}
+
+size_t Store::trimIdleHistory(Ts quietBefore, std::vector<std::pair<ConvRef, Ts>> *dropped) {
+    size_t          gone = 0;
+    std::vector<Ts> ts;
+    for (ConvRef ref = 0; ref < _convs.size(); ++ref) {
+        const Conversation &c = _convs[ref];
+        if ((c.messages.size() <= kTrimOver && c.threads.empty()) || watched(ref))
+            continue;
+        ts.clear();
+        // Under kTrimOver only quiet old threads go (keep = all loaded).
+        gone += trimHistory(
+            ref,
+            c.messages.size() > kTrimOver ? kTrimKeep : c.messages.size(),
+            quietBefore,
+            dropped ? &ts : nullptr
+        );
+        if (dropped)
+            for (Ts t : ts)
+                dropped->push_back({ref, t});
+    }
+    return gone;
+}
+
+bool setReaction(std::vector<Reaction> &reactions, std::string_view name, UserRef u, bool on) {
+    auto it = std::find_if(reactions.begin(), reactions.end(), [&](const Reaction &r) {
+        return r.name == name;
+    });
+    if (on) {
+        if (it == reactions.end()) {
+            reactions.push_back(Reaction{std::string(name), 1, {u}});
+            return true;
+        }
+        if (std::find(it->users.begin(), it->users.end(), u) != it->users.end())
+            return false;
+        it->users.push_back(u);
+        ++it->count;
+        return true;
+    }
+    if (it == reactions.end() || !std::erase(it->users, u))
+        return false;
+    if (it->count)
+        --it->count;
+    if (it->count == 0)
+        reactions.erase(it);
     return true;
 }
 
 bool Store::setReaction(ConvRef ref, Ts ts, std::string_view name, UserRef u, bool on) {
     return updateMessage(ref, ts, [&](Message &m) {
-        auto it = std::find_if(m.reactions.begin(), m.reactions.end(), [&](const Reaction &r) {
-            return r.name == name;
-        });
-        if (on) {
-            if (it == m.reactions.end()) {
-                m.reactions.push_back(Reaction{std::string(name), 1, {u}});
-            } else if (std::find(it->users.begin(), it->users.end(), u) == it->users.end()) {
-                it->users.push_back(u);
-                ++it->count;
-            }
-        } else if (it != m.reactions.end()) {
-            const auto before = it->users.size();
-            std::erase(it->users, u);
-            if (it->users.size() != before && it->count)
-                --it->count;
-            if (it->count == 0)
-                m.reactions.erase(it);
-        }
+        model::setReaction(m.reactions, name, u, on);
     });
 }
 
@@ -783,11 +1021,19 @@ void Store::recountUnread(Conversation &c) {
 void Store::markRead(ConvRef ref, Ts ts) {
     if (ref >= _convs.size())
         return;
-    Conversation &c = _convs[ref];
+    Conversation  &c      = _convs[ref];
+    const Ts       last   = c.lastRead;
+    const uint32_t unread = c.unread, mentions = c.mentions;
     if (ts > c.lastRead)
         c.lastRead = ts;
     recountUnread(c);
-    emit({ChangeKind::Meta, ref});
+    if (c.lastRead != last || c.unread != unread || c.mentions != mentions)
+        emit({ChangeKind::Meta, ref});
+}
+
+void Store::threadRead(ConvRef ref, Ts root, Ts ts) {
+    if (ref < _convs.size() && root && ts)
+        emit({ChangeKind::ThreadRead, ref, root, ts});
 }
 
 void Store::markUnread(ConvRef ref, Ts ts) {
@@ -800,13 +1046,16 @@ void Store::markUnread(ConvRef ref, Ts ts) {
 }
 
 namespace {
-std::vector<Store::Mark>::iterator findMark(std::vector<Store::Mark> &v, ConvRef c, Ts ts) {
-    return std::find_if(v.begin(), v.end(), [&](const Store::Mark &m) {
+// The entry for a message (a mark, a saved item), const or not.
+template <class V>
+auto findMark(V &v, ConvRef c, Ts ts) {
+    return std::find_if(v.begin(), v.end(), [&](const auto &m) {
         return m.conv == c && m.ts == ts;
     });
 }
 
-std::vector<Store::Draft>::iterator findDraft(std::vector<Store::Draft> &v, ConvRef c, Ts thread) {
+template <class V>
+auto findDraft(V &v, ConvRef c, Ts thread) {
     return std::find_if(v.begin(), v.end(), [&](const Store::Draft &d) {
         return d.conv == c && d.thread == thread;
     });
@@ -814,8 +1063,7 @@ std::vector<Store::Draft>::iterator findDraft(std::vector<Store::Draft> &v, Conv
 } // namespace
 
 bool Store::threadMuted(ConvRef c, Ts root) const {
-    auto &v = const_cast<std::vector<Mark> &>(_mutedThreads);
-    return findMark(v, c, root) != v.end();
+    return findMark(_mutedThreads, c, root) != _mutedThreads.end();
 }
 
 void Store::setThreadMuted(ConvRef c, Ts root, bool on) {
@@ -830,10 +1078,48 @@ void Store::setThreadMuted(ConvRef c, Ts root, bool on) {
     emit({ChangeKind::Meta, c}); // app-local state: the workspace cache keeps it
 }
 
+bool Store::threadHidden(ConvRef c, Ts root) const {
+    const auto it = findMark(_hiddenThreads, c, root);
+    if (it == _hiddenThreads.end())
+        return false;
+    const Message *m = findMessage(c, root);
+    return !m || m->latestReply <= it->value;
+}
+
+void Store::setThreadHidden(ConvRef c, Ts root, bool on, Ts upTo) {
+    auto it = findMark(_hiddenThreads, c, root);
+    if (on) {
+        const Message *m     = findMessage(c, root);
+        const Ts       until = upTo >= 0 ? upTo : m ? m->latestReply : 0;
+        if (it == _hiddenThreads.end()) {
+            if (_hiddenThreads.size() >= kMaxHiddenThreads)
+                _hiddenThreads.erase(_hiddenThreads.begin());
+            _hiddenThreads.push_back({c, root, until});
+        } else if (it->value != until) {
+            it->value = until; // hidden again after a reply brought it back
+        } else {
+            return;
+        }
+    } else if (it != _hiddenThreads.end()) {
+        _hiddenThreads.erase(it);
+    } else {
+        return;
+    }
+    ++_localRev;
+    emit({ChangeKind::Meta, c}); // app-local state: the workspace cache keeps it
+}
+
+std::vector<Ts> Store::hiddenThreads(ConvRef c) const {
+    std::vector<Ts> roots;
+    for (const Mark &k : _hiddenThreads)
+        if (k.conv == c && threadHidden(c, k.ts))
+            roots.push_back(k.ts);
+    return roots;
+}
+
 const Store::Draft *Store::draft(ConvRef c, Ts thread) const {
-    auto &v  = const_cast<std::vector<Draft> &>(_drafts);
-    auto  it = findDraft(v, c, thread);
-    return it == v.end() ? nullptr : &*it;
+    const auto it = findDraft(_drafts, c, thread);
+    return it == _drafts.end() ? nullptr : &*it;
 }
 
 void Store::setDraft(ConvRef c, Ts thread, std::string html, std::vector<std::string> files) {
@@ -883,20 +1169,26 @@ void Store::setAiTranscript(const std::string &fileId, std::string text, std::st
 }
 
 int64_t Store::reminderAt(ConvRef c, Ts ts) const {
-    auto &v  = const_cast<std::vector<Mark> &>(_reminders);
-    auto  it = findMark(v, c, ts);
-    return it == v.end() ? 0 : it->value;
+    const auto it = findMark(_reminders, c, ts);
+    return it == _reminders.end() ? 0 : it->value;
 }
 
 void Store::setReminderAt(ConvRef c, Ts ts, int64_t due) {
-    auto it = findMark(_reminders, c, ts);
-    if (it != _reminders.end() ? it->value != due : due > 0)
-        ++_localRev; // the workspace cache saves it
+    putReminder(c, ts, due);
+    emit({ChangeKind::Update, c, 0, ts});
+}
+
+bool Store::putReminder(ConvRef c, Ts ts, int64_t due) {
+    auto       it      = findMark(_reminders, c, ts);
+    const bool changed = it != _reminders.end() ? it->value != due : due > 0;
+    if (!changed)
+        return false;
+    ++_localRev; // the workspace cache saves it
     if (it != _reminders.end())
         _reminders.erase(it);
     if (due > 0)
         _reminders.push_back({c, ts, due});
-    emit({ChangeKind::Update, c, 0, ts});
+    return true;
 }
 
 namespace {
@@ -929,69 +1221,93 @@ void Store::sortSaved() {
 }
 
 const Store::SavedItem *Store::findSaved(ConvRef c, Ts ts) const {
-    for (const SavedItem &s : _saved)
-        if (s.conv == c && s.ts == ts)
-            return &s;
-    return nullptr;
+    const auto it = findMark(_saved, c, ts);
+    return it == _saved.end() ? nullptr : &*it;
 }
 
 void Store::setSavedItem(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt) {
-    auto it = std::find_if(_saved.begin(), _saved.end(), [&](const SavedItem &s) {
-        return s.conv == c && s.ts == ts;
-    });
+    if (putSavedItem(c, ts, on, due, savedAt) || on)
+        emit({ChangeKind::Update, c, 0, ts});
+}
+
+bool Store::putSavedItem(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt) {
+    auto it = findMark(_saved, c, ts);
     if (!on) {
         if (it == _saved.end())
-            return;
+            return false;
         _saved.erase(it);
-    } else {
-        if (it == _saved.end()) {
-            SavedItem s;
-            s.conv = c;
-            s.ts   = ts;
-            it     = _saved.insert(_saved.end(), std::move(s));
-        }
-        if (it->due != due)
-            it->fired = false; // rescheduled: it goes off again
-        it->due = due;
-        if (savedAt > 0)
-            it->savedAt = savedAt;
-        else if (it->savedAt <= 0)
-            it->savedAt = base::nowSecs();
-        if (!it->previewed)
-            if (const Message *m = findMessage(c, ts))
-                takePreview(*it, *m);
-        sortSaved();
+        return true;
     }
-    emit({ChangeKind::Update, c, 0, ts});
+    bool changed = it == _saved.end();
+    if (changed) {
+        SavedItem s;
+        s.conv = c;
+        s.ts   = ts;
+        it     = _saved.insert(_saved.end(), std::move(s));
+    }
+    if (it->due != due) {
+        it->due   = due;
+        it->fired = false; // rescheduled: it goes off again
+        changed   = true;
+    }
+    const int64_t at = savedAt > 0 ? savedAt : it->savedAt > 0 ? it->savedAt : base::nowSecs();
+    changed          = changed || it->savedAt != at;
+    it->savedAt      = at;
+    if (!it->previewed)
+        if (const Message *m = findMessage(c, ts)) {
+            takePreview(*it, *m);
+            changed = true;
+        }
+    if (changed)
+        sortSaved();
+    return changed;
+}
+
+void Store::setSaved(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt) {
+    if (!on)
+        due = 0;
+    bool flagged = false;
+    Ts   thread  = 0;
+    if (Message *m = findMessage(c, ts)) {
+        thread   = m->isReply() ? m->threadTs : 0;
+        flagged  = m->saved != on;
+        m->saved = on;
+    }
+    const bool reminded = putReminder(c, ts, due);
+    const bool listed   = putSavedItem(c, ts, on, due, savedAt);
+    // The message's own Update (in its thread's list) also tells the Saved
+    // page; a reply's needs one of the conversation's too.
+    if (flagged) {
+        syncReply(c, *findMessage(c, ts));
+        emit({ChangeKind::Update, c, thread, ts});
+    }
+    if ((reminded || listed) && !(flagged && thread == 0))
+        emit({ChangeKind::Update, c, 0, ts});
 }
 
 void Store::setSavedPreview(ConvRef c, Ts ts, const Message *m) {
-    for (SavedItem &s : _saved)
-        if (s.conv == c && s.ts == ts) {
-            if (m)
-                takePreview(s, *m);
-            else
-                s.previewed = true; // gone: "No preview available"
-            emit({ChangeKind::Update, c, 0, ts});
-            return;
-        }
+    const auto it = findMark(_saved, c, ts);
+    if (it == _saved.end())
+        return;
+    if (m)
+        takePreview(*it, *m);
+    else
+        it->previewed = true; // gone: "No preview available"
+    emit({ChangeKind::Update, c, 0, ts});
 }
 
 void Store::setReminderFired(ConvRef c, Ts ts, bool fired) {
-    for (SavedItem &s : _saved)
-        if (s.conv == c && s.ts == ts && s.fired != fired) {
-            s.fired = fired;
-            emit({ChangeKind::Update, c, 0, ts});
-            return;
-        }
+    const auto it = findMark(_saved, c, ts);
+    if (it == _saved.end() || it->fired == fired)
+        return;
+    it->fired = fired;
+    emit({ChangeKind::Update, c, 0, ts});
 }
 
 void Store::setScheduled(std::vector<ScheduledItem> items) {
-    std::stable_sort(
-        items.begin(), items.end(), [](const ScheduledItem &a, const ScheduledItem &b) {
-            return a.at < b.at;
-        }
-    );
+    prim::sort(items.begin(), items.end(), [](const ScheduledItem &a, const ScheduledItem &b) {
+        return a.at < b.at;
+    });
     const auto same = [](const ScheduledItem &a, const ScheduledItem &b) {
         return a.id == b.id && a.version == b.version && a.conv == b.conv && a.thread == b.thread &&
                a.threadKnown == b.threadKnown && a.at == b.at && a.text == b.text;
@@ -1026,10 +1342,11 @@ const Store::Section *Store::findSection(std::string_view id) const {
     return nullptr;
 }
 
-void Store::setSections(std::vector<Section> sections) {
-    if (sections == _sections)
+void Store::setSections(std::vector<Section> sections, bool complete) {
+    if (sections == _sections && (!complete || _sectionsComplete))
         return;
     _sections = std::move(sections);
+    _sectionsComplete |= complete;
     ++_sectionsRev;
     emit({ChangeKind::Meta});
 }
@@ -1125,6 +1442,10 @@ void Store::announceReply(ConvRef c, const Message &m) {
     _arrived = was;
 }
 
+void Store::capabilitiesChanged() {
+    emit({ChangeKind::Roster});
+}
+
 void Store::setUnreadThreads(int n) {
     n = std::max(n, 0);
     if (n == _unreadThreads)
@@ -1133,6 +1454,16 @@ void Store::setUnreadThreads(int n) {
     emit({ChangeKind::Meta, kNoConv});
 }
 
+#ifdef MSGA_MULTIBACKEND
+void Store::setUnreadThreadMentions(int n) {
+    n = std::max(n, 0);
+    if (n == _unreadThreadMentions)
+        return;
+    _unreadThreadMentions = n;
+    emit({ChangeKind::Meta, kNoConv});
+}
+#endif
+
 void Store::setUnreadActivity(int n) {
     n = std::max(n, 0);
     if (n == _unreadActivity)
@@ -1140,6 +1471,15 @@ void Store::setUnreadActivity(int n) {
     _unreadActivity = n;
     emit({ChangeKind::Meta, kNoConv});
 }
+
+#ifdef MSGA_MULTIBACKEND
+void Store::setDirectElsewhere(bool on) {
+    if (on == _directElsewhere)
+        return;
+    _directElsewhere = on;
+    emit({ChangeKind::Meta, kNoConv});
+}
+#endif
 
 std::string Store::workspaceLink() const {
     if (!workspaceUrl.empty())
@@ -1159,6 +1499,101 @@ std::string Store::permalink(ConvRef c, Ts ts, Ts thread) const {
     if (thread && thread != ts)
         out += "?thread_ts=" + formatTs(thread) + "&cid=" + conversation(c).id;
     return out;
+}
+
+namespace {
+
+// A keyword's edges: not inside a longer word (letters, digits, '_', and
+// any non-ASCII byte: a word in another script isn't cut up).
+bool wordByte(char c) {
+    const auto u = static_cast<unsigned char>(c);
+    return std::isalnum(u) || c == '_' || u >= 0x80;
+}
+
+bool sameAscii(std::string_view a, std::string_view b, bool anyCase) {
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (anyCase ? std::tolower(static_cast<unsigned char>(a[i])) !=
+                          std::tolower(static_cast<unsigned char>(b[i]))
+                    : a[i] != b[i])
+            return false;
+    return true;
+}
+
+} // namespace
+
+void Store::setMentionKeywords(
+    std::vector<std::string> anyCase, std::vector<std::string> exactCase
+) {
+    const auto clean = [](std::vector<std::string> &v) {
+        for (std::string &w : v)
+            w = std::string(str::trim(w));
+        std::erase_if(v, [](const std::string &w) { return w.empty(); });
+        prim::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
+    clean(anyCase);
+    clean(exactCase);
+    if (anyCase == _keysAnyCase && exactCase == _keysExact)
+        return;
+    _keysAnyCase = std::move(anyCase);
+    _keysExact   = std::move(exactCase);
+    // Any message's text may highlight differently: every row is drawn again.
+    ++_textRev;
+    textUnlisted();
+    usersTouched();
+}
+
+void Store::mentionKeywordSpans(
+    std::string_view text, std::vector<std::pair<size_t, size_t>> &out
+) const {
+    if (!hasMentionKeywords())
+        return;
+    const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    for (size_t i = 0; i < text.size(); ++i) {
+        // Not inside links or code, as the services leave them out: a
+        // <…> entity or link, a `code` span or ``` block, a bare URL
+        // ("https://bed.wtf/…" mentions nobody).
+        if (text[i] == '<') {
+            if (const size_t close = text.find('>', i); close != std::string_view::npos) {
+                i = close;
+                continue;
+            }
+        } else if (text[i] == '`') {
+            size_t n = 0;
+            while (i + n < text.size() && text[i + n] == '`')
+                ++n;
+            const size_t w     = std::min<size_t>(n, 3);
+            const size_t close = text.find(std::string_view("```").substr(0, w), i + n);
+
+            // Unclosed: literal backticks, the text after them still counts.
+            i = close == std::string_view::npos ? i + n - 1 : close + w - 1;
+            continue;
+        } else if (i == 0 || space(text[i - 1])) {
+            size_t end = i;
+            while (end < text.size() && !space(text[end]))
+                ++end;
+            const std::string_view word = text.substr(i, end - i);
+            if (word.find("://") != std::string_view::npos || word.starts_with("www.")) {
+                i = end;
+                continue;
+            }
+        }
+        if (i > 0 && wordByte(text[i - 1]))
+            continue; // only at a word's start
+        size_t len = 0;
+        for (const auto *list : {&_keysAnyCase, &_keysExact})
+            for (const std::string &k : *list)
+                if (k.size() > len && i + k.size() <= text.size() &&
+                    sameAscii(text.substr(i, k.size()), k, list == &_keysAnyCase) &&
+                    (i + k.size() == text.size() || !wordByte(text[i + k.size()])))
+                    len = k.size(); // the longest one there
+        if (len) {
+            out.push_back({i, i + len});
+            i += len - 1;
+        }
+    }
 }
 
 bool Store::mentionsMe(std::string_view text) const {
@@ -1184,9 +1619,13 @@ bool Store::mentionsMe(std::string_view text) const {
                 return true;
         }
     }
-    return text.find("<!here") != std::string_view::npos ||
-           text.find("<!channel") != std::string_view::npos ||
-           text.find("<!everyone") != std::string_view::npos;
+    if (text.find("<!here") != std::string_view::npos ||
+        text.find("<!channel") != std::string_view::npos ||
+        text.find("<!everyone") != std::string_view::npos)
+        return true;
+    std::vector<std::pair<size_t, size_t>> spans;
+    mentionKeywordSpans(text, spans);
+    return !spans.empty();
 }
 
 void Store::setTyping(ConvRef ref, UserRef u, Ts thread, bool on, int64_t sinceMs) {
@@ -1211,6 +1650,54 @@ const std::vector<Typing> &Store::typing(ConvRef ref) const {
     return ref < _typing.size() ? _typing[ref] : kNoTyping;
 }
 
+void Store::setJobs(ConvRef ref, std::vector<BackgroundJob> jobs) {
+    if (ref >= _typing.size())
+        return;
+    // Those dismissed stay out; a dismissal is forgotten once its job is.
+    if (auto d = _jobsDismissed.find(ref); d != _jobsDismissed.end()) {
+        std::erase_if(d->second, [&](const std::string &id) {
+            return std::none_of(jobs.begin(), jobs.end(), [&](const BackgroundJob &j) {
+                return j.id == id;
+            });
+        });
+        std::erase_if(jobs, [&](const BackgroundJob &j) { return d->second.count(j.id) > 0; });
+        if (d->second.empty())
+            _jobsDismissed.erase(d);
+    }
+    auto it = _jobs.find(ref);
+    if (it == _jobs.end() ? jobs.empty() : it->second == jobs)
+        return;
+    if (jobs.empty())
+        _jobs.erase(it);
+    else
+        _jobs[ref] = std::move(jobs);
+    emit({ChangeKind::Jobs, ref});
+}
+
+const std::vector<BackgroundJob> &Store::jobs(ConvRef ref) const {
+    const auto it = _jobs.find(ref);
+    return it == _jobs.end() ? kNoJobs : it->second;
+}
+
+void Store::dismissJob(ConvRef ref, const std::string &id) {
+    auto it = _jobs.find(ref);
+    if (it == _jobs.end())
+        return;
+    const size_t before = it->second.size();
+    std::erase_if(it->second, [&](const BackgroundJob &j) { return j.id == id; });
+    if (it->second.size() == before)
+        return;
+    _jobsDismissed[ref].insert(id);
+    if (it->second.empty())
+        _jobs.erase(it);
+    emit({ChangeKind::Jobs, ref});
+}
+
+bool Store::jobDismissed(ConvRef ref, const std::string &id) const {
+    const auto it = _jobsDismissed.find(ref);
+    return it != _jobsDismissed.end() && it->second.count(id) > 0;
+}
+
 void Store::customEmojiChanged() {
     _emojiSorted = false;
     ++_emojiRev;
@@ -1229,8 +1716,8 @@ void Store::sortCustomEmoji() const {
         if (value.compare(0, 6, "alias:") != 0)
             _emojiImages.push_back({name, value});
     }
-    std::sort(_emojiNames.begin(), _emojiNames.end());
-    std::sort(_emojiImages.begin(), _emojiImages.end(), [](const auto &a, const auto &b) {
+    prim::sort(_emojiNames.begin(), _emojiNames.end());
+    prim::sort(_emojiImages.begin(), _emojiImages.end(), [](const auto &a, const auto &b) {
         return a.name < b.name;
     });
 }
@@ -1330,7 +1817,7 @@ void Store::unobserve(ObserverId id) {
         if (s.id == id) {
             if (_dispatching) {
                 // Can't erase under a running loop (or destroy the running
-                // std::function): mark it dead and compact afterwards.
+                // prim::Fn): mark it dead and compact afterwards.
                 s.id          = 0;
                 _needsCompact = true;
             } else {
@@ -1347,6 +1834,23 @@ void Store::emit(const Change &ch) {
         noteUserRevisions();
     if (global || ch.kind == ChangeKind::Meta)
         ++_metaRev;
+    switch (ch.kind) {
+    case ChangeKind::Append:
+    case ChangeKind::Prepend:
+    case ChangeKind::Insert:
+    case ChangeKind::Update:
+    case ChangeKind::Remove:
+    case ChangeKind::Reset:
+    case ChangeKind::Arrived:
+        if (ch.conv != kNoConv) {
+            if (_msgRev.size() <= ch.conv)
+                _msgRev.resize(size_t(ch.conv) + 1, 0);
+            _msgRev[ch.conv] = ++_msgRevClock;
+        }
+        break;
+    default:
+        break;
+    }
     ++_dispatching;
     for (auto &s : _observers) {
         if (s.id == 0)

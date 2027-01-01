@@ -10,9 +10,12 @@ add_library(msga_screens_shell STATIC
     composer.cpp
     composer_popups.cpp
     context_menus.cpp
+    context_menus_model.cpp
+    files_page.cpp
     fuzzy_match.cpp
     gif_search.cpp
     header.cpp
+    header_jobs.cpp
     huddle_banner.cpp
     nav_chrome.cpp
     nav_history.cpp
@@ -22,19 +25,26 @@ add_library(msga_screens_shell STATIC
     session_dialogs.cpp
     session_status_dialog.cpp
     shell_dialogs.cpp
+    shell_language.cpp
     signin_dialogs.cpp
     message_search.cpp
     quick_switcher.cpp
     shortcuts.cpp
     shell.cpp
     shell_agents.cpp
-    shell_mobile.cpp
+    shell_adaptive.cpp
     shell_links.cpp
     shell_notify.cpp
+    shell_notify_model.cpp
     shell_text.cpp
     sidebar.cpp
     sidebar_footer.cpp
+    sidebar_model.cpp
+    slack_deep_link.cpp
     teammate_page.cpp
+    teammate_page_model.cpp
+    workflow_form.cpp
+    pick_field.cpp
     overview_page.cpp
     saved_page.cpp
     scheduled_page.cpp
@@ -46,12 +56,15 @@ add_library(msga_screens_shell STATIC
     voice_strip.cpp
 )
 target_include_directories(msga_screens_shell PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+if(MSGA_MOBILE)
+    target_sources(msga_screens_shell PRIVATE shell_mobile.cpp)
+endif()
 if(MSGA_SELF_UPDATE)
     target_sources(msga_screens_shell PRIVATE update_bar.cpp)
 endif()
-# Linux: the logo the launcher entry names (desktop_entry.cpp), as the old
-# app's :/icon.png — gfx/icon_256.png as a byte array.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# Linux and the BSDs: the logo the launcher entry names (desktop_entry.cpp),
+# gfx/icon_256.png as a byte array.
+if(MSGA_FREEDESKTOP)
     get_filename_component(_png "${CMAKE_CURRENT_SOURCE_DIR}/../../../../gfx/icon_256.png" ABSOLUTE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_png}")
     file(READ "${_png}" _hex HEX)
@@ -64,6 +77,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(msga_screens_shell PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/msga_icon_png.cpp")
 endif()
 target_link_libraries(msga_screens_shell PUBLIC msga_screens_common msga_app_core msga_app_slack msga_app_claude msga_app_llm msga_app_spell msga_ui msga_screens_settings msga_flags)
+if(TARGET msga_app_mattermost)
+    target_link_libraries(msga_screens_shell PUBLIC msga_app_mattermost)
+endif()
 if(TARGET msga_screens_messages)
     target_link_libraries(msga_screens_shell PUBLIC msga_screens_messages)
     target_compile_definitions(msga_screens_shell PUBLIC MSGA_HAVE_MESSAGES=1)
@@ -85,7 +101,7 @@ target_compile_definitions(msga PRIVATE MSGA_VERSION=${MSGA_VERSION}) # the upda
 # Linux: msga's own std::terminate handler in place of libstdc++'s verbose one,
 # which links the C++ demangler into the binary just to print a type name
 # (app/crash/terminate_handler.cpp).
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSGA_PORT)
     target_sources(msga PRIVATE ../../crash/terminate_handler.cpp)
 endif()
 # Leak-hunting diagnostics (app/diag/mem_stats.h): SIGUSR1 prints the memory

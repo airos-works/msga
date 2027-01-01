@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "prim/fn.h"
 
 namespace screens {
 
@@ -44,8 +45,13 @@ std::string placeLabel(const Store &st, std::string_view convId) {
 // A message link's label: "Author in #channel", the author, the place, or
 // "message". The author is known only from a rich_text message_mention.
 std::string messageLinkLabel(const Store &st, const mrkdwn::MessageRef &ref) {
-    const std::string place = placeLabel(st, ref.conv);
-    model::UserRef    a =
+    // A channel this workspace doesn't have: as its service named it.
+    std::string place = placeLabel(st, ref.conv);
+#ifdef MSGA_MULTIBACKEND
+    if (place.empty())
+        place = ref.place;
+#endif
+    model::UserRef a =
         ref.author.empty() ? st.linkedAuthor(ref.conv, ref.ts) : st.findUser(ref.author);
     const std::string who =
         a != model::kNoUser && !st.user(a).placeholder ? std::string(st.user(a).label()) : "";
@@ -82,6 +88,32 @@ struct Builder {
         return s;
     }
 
+    // Plain text, with my mention keywords (Store::setMentionKeywords) on
+    // the own-mention tint, as the services mark them; code stays as written.
+    void
+    appendPlain(text::AttributedText &t, std::string_view text, const text::Style &s, bool code) {
+        const Store &store = ctx.store;
+        if (code || !store.hasMentionKeywords()) {
+            t.append(text, s);
+            return;
+        }
+        spans.clear();
+        store.mentionKeywordSpans(text, spans);
+        size_t at = 0;
+        for (const auto &[a, b] : spans) {
+            if (a > at)
+                t.append(text.substr(at, a - at), s);
+            text::Style k = s;
+            k.color       = ui::themed(ui::C::MentionText);
+            k.background  = ui::themed(ui::C::MentionSelfBg);
+            t.append(text.substr(a, b - a), k);
+            at = b;
+        }
+        if (at < text.size())
+            t.append(text.substr(at), s);
+    }
+    std::vector<std::pair<size_t, size_t>> spans; // appendPlain's
+
     uint32_t target(Kind k, const std::string &data) {
         targets.push_back({k, data});
         return uint32_t(targets.size());
@@ -110,7 +142,7 @@ struct Builder {
                 s.background = ui::themed(ui::C::CodeBg);
             }
             if (run.entity < 0) {
-                t.append(slice, s);
+                appendPlain(t, slice, s, run.style & mrkdwn::StyleCode);
                 continue;
             }
             const mrkdwn::Entity  &e     = r.entities[size_t(run.entity)];
@@ -176,7 +208,7 @@ struct Builder {
                 s.linkId = target(e.kind, e.data);
                 // One the roster doesn't list: its name is looked up once.
                 if (store.findConversation(e.data) == model::kNoConv && !store.channelName(e.data))
-                    ctx.backend.resolveChannel(e.data);
+                    ctx.backend().resolveChannel(e.data);
                 const std::string name = entityText(store, e);
                 t.append(name.empty() ? std::string(slice) : name, s);
                 break;
@@ -225,7 +257,8 @@ void appendEdited(text::AttributedText &t) {
 
 // ── RichLabel ───────────────────────────────────────────────────────────────
 
-RichLabel::RichLabel(Context &ctx, ui::View *waiter) : _ctx(ctx), _waiter(waiter ? waiter : this) {
+RichLabel::RichLabel(Context &ctx, ui::View *waiter, MessageMenuTarget message)
+    : _ctx(ctx), _waiter(waiter ? waiter : this), _message(message) {
     onLink = [this](uint32_t id) { activate(id); };
 }
 
@@ -242,9 +275,11 @@ void RichLabel::windowChanged() {
 
 uint8_t RichLabel::cursorAt(ui::PointF local) const {
     // Code copies on a click: the hand over it.
-    if (!linkAt(local) && !codeAt(mapToWindow(local)).empty())
+    const bool link = linkAt(local) != 0;
+    uint32_t   from = 0, to = 0;
+    if (!link && codeRangeAt(mapToWindow(local), &from, &to) && to > from)
         return uint8_t(plat::Cursor::Hand);
-    if (_selectable && !linkAt(local))
+    if (_selectable && !link)
         return uint8_t(plat::Cursor::IBeam);
     return ui::Label::cursorAt(local);
 }
@@ -268,12 +303,22 @@ void RichLabel::lineAt(ui::PointF local, uint32_t *from, uint32_t *to) const {
 }
 
 std::string RichLabel::codeAt(ui::PointF wp) const {
-    if (_codeBlock)
-        return windowRect().contains(wp) ? text() : std::string();
+    uint32_t from = 0, to = 0;
+    if (!codeRangeAt(wp, &from, &to))
+        return {};
+    return _codeBlock ? text() : richText()->text.substr(from, to - from);
+}
+
+bool RichLabel::codeRangeAt(ui::PointF wp, uint32_t *from, uint32_t *to) const {
+    if (_codeBlock) {
+        *from = 0;
+        *to   = uint32_t(text().size());
+        return windowRect().contains(wp);
+    }
     const text::Layout         *l = textLayout();
     const text::AttributedText *t = richText();
     if (!l || !t)
-        return {};
+        return false;
     // Inline code: each run of mono spans (a style change inside code
     // splits it), hit by its highlight boxes.
     const ui::PointF o = textOrigin();
@@ -284,15 +329,18 @@ std::string RichLabel::codeAt(ui::PointF wp) const {
             ++i;
             continue;
         }
-        const uint32_t from = t->spans[i].start;
+        const uint32_t start = t->spans[i].start;
         while (i + 1 < t->spans.size() && t->spans[i + 1].style.mono)
             ++i;
-        const uint32_t to = t->spans[i++].end;
-        for (const gfx::RectF &r : l->selectionRects(from, to))
-            if (r.contains(at))
-                return t->text.substr(from, to - from);
+        const uint32_t end = t->spans[i++].end;
+        for (const gfx::RectF &r : l->selectionRects(start, end))
+            if (r.contains(at)) {
+                *from = start;
+                *to   = end;
+                return true;
+            }
     }
-    return {};
+    return false;
 }
 
 void RichLabel::setContent(
@@ -365,7 +413,7 @@ bool RichLabel::onEvent(ui::Event &e) {
         // The link menu, for links only (mentions, channels: nothing), and
         // only from a right click (raw set) — no Menu key or long press.
         const Target *tg = e.raw ? targetAt(e.pos) : nullptr;
-        return tg && window() && showTargetMenu(_ctx, *tg, *window(), e.windowPos);
+        return tg && window() && showTargetMenu(_ctx, *tg, *window(), e.windowPos, _message);
     }
     default:
         return ui::Label::onEvent(e);
@@ -376,25 +424,21 @@ bool RichLabel::onEvent(ui::Event &e) {
 
 namespace {
 
-// A message link's permalink ("" for the app's own links, or a
-// conversation this workspace can't see).
-std::string messageLinkUrl(Context &ctx, const std::string &token) {
-    const mrkdwn::MessageRef ref = mrkdwn::refFromToken(token);
-    const model::ConvRef     c   = ctx.store().findConversation(ref.conv);
-    if (c == model::kNoConv || ref.host.empty())
-        return {};
-    return ctx.store().permalink(c, model::parseTs(ref.ts), model::parseTs(ref.threadTs));
+// Keep the original workspace in the link, including when the same channel
+// is in more than one workspace.
+std::string messageLinkUrl(const std::string &token) {
+    return mrkdwn::messagePermalink(mrkdwn::refFromToken(token));
 }
 
 } // namespace
 
 bool TargetHover::move(
-    Context                            &ctx,
-    const std::vector<LinkTarget>      &targets,
-    uint32_t                            id,
-    ui::PointF                          at,
-    ui::RectF                           card,
-    const std::function<std::string()> &shown
+    Context                       &ctx,
+    const std::vector<LinkTarget> &targets,
+    uint32_t                       id,
+    ui::PointF                     at,
+    ui::RectF                      card,
+    prim::FnRef<std::string()>     shown
 ) {
     _at                       = at;
     const bool           same = id && id == _link;
@@ -424,7 +468,7 @@ bool TargetHover::move(
     if (tg && tg->kind == Kind::Link)
         url = net::percentDecode(tg->data);
     else if (tg && tg->kind == Kind::MessageLink)
-        url = messageLinkUrl(ctx, tg->data);
+        url = messageLinkUrl(tg->data);
     _tip = url.empty() || url == shown() ? std::string() : url;
     return true;
 }
@@ -441,6 +485,10 @@ void activateTarget(
         const model::ConvRef     c      = ctx.store().findConversation(ref.conv);
         const model::Ts          thread = model::parseTs(ref.threadTs);
         if (!ref.host.empty()) {
+            if (ctx.openLink) {
+                openLink(ctx, mrkdwn::messagePermalink(ref), w, at);
+                break;
+            }
             // Only this workspace's conversations can be jumped to; a
             // link into another team (or one we can't see) is still a link.
             if (c == model::kNoConv) {
@@ -478,12 +526,20 @@ void activateTarget(
     }
 }
 
-bool showTargetMenu(Context &ctx, const LinkTarget &tg, ui::Window &w, ui::PointF windowPos) {
+bool showTargetMenu(
+    Context          &ctx,
+    const LinkTarget &tg,
+    ui::Window       &w,
+    ui::PointF        windowPos,
+    MessageMenuTarget message
+) {
     const std::string url = tg.kind == Kind::Link          ? tg.data
-                            : tg.kind == Kind::MessageLink ? messageLinkUrl(ctx, tg.data)
+                            : tg.kind == Kind::MessageLink ? messageLinkUrl(tg.data)
                                                            : std::string();
     if (url.empty())
         return false;
+    if (message.list && message.list->openMenu(message.ts, windowPos, url))
+        return true;
     showLinkMenu(ctx, w, windowPos, url);
     return true;
 }
@@ -501,6 +557,44 @@ void RichLabel::paint(gfx::Painter &p) {
         });
 }
 
+double paintEmoji(
+    Context &ctx, gfx::Painter &p, const std::string &path, ui::RectF dst, ui::View *waiter
+) {
+    const float           scale = waiter ? waiter->windowScale() : 1.f;
+    // Animated custom emoji (Settings → Animate emoji) all run on one clock,
+    // so every copy of one shows the same frame; the caller repaints when
+    // the soonest of them changes.
+    const bool            anim  = ctx.images.animateEmoji() && !ui::app()->reducedMotion();
+    const ImageCache::Ref r{path, int(std::lround(dst.w * scale)), int(std::lround(dst.h * scale))};
+    double                next = -1;
+    ImageCache::Bitmap    still;
+    const gfx::Bitmap    *bmp = nullptr;
+    ImageCache::Frames    frames;
+    if (anim && (frames = ctx.images.frames(r, waiter)) && frames->size() > 1) {
+        double total = 0;
+        for (const gfx::AnimFrame &f : *frames)
+            total += std::max(20, f.delayMs);
+        double t = std::fmod(ctx.app.nowMs(), total);
+        for (const gfx::AnimFrame &f : *frames) {
+            const double d = std::max(20, f.delayMs);
+            if (t < d) {
+                bmp  = &f.frame;
+                next = d - t;
+                break;
+            }
+            t -= d;
+        }
+    } else if (frames) {
+        bmp = &(*frames)[0].frame;
+    } else if (!anim) {
+        still = ctx.images.get(r, waiter);
+        bmp   = still.get();
+    }
+    if (bmp)
+        p.drawBitmap(bmp->view(), dst, gfx::Sampling::Nearest);
+    return next;
+}
+
 double paintEmojiBoxes(
     Context                        &ctx,
     gfx::Painter                   &p,
@@ -509,13 +603,7 @@ double paintEmojiBoxes(
     const std::vector<std::string> &images,
     ui::View                       *waiter
 ) {
-    const float  scale = waiter ? waiter->windowScale() : 1.f;
-    // Animated custom emoji (Settings → Animate emoji) all run on one clock,
-    // so every copy of one shows the same frame; the caller repaints when
-    // the soonest of them changes.
-    const bool   anim  = ctx.images.animateEmoji() && !ui::app()->reducedMotion();
-    const double now   = ctx.app.nowMs();
-    double       next  = -1;
+    double next = -1;
     for (const text::InlineBox &b : l.boxes()) {
         if (b.id == 0 || b.id > images.size())
             continue;
@@ -528,36 +616,11 @@ double paintEmojiBoxes(
             );
             continue;
         }
-        const ImageCache::Ref r{
-            images[b.id - 1], int(std::lround(b.rect.w * scale)), int(std::lround(b.rect.h * scale))
-        };
-        const ui::RectF    dst{b.rect.x + o.x, b.rect.y + o.y, b.rect.w, b.rect.h};
-        ImageCache::Bitmap still;
-        const gfx::Bitmap *bmp = nullptr;
-        ImageCache::Frames frames;
-        if (anim && (frames = ctx.images.frames(r, waiter)) && frames->size() > 1) {
-            double total = 0;
-            for (const gfx::AnimFrame &f : *frames)
-                total += std::max(20, f.delayMs);
-            double t = std::fmod(now, total);
-            for (const gfx::AnimFrame &f : *frames) {
-                const double d = std::max(20, f.delayMs);
-                if (t < d) {
-                    bmp               = &f.frame;
-                    const double left = d - t;
-                    next              = next < 0 ? left : std::min(next, left);
-                    break;
-                }
-                t -= d;
-            }
-        } else if (frames) {
-            bmp = &(*frames)[0].frame;
-        } else if (!anim) {
-            still = ctx.images.get(r, waiter);
-            bmp   = still.get();
-        }
-        if (bmp)
-            p.drawBitmap(bmp->view(), dst, gfx::Sampling::Nearest);
+        const double left = paintEmoji(
+            ctx, p, images[b.id - 1], {b.rect.x + o.x, b.rect.y + o.y, b.rect.w, b.rect.h}, waiter
+        );
+        if (left >= 0)
+            next = next < 0 ? left : std::min(next, left);
     }
     return next;
 }
@@ -604,7 +667,8 @@ uint32_t walkBody(
     std::string_view          text,
     const RichOptions        &o,
     ui::View                 *waiter,
-    std::vector<std::string> *texts
+    std::vector<std::string> *texts,
+    MessageMenuTarget         message = {}
 ) {
     const mrkdwn::Rich               r      = mrkdwn::parse(text);
     const std::vector<mrkdwn::Block> blocks = mrkdwn::blocks(r);
@@ -615,7 +679,7 @@ uint32_t walkBody(
     auto label = [&](ui::View *parent) -> RichLabel * {
         if (!parent)
             return nullptr;
-        auto *l = parent->add<RichLabel>(ctx, waiter);
+        auto *l = parent->add<RichLabel>(ctx, waiter, message);
         if (o.maxLines > 0)
             l->setMaxLines(o.maxLines);
         if (o.labels) {
@@ -681,7 +745,7 @@ uint32_t walkBody(
             if (parent) {
                 auto *row = parent->add<ui::View>();
                 row->style().row().margins(float(bl.indent) * 22, 0, 0, 0);
-                std::string marker = bl.ordinal ? str::number(bl.ordinal) + "." : "•";
+                std::string marker = mrkdwn::listMarkerText(bl);
                 auto       *m      = row->add<ui::Label>(std::move(marker), o.font, o.color);
                 // At the top: stretched to a wrapped item's height, the label
                 // would centre the bullet halfway down it.
@@ -729,9 +793,14 @@ uint32_t walkBody(
 } // namespace
 
 uint32_t buildBody(
-    Context &ctx, ui::View *column, std::string_view text, const RichOptions &o, ui::View *waiter
+    Context           &ctx,
+    ui::View          *column,
+    std::string_view   text,
+    const RichOptions &o,
+    ui::View          *waiter,
+    MessageMenuTarget  message
 ) {
-    return walkBody(ctx, column, text, o, waiter, nullptr);
+    return walkBody(ctx, column, text, o, waiter, nullptr, message);
 }
 
 text::AttributedText richText(
@@ -787,8 +856,8 @@ void copyCode(Context &ctx, const std::string &code, ui::Window *w, ui::PointF a
 
 namespace {
 
-#if defined(__linux__)
-// Whether a mail app handles mailto:. On Linux the opener reports
+#if defined(MSGA_FREEDESKTOP)
+// Whether a mail app handles mailto:. On Linux and the BSDs the opener reports
 // nothing back, so ask xdg-mime whether anything takes mailto: (once; the
 // answer is remembered). 1 = yes, 0 = no, -1 = not asked yet.
 int g_mailHandler = -1;
@@ -807,11 +876,13 @@ void copyAddress(Context &ctx, const std::string &url, ui::Window *w, ui::PointF
 
 void openLink(Context &ctx, const std::string &url, ui::Window *w, ui::PointF at) {
     if (url.size() <= 7 || !str::iequals(std::string_view(url).substr(0, 7), "mailto:")) {
+        if (ctx.openLink && ctx.openLink(url))
+            return;
         if (ctx.openUrl)
             ctx.openUrl(url);
         return;
     }
-#if defined(__linux__)
+#if defined(MSGA_FREEDESKTOP)
     if (g_mailHandler < 0) {
         // The query runs a process: on a worker, then the click goes on.
         auto found = std::make_shared<bool>(true);

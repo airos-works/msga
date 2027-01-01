@@ -2,7 +2,7 @@
 // input through plat's TestHooks (the path real input takes): it opens as an
 // in-window overlay, Escape and the backdrop close it, sections switch pages,
 // every page lists its items in order, controls write
-// shell::Settings and the file (at once, or on the page's Save), and what
+// shell::Settings and the file at once (no Save), and what
 // can apply live does (theme and palettes, font size, time format, link
 // previews, Ctrl+Enter, the notification level).
 #include "app/fake/fake_backend.h"
@@ -15,6 +15,8 @@
 #include "support/test.h"
 #include "base/time.h"
 #include "plat/testing.h"
+#include "screens/common/custom_theme.h"
+#include "screens/common/file_dialogs.h"
 #include "screens/settings/settings_dialog.h"
 #include "app/mrkdwn/markdown.h"
 #include "screens/shell/composer.h"
@@ -22,13 +24,14 @@
 #include "screens/shell/shortcuts.h"
 
 #ifdef MSGA_HAVE_MESSAGES
+#include "app/screens/messages/emoji_picker.h"
 #include "app/screens/messages/image_cache.h"
 #endif
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
+#include "prim/fn.h"
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -85,7 +88,10 @@ struct Harness {
         backend.setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
         bool done = false;
         backend.connect([&](bool ok, const std::string &) { done = ok; });
-        for (int i = 0; i < 200 && !done; ++i)
+        // By the clock: pump() returns early on every post from a worker
+        // thread, so a count of pumps can run out before the connect.
+        const int64_t end = base::monotonicMs() + 10000;
+        while (!done && base::monotonicMs() < end)
             app().pump(5);
         plat::WindowDesc d;
         d.size        = {1200, 800};
@@ -105,6 +111,18 @@ struct Harness {
         base::setDateLanguage("en");
         shell::shortcuts::setCtrlEnterSends(false);
         shell::setMarkdownFormatting(false);
+    }
+
+    // The settings as written to disk. The shell saves a moment after a
+    // change, on a worker (Settings::saveInBackground), so wait by the clock
+    // until the file holds what the settings in memory would write.
+    shell::Settings saved() {
+        const std::string want = settings.toFile();
+        const int64_t     end  = base::monotonicMs() + 10000;
+        std::string       text;
+        while (!(file::readAll(path, &text) && text == want) && base::monotonicMs() < end)
+            app().pump(5);
+        return shell::Settings::load(path);
     }
 
     SettingsDialog &open() {
@@ -155,12 +173,7 @@ ui::View *findIn(ui::View *v, std::string_view name) {
 }
 
 int notificationCount() {
-    int n = 0;
-    for (uint64_t id = 1; id < 4096; ++id) {
-        plat::TestHooks::NotificationProbe p;
-        n += hooks().notificationProbe(id, &p);
-    }
-    return n;
+    return int(hooks().notificationCount());
 }
 
 } // namespace
@@ -194,52 +207,147 @@ TEST(
     CHECK(t.primary == 0xff3f0e40u && t.itemSelText == 0xffffffffu);
 }
 
+TEST("settings: a custom theme's content pins colour the message area, the rest mixed from them") {
+    ui::CustomPalette t;
+    REQUIRE(
+        settings::parseSlackTheme(
+            R"({"primary":"#05182e","pins":{"contentBg":"#05182e","contentText":"#f6dcac"}})", &t
+        )
+    );
+    CHECK(t.contentBg == 0xff05182eu && t.contentText == 0xfff6dcacu);
+    // Written back as read (Copy, the settings file).
+    json::Writer w;
+    screens::writeCustomTheme(w, t);
+    ui::CustomPalette back;
+    REQUIRE(settings::parseSlackTheme(w.take(), &back));
+    CHECK(back.contentBg == t.contentBg && back.contentText == t.contentText);
+
+    // Light mode, Custom: a dark message area takes the dark table's links
+    // and washes, its own surfaces and ink.
+    ui::setCustomPalette(t);
+    ui::setPalette(false, ui::Palette::Custom);
+    CHECK(ui::colorIn(ui::C::Surface, false) == 0xff05182eu);
+    CHECK(ui::colorIn(ui::C::WindowBg, false) == 0xff05182eu);
+    CHECK(ui::colorIn(ui::C::Text, false) == 0xfff6dcacu);
+    CHECK(ui::colorIn(ui::C::Link, false) == ui::colorIn(ui::C::Link, true));
+    const ui::Color muted = ui::colorIn(ui::C::TextMuted, false);
+    CHECK(muted != 0xfff6dcacu && muted != 0xff05182eu);
+    CHECK(ui::colorIn(ui::C::Border, false) != ui::colorIn(ui::C::Surface, false));
+    const ui::PaletteColors pc = ui::paletteColors(ui::Palette::Custom, false);
+    CHECK(pc.surface == 0xff05182eu && pc.ink == 0xfff6dcacu && pc.inkMuted == muted);
+    // The presets keep the tables, even beside a pinned Custom.
+    CHECK(ui::paletteColors(ui::Palette::Purple, false).surface == 0xffffffffu);
+    // No content pins: the mode's tables, as before.
+    ui::setCustomPalette({});
+    CHECK(ui::colorIn(ui::C::Surface, false) == 0xffffffffu);
+    CHECK(ui::colorIn(ui::C::Text, false) == 0xff1d1c1du);
+    shell::Settings().applyPalettes();
+}
+
+TEST("settings: a custom font size survives the file, clamped") {
+    const std::string path = testPath();
+    shell::Settings   s;
+    s.fontSize    = 3;
+    s.fontPercent = 130;
+    REQUIRE(s.save(path));
+    shell::Settings r = shell::Settings::load(path);
+    CHECK(r.fontSize == 3 && r.fontPercent == 130);
+    CHECK(r.fontScale() == 1.3f);
+    s.fontPercent = 1000;
+    REQUIRE(s.save(path));
+    CHECK(shell::Settings::load(path).fontPercent == 200);
+}
+
+TEST("settings: collapsed sidebar sections survive the file, nameless ones dropped") {
+    const std::string path = testPath();
+    shell::Settings   s;
+    s.sidebarCollapsed = {{"slack:T1", "#channels"}, {"slack:T1", "S0WORK"}, {"slack:T2", ""}};
+    REQUIRE(s.save(path));
+    const shell::Settings r = shell::Settings::load(path);
+    REQUIRE(r.sidebarCollapsed.size() == 2);
+    CHECK_STR(r.sidebarCollapsed[0].workspace, "slack:T1");
+    CHECK_STR(r.sidebarCollapsed[0].section, "#channels");
+    CHECK_STR(r.sidebarCollapsed[1].section, "S0WORK");
+    s.sidebarCollapsed.clear(); // none: no key in the file at all
+    REQUIRE(s.save(path));
+    std::string text;
+    REQUIRE(file::readAll(path, &text));
+    CHECK(text.find("sidebarCollapsed") == std::string::npos);
+    CHECK(shell::Settings::load(path).sidebarCollapsed.empty());
+}
+
 TEST("settings: every value survives the file, which is owner-only") {
     const std::string path = testPath();
     file::remove(path);
     const shell::Settings def = shell::Settings::load(path);
     CHECK(def.useTray);
+    CHECK_FALSE(def.startInTray); // opens its window unless asked not to
     CHECK(def.notifications);
+    CHECK(def.notifyPopups); // pop-ups on unless turned off
+    CHECK_FALSE(def.notifyOnceUntilRead);
+    CHECK_FALSE(def.requestAttention); // a flash or a Dock bounce only for who asks
+    CHECK_FALSE(def.notifyKeepInPlace);
     CHECK(def.fontSize == 1);
     CHECK(def.paletteLight == int(ui::Palette::Purple));
     CHECK(def.paletteDark == int(ui::Palette::Charcoal));
     CHECK(def.relevantDays == 14);
+    CHECK_FALSE(def.directAndExternalFirst);
+    CHECK_FALSE(def.unreadsOnlyAppliesToCustomSections);
+    CHECK_FALSE(def.unreadsOnlyAppliesToStarred);
     CHECK(def.names == 0); // as set in Slack
     CHECK(def.cacheLimitMb == 250);
+    CHECK_FALSE(def.playLargeGifs); // more CPU: asked for
     CHECK_STR(def.language, "system");
     CHECK(def.ai.size() == 2);
 
     shell::Settings s;
-    s.paletteLight               = int(ui::Palette::Green);
-    s.paletteDark                = int(ui::Palette::Custom);
-    s.custom.primary             = 0xff123456;
-    s.custom.brightness          = 3;
-    s.custom.sidebarInverted     = false;
-    s.fontSize                   = 2;
-    s.language                   = "ja";
-    s.use24h                     = true;
-    s.threadsInline              = true;
-    s.linkPreviews               = false;
-    s.ctrlEnterSends             = true;
-    s.relevantDays               = 45;
-    s.names                      = 2;
-    s.unreadsOnly                = true;
-    s.animateMedia               = false;
-    s.notifyLevel                = 1;
-    s.notifySound                = false;
-    s.cacheLimitMb               = 600;
-    s.minimizeToTray             = true;
-    s.useTray                    = false;
-    s.presence                   = 2;
-    s.slackSession               = false;
-    s.slackClientId              = "123.456";
-    s.giphyKey                   = "gk";
-    s.voiceGlossary              = "gRPC\nnginx";
-    s.spellLanguages             = {"en_US", "de_DE_frami"};
-    s.emojiRecent                = {"tada", "+1"};
-    s.emojiSkinTone              = 3;
-    s.lastAttachDir              = "/tmp/pics";
-    s.provider("anthropic")->key = "sk-ant-abcd1234";
+    s.paletteLight                       = int(ui::Palette::Green);
+    s.paletteDark                        = int(ui::Palette::Custom);
+    s.custom.primary                     = 0xff123456;
+    s.custom.brightness                  = 3;
+    s.custom.sidebarInverted             = false;
+    s.fontSize                           = 2;
+    s.language                           = "ja";
+    s.use24h                             = true;
+    s.threadsInline                      = true;
+    s.linkPreviews                       = false;
+    s.ctrlEnterSends                     = true;
+    s.relevantDays                       = 45;
+    s.names                              = 2;
+    s.unreadsOnly                        = true;
+    s.directAndExternalFirst             = true;
+    s.unreadsOnlyAppliesToCustomSections = true;
+    s.unreadsOnlyAppliesToStarred        = true;
+    s.animateMedia                       = false;
+    s.playLargeGifs                      = true;
+    s.notifyLevel                        = 1;
+    s.notifySound                        = false;
+    s.notifyPopups                       = false;
+    s.notifyOnceUntilRead                = true;
+    s.requestAttention                   = true;
+    s.notifyKeepInPlace                  = true;
+    s.cacheLimitMb                       = 600;
+    s.minimizeToTray                     = true;
+    s.startInTray                        = true;
+    s.useTray                            = false;
+    s.presence                           = 2;
+    s.slackSession                       = false;
+    s.slackClientId                      = "123.456";
+    s.giphyKey                           = "gk";
+    s.voiceGlossary                      = "gRPC\nnginx";
+    s.externalAgents                     = "Notes: cat >> notes.txt";
+    s.smileyToEmoji                      = false;
+    s.smileyMap                          = ":-) :wave:\n:) \xF0\x9F\x99\x82";
+    s.spellLanguages                     = {"en_US", "de_DE_frami"};
+    s.emojiRecent                        = {"tada", "+1"};
+    s.emojiUsage                         = {{"tada", 3}, {"+1", 24}};
+    s.mentionUsage                       = {{"U0MIRA", 5}, {"U0JONAS", 1}};
+    s.emojiSkinTone                      = 3;
+    s.quickReactions                     = 2;
+    s.quickReactionNames                 = {"tada", "fire", "eyes"};
+    s.lastAttachDir                      = "/tmp/pics";
+    s.downloadsDir                       = "/tmp/saved";
+    s.provider("anthropic")->key         = "sk-ant-abcd1234";
     s.ai.push_back({"custom-1", "vLLM", "http://localhost:8000/v1", "", "qwen", ""});
     s.aiDefault = "custom-1";
     REQUIRE(s.save(path));
@@ -258,26 +366,43 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(r.fontScale() > 1.1f);
     CHECK_STR(r.language, "ja");
     CHECK(r.use24h && r.threadsInline && r.ctrlEnterSends && r.unreadsOnly);
+    CHECK(r.directAndExternalFirst);
+    CHECK(r.unreadsOnlyAppliesToCustomSections && r.unreadsOnlyAppliesToStarred);
     CHECK_FALSE(r.linkPreviews);
     CHECK_FALSE(r.animateMedia);
+    CHECK(r.playLargeGifs);
     CHECK(r.relevantDays == 45);
     CHECK(r.names == 2);
     CHECK(r.notifyLevel == 1);
     CHECK_FALSE(r.notifySound);
+    CHECK_FALSE(r.notifyPopups);
+    CHECK(r.notifyOnceUntilRead);
+    CHECK(r.requestAttention);
+    CHECK(r.notifyKeepInPlace);
     CHECK(r.cacheLimitMb == 600);
     CHECK(r.minimizeToTray);
     CHECK_FALSE(r.useTray);
+    CHECK(r.startInTray);
     CHECK(r.presence == 2);
     CHECK_FALSE(r.slackSession);
     CHECK_STR(r.slackClientId, "123.456");
     CHECK_STR(r.giphyKey, "gk");
     CHECK_STR(r.voiceGlossary, "gRPC\nnginx");
+    CHECK_STR(r.externalAgents, "Notes: cat >> notes.txt");
+    CHECK_FALSE(r.smileyToEmoji);
+    CHECK_STR(r.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
     REQUIRE(r.spellLanguages.size() == 2);
     CHECK_STR(r.spellLanguages[1], "de_DE_frami");
     REQUIRE(r.emojiRecent.size() == 2);
     CHECK_STR(r.emojiRecent[0], "tada");
+    CHECK(r.emojiUsage == s.emojiUsage);
+    CHECK(r.mentionUsage == s.mentionUsage);
     CHECK(r.emojiSkinTone == 3);
+    CHECK(r.quickReactions == 2);
+    REQUIRE(r.quickReactionNames.size() == 3);
+    CHECK_STR(r.quickReactionNames[1], "fire");
     CHECK_STR(r.lastAttachDir, "/tmp/pics");
+    CHECK_STR(r.downloadsDir, "/tmp/saved");
     REQUIRE(r.ai.size() == 3);
     CHECK_STR(r.provider("anthropic")->key, "sk-ant-abcd1234");
     CHECK(r.provider("openai") != nullptr);
@@ -292,6 +417,65 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(c.paletteDark == int(ui::Palette::Count) - 1);
     CHECK(c.notifyLevel == 1);
     file::remove(path);
+}
+
+TEST("settings: one-click reactions are the most used, or the three picked, topped up") {
+    shell::Settings s;
+    using V = std::vector<std::string>;
+    // Off unless chosen: the toolbar stays as it was.
+    CHECK(s.quickReactions == 0);
+    CHECK(s.oneClickReactions().empty());
+    // Nothing used yet: Slack's defaults.
+    s.quickReactions = 1;
+    CHECK((s.oneClickReactions() == V{"white_check_mark", "eyes", "raised_hands"}));
+    // The emoji picker's Frequently used, newest first, then the defaults.
+    s.emojiRecent = {"tada", "eyes"};
+    CHECK((s.oneClickReactions() == V{"tada", "eyes", "white_check_mark"}));
+    s.emojiRecent = {"tada", "fire", "+1", "heart"};
+    CHECK((s.oneClickReactions() == V{"tada", "fire", "+1"}));
+    // Only what the workspace has: another workspace's emoji is skipped.
+    s.emojiRecent = {"partyparrot", "tada", "shipit", "fire", "+1"};
+    auto standard = [](std::string_view n) { return n != "partyparrot" && n != "shipit"; };
+    CHECK((s.oneClickReactions(standard) == V{"tada", "fire", "+1"}));
+    CHECK((s.oneClickReactions() == V{"partyparrot", "tada", "shipit"}));
+    // Custom: the picked ones; one missing (or not here) is filled in.
+    s.quickReactions     = 2;
+    s.quickReactionNames = {"rocket", "", "rocket"};
+    CHECK((s.oneClickReactions() == V{"rocket", "white_check_mark", "eyes"}));
+    s.quickReactionNames = {"shipit", "rocket", "fire"};
+    CHECK((s.oneClickReactions(standard) == V{"rocket", "fire", "white_check_mark"}));
+    // An unknown mode counts as off.
+    s.quickReactions = 7;
+    CHECK(s.oneClickReactions().empty());
+    s.quickReactions = 0;
+    CHECK(s.oneClickReactions().empty());
+}
+
+TEST("settings: one-click reactions keep their places as the most used reorder") {
+    using V = std::vector<std::string>;
+    V names = {"eyes", "tada", "fire"};
+    shell::Settings::keepPlaces({"tada", "fire", "eyes"}, names);
+    CHECK((names == V{"tada", "fire", "eyes"}));
+    // One drops out: the newcomer takes its place, the others stay.
+    names = {"rocket", "tada", "fire"};
+    shell::Settings::keepPlaces({"tada", "eyes", "fire"}, names);
+    CHECK((names == V{"tada", "rocket", "fire"}));
+    // Nothing before, or nothing shared: as given.
+    names = {"a", "b", "c"};
+    shell::Settings::keepPlaces({}, names);
+    CHECK((names == V{"a", "b", "c"}));
+    shell::Settings::keepPlaces({"x", "y", "z"}, names);
+    CHECK((names == V{"a", "b", "c"}));
+    // Fewer than before, or more.
+    names = {"c", "a"};
+    shell::Settings::keepPlaces({"a", "b", "c"}, names);
+    CHECK((names == V{"a", "c"}));
+    names = {"c", "a", "b"};
+    shell::Settings::keepPlaces({"a"}, names);
+    CHECK((names == V{"a", "c", "b"}));
+    names.clear();
+    shell::Settings::keepPlaces({"a"}, names);
+    CHECK(names.empty());
 }
 
 TEST("settings: the gear opens a window-filling overlay; Escape and the backdrop close it") {
@@ -322,6 +506,22 @@ TEST("settings: the gear opens a window-filling overlay; Escape and the backdrop
     CHECK(h.sh->settingsDialog() == nullptr);
 }
 
+TEST("settings: Home returns the page to the top after scrolling") {
+    Harness h;
+    auto   &scroll = h.open().scroll();
+    REQUIRE(scroll.canScroll());
+    scroll.scrollToBottom();
+    pump();
+    REQUIRE(scroll.scrollOffset() > 0);
+    const ui::RectF r = scroll.windowRect();
+    hooks().injectPointerMove(h.win->native(), {r.x + r.w - 24, r.y + 35});
+    hooks().injectScroll(h.win->native(), 0, -1);
+    pump();
+    REQUIRE(scroll.focused());
+    h.key(plat::Key::Home);
+    CHECK(scroll.scrollOffset() == 0);
+}
+
 TEST("settings: the pages and their sections, in order") {
     Harness         h;
     SettingsDialog &d = h.open();
@@ -336,7 +536,7 @@ TEST("settings: the pages and their sections, in order") {
 
     static const struct {
         SettingsDialog::Page page;
-        const char          *items[13];
+        const char          *items[14];
     } kPages[] = {
         {SettingsDialog::Page::Appearance,
          {"Color mode",
@@ -357,14 +557,15 @@ TEST("settings: the pages and their sections, in order") {
           "All new messages",
           "Direct messages and mentions only",
           "Notify me when a huddle starts",
+          "Notify once per conversation until it's read",
           "Highlight mentions-only channels for any new message",
+          "Show notification pop-ups",
           "Play a sound for notifications",
           "Sound:",
           "msga chime",
           "Sample notifications",
           "New DM",
-          "Test",
-          "Save"}},
+          "Test"}},
         {SettingsDialog::Page::Ai,
          {"AI provider",
           "Anthropic",
@@ -375,7 +576,8 @@ TEST("settings: the pages and their sections, in order") {
           "English",
           "Voice input",
           "Glossary",
-          "Clean up with AI"}},
+          "Clean up with AI",
+          "External agents"}},
         {SettingsDialog::Page::Storage,
          {"Cache",
           "Cache size:",
@@ -383,17 +585,23 @@ TEST("settings: the pages and their sections, in order") {
           "250 MB",
           "Clear cache",
           "State",
-          "Clear state"}},
+          "Clear state",
+          "Downloads",
+          "Save dialogs open in this folder.",
+          "Change\xE2\x80\xA6"}},
         {SettingsDialog::Page::System,
          {"Version",
 #ifdef MSGA_SELF_UPDATE // built without it: no update checks
           "Check for updates automatically",
           "Check for updates",
 #endif
+#ifndef __APPLE__ // macOS minimizes to the Dock; the tray is the menu bar's
           "Window",
           "Use tray",
-#ifndef __APPLE__ // macOS minimizes to the Dock
           "Minimize to tray",
+#else
+          "Menu bar",
+          "Keep msga in the menu bar",
 #endif
           "Presence",
           "Slack connection",
@@ -414,7 +622,7 @@ TEST("settings: the pages and their sections, in order") {
             ui::View *v = d.find(item);
             if (!CHECK(v != nullptr))
                 std::fprintf(stderr, "  missing: %s\n", item);
-            else if (std::strcmp(item, "Test") != 0 && std::strcmp(item, "Save") != 0) {
+            else if (std::strcmp(item, "Test") != 0) {
                 // Top to bottom as listed (rows side by side may share a y).
                 const float y = v->mapToWindow({0, 0}).y + d.scroll().scrollOffset();
                 if (!CHECK(y >= lastY - 8)) // a label and its control share a row
@@ -452,7 +660,7 @@ TEST("settings: color mode and theme cards apply and persist at once") {
     CHECK(h.settings.paletteLight == int(ui::Palette::Green));
     CHECK(ui::color(ui::C::Rail) != purple);
     CHECK(ui::color(ui::C::Rail) == ui::paletteColors(ui::Palette::Green, false).rail);
-    CHECK(shell::Settings::load(path).paletteLight == int(ui::Palette::Green));
+    CHECK(h.saved().paletteLight == int(ui::Palette::Green));
     const ui::Color rail = ui::color(ui::C::Rail);
     h.click(d.find("Dark Blue"));
     CHECK(h.settings.paletteDark == int(ui::Palette::Blue));
@@ -469,7 +677,7 @@ TEST("settings: color mode and theme cards apply and persist at once") {
     CHECK(d.find("Theme imported") != nullptr);
     CHECK(h.settings.custom.primary == 0xff1a2b3cu);
     CHECK(ui::color(ui::C::Rail) == 0xff1a2b3cu);
-    CHECK(shell::Settings::load(path).custom.primary == 0xff1a2b3cu);
+    CHECK(h.saved().custom.primary == 0xff1a2b3cu);
     // A 10-colour string pins what it names outright.
     imp->setText("#1A2B3C,#222222,#1164A3,#EEEEEE,#333333,#DDDDDD,#2BAC76,#CD2553,#101010,#C0C0C0");
     h.click(d.find("Import"));
@@ -478,7 +686,7 @@ TEST("settings: color mode and theme cards apply and persist at once") {
     CHECK(ui::color(ui::C::SidebarSelectedText) == 0xffeeeeeeu);
     CHECK(ui::color(ui::C::TitleBar) == 0xff101010u);
     CHECK(ui::color(ui::C::TitleBarControl) == 0xffc0c0c0u);
-    const shell::Settings back = shell::Settings::load(path);
+    const shell::Settings back = h.saved();
     CHECK(back.custom.itemHover == 0xff333333u && back.custom.itemText == 0xffddddddu);
     CHECK(back.custom.itemSelText == 0xffeeeeeeu && back.custom.titleBarBg == 0xff101010u);
     CHECK(back.custom.titleBarText == 0xffc0c0c0u);
@@ -497,27 +705,131 @@ TEST("settings: color mode and theme cards apply and persist at once") {
     file::remove(path);
 }
 
-TEST("settings: the Markdown formatting choice reaches the composer on Save") {
+TEST("settings: --import-theme reaches a running msga without showing it") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness         h(path);
+    SettingsDialog &d = h.open();
+    h.click(d.find("Light"));
+    h.settings.useTray = true;
+    REQUIRE(h.sh->hideToTray());
+    pump();
+    // A second launch's arguments, as the single-instance channel brings them.
+    plat::Event e{.type = plat::EventType::InstanceActivated};
+    e.strings = {
+        std::string(shell::Shell::kImportThemeFlag),
+        R"({"primary":"#05182e","pins":{"contentBg":"#05182e","contentText":"#f6dcac"}})"
+    };
+    h.sh->handleAppEvent(e);
+    pump();
+    CHECK_FALSE(h.sh->windowVisible());
+    CHECK(h.settings.paletteLight == int(ui::Palette::Custom));
+    CHECK(ui::color(ui::C::Surface) == 0xff05182eu);
+    CHECK(ui::color(ui::C::Rail) == 0xff05182eu);
+    CHECK(ui::darkContent());
+    CHECK(d.find("Custom theme") != nullptr); // the open dialog follows
+    CHECK(h.saved().custom.contentText == 0xfff6dcacu);
+    // Not a theme: nothing changes.
+    CHECK_FALSE(h.sh->importTheme("not a theme"));
+    CHECK(h.settings.custom.contentBg == 0xff05182eu);
+    file::remove(path);
+}
+
+TEST("settings: the Markdown formatting choice reaches the composer at once") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
     SettingsDialog &d = h.open();
     CHECK(d.find("Slack (*bold*, _italic_)") != nullptr);
     h.click(d.find("Markdown (**bold**, *italic*)"));
-    CHECK(d.draft().markdownFormatting);
-    CHECK_FALSE(shell::markdownFormatting()); // until Save
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    h.click(save);
     CHECK(h.settings.markdownFormatting);
     CHECK(shell::markdownFormatting());
     auto &c = h.sh->composer();
     c.edit().insertText("*it* **bold**");
     CHECK_STR(mrkdwn::compose(c.mrkdwn()).mrkdwn, "_it_ *bold*");
-    CHECK(shell::Settings::load(path).markdownFormatting); // saved
+    CHECK(h.saved().markdownFormatting); // saved
 }
 
-TEST("settings: Appearance changes wait for Save, which applies them and closes") {
+TEST("settings: smileys are on by default and listed; the map is theirs to edit") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness         h(path);
+    SettingsDialog &d = h.open();
+    CHECK(h.settings.smileyToEmoji); // the default, as in Slack
+    REQUIRE(d.find("Turn text smileys into emoji") != nullptr);
+    auto *map = static_cast<ui::TextField *>(d.find(":) :slightly_smiling_face:"));
+    REQUIRE(map != nullptr);
+    // The field lists the usual set, so it can be edited; left as it is, the
+    // setting stays empty and so follows a later version's list.
+    CHECK(map->text().find(":) slightly_smiling_face") != std::string::npos);
+    d.close();
+    pump();
+    CHECK_STR(h.settings.smileyMap, "");
+
+    // Pairs of their own, and off: the composer hears about both. The map
+    // is saved when typing pauses, or (as here) when the dialog closes.
+    SettingsDialog &d2   = h.open();
+    auto           *map2 = static_cast<ui::TextField *>(d2.find(":) :slightly_smiling_face:"));
+    REQUIRE(map2 != nullptr);
+    map2->setText({});
+    map2->edit().insertText("  :-) :wave:  \n\n :) \xF0\x9F\x99\x82 \n");
+    h.click(d2.find("Turn text smileys into emoji"));
+    CHECK_FALSE(h.settings.smileyToEmoji);
+    CHECK_STR(h.settings.smileyMap, ""); // typing hasn't paused yet
+    d2.close();
+    pump();
+    CHECK_STR(h.settings.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82"); // tidied
+    CHECK_FALSE(h.settings.smileyToEmoji);
+    CHECK_FALSE(h.ctx.smileyToEmoji);
+    CHECK_STR(h.ctx.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
+    const shell::Settings r = h.saved();
+    CHECK_FALSE(r.smileyToEmoji);
+    CHECK_STR(r.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
+}
+
+TEST("settings: a one-click reaction picked in Settings is no use, and lands only on its page") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness h(path);
+    h.settings.emojiRecent = {"fire"};
+    screens::EmojiPicker::restoreState(h.settings.emojiRecent, 0);
+    SettingsDialog &d    = h.open();
+    ui::View       *most = d.find("My most frequently used emoji");
+    REQUIRE(most != nullptr);
+    ui::View *modes = most->parent();
+    REQUIRE(modes->childCount() == 3);
+    d.scroll().ensureVisible(modes);
+    pump();
+    h.click(modes->child(2)); // Custom
+    CHECK(h.settings.quickReactions == 2);
+    ui::View *slot = d.find("Choose emoji");
+    REQUIRE(slot != nullptr);
+    d.scroll().ensureVisible(slot);
+    pump();
+    h.click(slot);
+    auto *ep = static_cast<screens::EmojiPicker *>(h.win->topPopup());
+    REQUIRE(ep != nullptr);
+    ep->pick("rocket");
+    pump();
+    CHECK_STR(h.settings.quickReactionNames[0], "rocket");
+    // Not a use: Frequently used is as it was.
+    CHECK((h.settings.emojiRecent == std::vector<std::string>{"fire"}));
+    // A pick after the page was rebuilt goes nowhere.
+    slot = d.find("Choose emoji");
+    REQUIRE(slot != nullptr);
+    h.click(slot);
+    ep = static_cast<screens::EmojiPicker *>(h.win->topPopup());
+    REQUIRE(ep != nullptr);
+    d.showPage(SettingsDialog::Page::About);
+    pump();
+    ep->pick("tada");
+    pump();
+    CHECK_STR(h.settings.quickReactionNames[0], "rocket");
+    screens::EmojiPicker::restoreState({}, 0);
+    file::remove(path);
+}
+
+TEST("settings: Appearance changes apply and are saved at once") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
@@ -532,34 +844,19 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     h.key(plat::Key::Up);
     h.key(plat::Key::Up);
     CHECK(days->value() == 16);
-    CHECK(d.draft().relevantDays == 16);
-    CHECK(d.draft().fontSize == 2 && d.draft().use24h && !d.draft().linkPreviews);
-    CHECK(d.draft().names == 2);
-    CHECK(h.settings.names == 0);
     // A new language: the restart note says dates follow at once.
     auto *lang = static_cast<ui::Dropdown *>(d.find("System default"));
     REQUIRE(lang != nullptr);
     lang->onChange(2); // 日本語
     pump();
-    CHECK_STR(d.draft().language, "ja");
-    // Nothing applied or saved yet.
-    CHECK_STR(base::dateLanguage(), "en");
-    CHECK(h.settings.fontSize == 1);
-    CHECK_FALSE(h.settings.use24h);
-    CHECK(app().userTextScale() == 1.f);
-    // The draft survives switching pages.
+    CHECK_STR(h.settings.language, "ja");
+    // Switching pages shows what was chosen.
     d.showPage(SettingsDialog::Page::About);
     pump();
     d.showPage(SettingsDialog::Page::Appearance);
     pump();
     CHECK(static_cast<ui::SpinBox *>(d.find("16 days")) != nullptr);
-
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    d.scroll().ensureVisible(save);
-    pump();
-    h.click(save);
-    CHECK(h.sh->settingsDialog() == nullptr);
+    CHECK(h.sh->settingsDialog() != nullptr); // nothing closed it
     CHECK(h.settings.fontSize == 2);
     CHECK(app().userTextScale() > 1.1f);
     CHECK(h.settings.use24h);
@@ -573,9 +870,58 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     );
     CHECK_FALSE(h.ctx.linkPreviews);
     CHECK(h.settings.relevantDays == 16);
-    const shell::Settings r = shell::Settings::load(path);
+    const shell::Settings r = h.saved();
     CHECK(r.fontSize == 2 && r.use24h && !r.linkPreviews && r.relevantDays == 16);
     CHECK(h.settings.names == 2 && r.names == 2);
+    file::remove(path);
+}
+
+TEST("settings: the External connections section can be turned off") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness         h(path);
+    SettingsDialog &d   = h.open();
+    ui::View       *box = d.find("Show the External connections section");
+    REQUIRE(box != nullptr);
+    CHECK(static_cast<ui::CheckBox *>(box)->checked()); // on by default, as before
+    d.scroll().ensureVisible(box);
+    pump();
+    h.click(box);
+    CHECK_FALSE(h.settings.externalSection);
+    CHECK_FALSE(h.saved().externalSection);
+    file::remove(path);
+}
+
+TEST("settings: direct messages at the top, under the External connections box") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness         h(path);
+    SettingsDialog &d      = h.open();
+    ui::View       *box    = d.find("Show direct messages and External connections at the top");
+    ui::View       *ext    = d.find("Show the External connections section");
+    ui::View       *unread = d.find("Show only unread conversations");
+    REQUIRE(box != nullptr);
+    REQUIRE(ext != nullptr);
+    REQUIRE(unread != nullptr);
+    CHECK_FALSE(static_cast<ui::CheckBox *>(box)->checked()); // off by default
+    // In the Conversations group, right under External connections and
+    // before the unreads-only box.
+    REQUIRE(box->parent() == ext->parent());
+    REQUIRE(unread->parent() == box->parent());
+    const ui::View *g  = box->parent();
+    const auto      at = [g](const ui::View *v) {
+        size_t i = 0;
+        while (g->child(i) != v)
+            ++i;
+        return i;
+    };
+    CHECK(at(box) == at(ext) + 1);
+    CHECK(at(unread) > at(box));
+    d.scroll().ensureVisible(box);
+    pump();
+    h.click(box);
+    CHECK(h.settings.directAndExternalFirst);
+    CHECK(h.saved().directAndExternalFirst);
     file::remove(path);
 }
 
@@ -591,20 +937,46 @@ TEST("settings: unread-only greys out the activity window; typing digits sets it
     CHECK(days->enabled());
     days->focus();
     pump();
-    plat::Event t;
-    t.type = plat::EventType::TextInput;
-    t.text = "30";
-    ui::Event e{ui::EventType::TextInput};
-    e.raw = &t;
-    days->onEvent(e);
+    // Real keys: the platform types text only while the box asks for it.
+    h.key(plat::Key::Num3);
+    h.key(plat::Key::Num0);
     h.key(plat::Key::Enter);
     CHECK(days->value() == 30);
-    CHECK(d.draft().relevantDays == 30);
+    CHECK(h.settings.relevantDays == 30);
     // Clamped to the range.
-    t.text = "999";
-    days->onEvent(e);
+    for (int i = 0; i < 3; ++i)
+        h.key(plat::Key::Num9);
     h.key(plat::Key::Enter);
     CHECK(days->value() == 365);
+}
+
+TEST("settings: unread-only's scopes are greyed out without it, and written at once") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness         h(path);
+    SettingsDialog &d       = h.open();
+    ui::View       *unread  = d.find("Show only unread conversations");
+    ui::View       *own     = d.find("Hide read conversations in your sections too");
+    ui::View       *starred = d.find("Hide read starred conversations too");
+    REQUIRE(unread != nullptr);
+    REQUIRE(own != nullptr);
+    REQUIRE(starred != nullptr);
+    CHECK_FALSE(static_cast<ui::CheckBox *>(own)->checked()); // off by default
+    CHECK_FALSE(static_cast<ui::CheckBox *>(starred)->checked());
+    CHECK_FALSE(own->enabled()); // nothing to scope while unread-only is off
+    CHECK_FALSE(starred->enabled());
+    h.click(unread);
+    CHECK(own->enabled());
+    CHECK(starred->enabled());
+    d.scroll().ensureVisible(starred);
+    pump();
+    h.click(own);
+    h.click(starred);
+    CHECK(h.settings.unreadsOnly);
+    CHECK(h.settings.unreadsOnlyAppliesToCustomSections && h.settings.unreadsOnlyAppliesToStarred);
+    const shell::Settings r = h.saved();
+    CHECK(r.unreadsOnlyAppliesToCustomSections && r.unreadsOnlyAppliesToStarred);
+    file::remove(path);
 }
 
 TEST("settings: notification level, and the master switch greys out the rest") {
@@ -622,10 +994,9 @@ TEST("settings: notification level, and the master switch greys out the rest") {
     CHECK(d.find("Highlight mentions-only channels for any new message")->enabled());
     h.click(master);
     h.click(d.find("Direct messages and mentions only"));
-    CHECK(h.settings.notifyLevel == 0); // until Save
-    h.click(d.find("Save"));
     CHECK(h.settings.notifyLevel == 1);
-    CHECK(h.sh->settingsDialog() == nullptr);
+    d.close();
+    pump();
 
     // Level 1: a plain channel message stays quiet, a mention notifies.
     h.sh->setLive(true);
@@ -657,7 +1028,7 @@ TEST("settings: notification level, and the master switch greys out the rest") {
     CHECK(notificationCount() == before + 2);
 }
 
-#ifdef __linux__
+#ifdef MSGA_FREEDESKTOP // plat's freedesktop sound helpers, faked (not in a port build)
 TEST(
     "settings: the sound dropdown lists the chime and the OS's sounds; Test and notifications play "
     "it"
@@ -688,15 +1059,32 @@ TEST(
         auto *pick = static_cast<ui::Dropdown *>(d.find("msga chime"));
         REQUIRE(pick != nullptr);
         // The OS's sounds arrive from a worker thread.
-        for (int i = 0; i < 500 && pick->options().size() < 3; ++i)
+        for (int i = 0; i < 500 && pick->options().size() < 4; ++i)
             app().pump(5);
-        REQUIRE(pick->options().size() == 3);
+        REQUIRE(pick->options().size() == 4);
         CHECK_STR(pick->options()[0], "msga chime");
-        CHECK_STR(pick->options()[1], "Bell");
-        CHECK_STR(pick->options()[2], "Message new instant");
-        // Chosen from the menu (a divider follows the chime).
+        CHECK_STR(pick->options()[1], "Choose a file\xE2\x80\xA6");
+        CHECK_STR(pick->options()[2], "Bell");
+        CHECK_STR(pick->options()[3], "Message new instant");
+        // A file of the user's: cancelled, nothing changes; then chosen.
+        const auto choose = [&](std::vector<std::string> answer) {
+            hooks().fileDialogRespond(std::move(answer));
+            h.click(pick);
+            REQUIRE(pick->menu() != nullptr);
+            h.key(plat::Key::Down);
+            h.key(plat::Key::Enter);
+            pump();
+        };
+        choose({});
+        CHECK_STR(pick->accessibleName(), "msga chime");
+        CHECK_STR(h.settings.soundId, sounds::kDefaultId);
+        choose({dir + "/knock.mp3"});
+        CHECK_STR(pick->accessibleName(), "knock.mp3");
+        CHECK_STR(h.settings.soundId, "file:" + dir + "/knock.mp3");
+        // Chosen from the menu (a divider follows the chooser).
         h.click(pick);
         REQUIRE(pick->menu() != nullptr);
+        h.key(plat::Key::Down);
         h.key(plat::Key::Down);
         h.key(plat::Key::Enter);
         CHECK_STR(pick->accessibleName(), "Bell");
@@ -707,8 +1095,6 @@ TEST(
         for (int i = 0; i < 500 && log().empty(); ++i)
             app().pump(5);
         CHECK_STR(log(), theme + "/bell.oga\n");
-        CHECK_STR(h.settings.soundId, "bundled:notify"); // until Save
-        h.click(d.find("Save"));
         CHECK_STR(h.settings.soundId, "system:bell");
 
         // A notification plays it; the OS's own sound is off on macOS
@@ -747,6 +1133,53 @@ TEST(
         for (int i = 0; i < 40; ++i)
             app().pump(5);
         CHECK_STR(log(), theme + "/bell.oga\n" + theme + "/bell.oga\n");
+        // Pop-ups off, sound on: the chime alone, no notification.
+        h.settings.notifySound  = true;
+        h.settings.notifyPopups = false;
+        m.ts                    = 1900000000000003;
+        m.user                  = other;
+        m.text                  = "chime only";
+        h.store.addMessage(eng, std::move(m));
+        pump();
+        for (int i = 0; i < 500 && log().size() < 3 * (theme.size() + 10); ++i)
+            app().pump(5);
+        CHECK_STR(log(), theme + "/bell.oga\n" + theme + "/bell.oga\n" + theme + "/bell.oga\n");
+        CHECK(notificationCount() == before + 2);
+        h.settings.notifyPopups = true;
+        h.settings.notifySound  = false;
+
+        // Once until read: a burst alerts once; a read lifts the hold. (A
+        // read also takes shown ones back, so count per message.)
+        h.settings.notifyOnceUntilRead = true;
+        auto alerts                    = [&](Ts ts, Ts thread, const char *text) {
+            const int n0 = notificationCount();
+            Message   x;
+            x.ts       = ts;
+            x.threadTs = thread;
+            x.user     = other;
+            x.text     = text;
+            h.store.addMessage(eng, std::move(x));
+            pump();
+            return notificationCount() - n0;
+        };
+        CHECK(alerts(1900000000000010, 0, "burst 1") == 1);
+        CHECK(alerts(1900000000000011, 0, "burst 2") == 0);
+        CHECK(alerts(1900000000000012, 0, "burst 3") == 0);
+        h.store.markRead(eng, 1900000000000012);
+        pump();
+        CHECK(alerts(1900000000000013, 0, "after read") == 1);
+        // A thread holds on its own, lifted by its own read.
+        const Ts root = 1900000000000010;
+        CHECK(alerts(1900000000000020, root, "reply 1") == 1);
+        CHECK(alerts(1900000000000021, root, "reply 2") == 0);
+        CHECK(alerts(1900000000000014, 0, "channel held") == 0);
+        h.store.threadRead(eng, root, 1900000000000021);
+        pump();
+        CHECK(alerts(1900000000000022, root, "reply 3") == 1);
+        // Off again: every message alerts.
+        h.settings.notifyOnceUntilRead = false;
+        CHECK(alerts(1900000000000030, 0, "free 1") == 1);
+        CHECK(alerts(1900000000000031, 0, "free 2") == 1);
     }
     base::test::setEnv("PLAT_AUDIO_HELPERS", "/nonexistent/msga-test-audio");
     if (oldData.empty())
@@ -756,6 +1189,22 @@ TEST(
     (void)!std::system(("rm -rf '" + dir + "'").c_str());
 }
 #endif
+
+TEST("settings: the glossary and the external agents both survive quick typing") {
+    Harness h(testPath() + ".agents");
+    auto   &dialog = h.open();
+    dialog.showPage(SettingsDialog::Page::Ai);
+    auto type = [&](const char *placeholder, const char *text) {
+        auto *field = static_cast<ui::TextField *>(dialog.find(placeholder));
+        REQUIRE(field != nullptr);
+        field->edit().insertText(text);
+    };
+    type("gRPC\nTerraform\nnginx", "msga");
+    type("Notes: cat >> ~/agent-inbox.txt", "Notes: cat");
+    dialog.showPage(SettingsDialog::Page::Storage); // leaving the page saves at once
+    CHECK_STR(h.saved().voiceGlossary, "msga");
+    CHECK_STR(h.saved().externalAgents, "Notes: cat");
+}
 
 TEST("settings: AI providers connect through the inline editor") {
     const std::string path = testPath();
@@ -791,7 +1240,7 @@ TEST("settings: AI providers connect through the inline editor") {
         ) != nullptr
     );
     CHECK(d.find("Disconnect") != nullptr);
-    CHECK_STR(shell::Settings::load(path).provider("anthropic")->key, "sk-ant-test9876");
+    CHECK_STR(h.saved().provider("anthropic")->key, "sk-ant-test9876");
     // Anthropic has no speech-to-text: the warning stays.
     CHECK(
         d.find("Voice input needs an OpenAI or OpenAI-compatible provider with speech-to-text.") !=
@@ -839,6 +1288,54 @@ TEST("settings: AI providers connect through the inline editor") {
     file::remove(path);
 }
 
+TEST("settings: Storage → Downloads picks the folder save dialogs open in") {
+    const std::string path = testPath();
+    file::remove(path);
+    const std::string dir    = base::test::makeTempDir("msga-settings-dl-");
+    const std::string system = app().platform().standardDir(plat::StandardDir::Downloads);
+    Harness           h(path);
+    SettingsDialog   &d = h.open();
+    d.showPage(SettingsDialog::Page::Storage);
+    pump();
+    // The system's folder until one is chosen; nothing to reset.
+    CHECK(d.find("Use default") == nullptr); // hidden
+    if (!system.empty())
+        CHECK(d.find(system.c_str()) != nullptr);
+
+    REQUIRE(hooks().fileDialogRespond({dir}));
+    h.click(d.find("Change\xE2\x80\xA6"));
+    pump();
+    plat::FileDialogDesc fd;
+    REQUIRE(hooks().lastFileDialog(&fd));
+    CHECK(fd.mode == plat::FileDialogDesc::Mode::PickFolder);
+    CHECK_STR(h.settings.downloadsDir, dir);
+    CHECK(d.find(dir.c_str()) != nullptr);
+    ui::View *reset = d.find("Use default");
+    REQUIRE(reset != nullptr);
+    CHECK_STR(h.saved().downloadsDir, dir);
+    CHECK_STR(screens::downloadsFolder(h.ctx), dir);
+    // A file's Save starts there.
+    REQUIRE(hooks().fileDialogRespond({}));
+    screens::saveFile(h.ctx, "a.txt", [](std::string) {});
+    pump();
+    REQUIRE(hooks().lastFileDialog(&fd));
+    CHECK_STR(fd.initialDir, dir);
+
+    // A cancelled pick changes nothing.
+    REQUIRE(hooks().fileDialogRespond({}));
+    h.click(d.find("Change\xE2\x80\xA6"));
+    pump();
+    CHECK_STR(h.settings.downloadsDir, dir);
+
+    h.click(reset);
+    CHECK(h.settings.downloadsDir.empty());
+    CHECK(d.find("Use default") == nullptr);
+    CHECK_STR(h.saved().downloadsDir, "");
+    CHECK_STR(screens::downloadsFolder(h.ctx), system);
+    file::remove(dir);
+    file::remove(path);
+}
+
 TEST("settings: System and Storage controls persist at once") {
     const std::string path = testPath();
     file::remove(path);
@@ -860,10 +1357,35 @@ TEST("settings: System and Storage controls persist at once") {
     CHECK(h.settings.useTray);
     CHECK(minimize->enabled());
     CHECK(minimize->checked());
+    const char *startLabel = "Start in tray";
 #else
+    const char *startLabel = "Start in the menu bar";
+#endif
+    // Start in tray: greyed out and shown off without the tray, the choice kept.
+    auto *start = static_cast<ui::CheckBox *>(d.find(startLabel));
+    REQUIRE(start != nullptr);
+    h.click(start);
+    CHECK(h.settings.startInTray);
+#ifndef __APPLE__
     h.click(d.find("Use tray"));
+#else
+    h.click(d.find("Keep msga in the menu bar"));
+#endif
+    CHECK_FALSE(start->enabled());
+    CHECK_FALSE(start->checked());
+    CHECK(h.settings.startInTray);
+#ifndef __APPLE__
+    h.click(d.find("Use tray"));
+#else
+    h.click(d.find("Keep msga in the menu bar"));
+#endif
+    CHECK(start->checked());
+#ifdef __APPLE__
+    CHECK(d.find("Use tray") == nullptr); // the menu bar's wording instead
+    h.click(d.find("Keep msga in the menu bar"));
     CHECK_FALSE(h.settings.useTray);
-    h.click(d.find("Use tray"));
+    h.click(d.find("Keep msga in the menu bar"));
+    CHECK(h.settings.useTray);
 #endif
     h.click(d.find("Leave my presence to the official Slack apps"));
     CHECK(h.settings.presence == 2);
@@ -880,9 +1402,9 @@ TEST("settings: System and Storage controls persist at once") {
     h.click(gif->eye());
     CHECK_FALSE(gif->masked());
     gif->setText("  giphy-key ");
-    ui::View                       *save = nullptr;
+    ui::View                  *save = nullptr;
     // The GIF picker's Save is the last "Save" on the page.
-    std::function<void(ui::View *)> walk = [&](ui::View *v) {
+    prim::Fn<void(ui::View *)> walk = [&](ui::View *v) {
         if (v->visible() && v->accessibleName() == "Save")
             save = v;
         for (size_t i = 0; i < v->childCount(); ++i)
@@ -895,13 +1417,15 @@ TEST("settings: System and Storage controls persist at once") {
     h.click(save);
     CHECK_STR(h.settings.giphyKey, "giphy-key");
     CHECK(d.find("Key saved.") != nullptr);
-    const shell::Settings r = shell::Settings::load(path);
+    const shell::Settings r = h.saved();
 #ifndef __APPLE__
     CHECK(r.minimizeToTray);
 #endif
     CHECK(r.presence == 2 && !r.slackSession);
     CHECK_STR(r.giphyKey, "giphy-key");
+#ifndef MSGA_PORT // a port build asks the OS for no memory figure (app/diag/mem_stats.h)
     CHECK(d.find("RAM used: \xE2\x80\x94") == nullptr); // a live number
+#endif
 
     d.showPage(SettingsDialog::Page::Storage);
     pump();
@@ -966,7 +1490,7 @@ TEST("settings: Send with Ctrl+Enter makes Enter a new line") {
 }
 
 namespace {
-bool until(const std::function<bool()> &done, int ms = 10000) {
+bool until(const prim::Fn<bool()> &done, int ms = 10000) {
     const double end = app().nowMs() + ms;
     while (!done()) {
         if (app().nowMs() > end)
@@ -1032,7 +1556,7 @@ TEST("settings: Test connection and Fetch models ask the server for its models")
     h.ctx.ai = nullptr;
 }
 
-#ifdef __linux__
+#ifdef MSGA_FREEDESKTOP
 TEST("settings: Check spelling lists the dictionaries; the ticked ones are saved") {
     // Two made-up dictionaries on $DICPATH, beside whatever the system has.
     const std::string dir =
@@ -1065,11 +1589,6 @@ TEST("settings: Check spelling lists the dictionaries; the ticked ones are saved
         d.scroll().ensureVisible(yy);
         pump();
         h.click(yy);
-        ui::View *save = d.find("Save");
-        REQUIRE(save != nullptr);
-        d.scroll().ensureVisible(save);
-        pump();
-        h.click(save);
         CHECK(h.settings.spellCheck);
         CHECK(
             std::find(
@@ -1087,3 +1606,45 @@ TEST("settings: Check spelling lists the dictionaries; the ticked ones are saved
     file::remove(dir);
 }
 #endif
+
+TEST("settings: System → Claude Code says where its sessions run, applied on Apply") {
+    Harness                                          h;
+    std::string                                      dest, msga;
+    std::vector<std::pair<std::string, std::string>> applied;
+    // Only with a Claude Code workspace (the accounts controller's answer).
+    h.sh->claudeHost = [&](std::string *d, std::string *m) {
+        *d = dest;
+        *m = msga;
+        return true;
+    };
+    h.sh->setClaudeHost = [&](const std::string &d, const std::string &m) {
+        applied.emplace_back(d, m);
+        dest = d;
+        msga = m;
+    };
+    SettingsDialog &d = h.open();
+    d.showPage(SettingsDialog::Page::System);
+    pump();
+    REQUIRE(d.find("Runs on") != nullptr);
+    REQUIRE(d.find("This computer") != nullptr);
+    CHECK(d.find("SSH destination") == nullptr); // this computer: no SSH fields
+    h.click(d.find("Another computer over SSH"));
+    auto *field = static_cast<ui::TextField *>(d.find("user@server"));
+    REQUIRE(field != nullptr);
+    CHECK(d.find("SSH destination") != nullptr);
+    h.click(d.find("Apply"));
+    CHECK(applied.empty()); // no destination yet
+    CHECK(d.find("Enter the SSH destination first.") != nullptr);
+    field->setText(" me@box ");
+    h.click(d.find("Apply"));
+    REQUIRE(applied.size() == 1);
+    CHECK_STR(applied[0].first, "me@box");
+    CHECK(applied[0].second.empty());
+    h.click(d.find("Apply"));
+    CHECK(applied.size() == 1);
+    CHECK(d.find("No changes to save.") != nullptr);
+    h.click(d.find("This computer"));
+    h.click(d.find("Apply"));
+    REQUIRE(applied.size() == 2);
+    CHECK(applied[1].first.empty());
+}

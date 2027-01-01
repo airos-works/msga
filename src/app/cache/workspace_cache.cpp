@@ -1,4 +1,5 @@
 #include "app/cache/workspace_cache.h"
+#include "app/cache/workspace_format.h"
 
 #include "app/identity.h"
 #include "app/model/jobs.h"
@@ -6,12 +7,14 @@
 #include "base/crypto.h"
 #include "base/log.h"
 #include "base/str.h"
+#include "base/thread.h"
+#include "net/net.h"
 #include "plat/plat.h"
 
 #include <atomic>
 #include <initializer_list>
 #include <memory>
-#include <mutex>
+#include "prim/fn.h"
 
 namespace cache {
 
@@ -22,8 +25,6 @@ using model::UserRef;
 
 namespace {
 
-constexpr int64_t kVersion = 1;
-
 // clearAll() calls so far: a cache opened before the last one writes nothing
 // (workers check it too).
 std::atomic<uint32_t> g_clearGen{0};
@@ -33,8 +34,8 @@ int                   g_slowDelayMs = WorkspaceCache::kSlowDelayMs;
 // write under way on a worker (it would bring the directory back), and two
 // writes of one file never cross. Never destroyed: a worker may still hold
 // it as the process exits.
-std::mutex &diskMutex() {
-    static std::mutex *m = new std::mutex;
+base::Mutex &diskMutex() {
+    static base::Mutex *m = new base::Mutex;
     return *m;
 }
 
@@ -247,6 +248,7 @@ void fields(IO &io, model::User &u) {
     io.flags({&u.hasTz, &u.active, &u.bot, &u.admin, &u.owner, &u.deleted, &u.stranger});
     io.str(u.realName);
     io.str(u.profileName);
+    io.num(u.statusExpiry);
 }
 
 void fields(IO &io, model::Reaction &r) {
@@ -272,6 +274,7 @@ void fields(IO &io, model::File &f) {
     io.str(f.thumb);
     io.str(f.title);
     io.str(f.transcriptVtt);
+    io.str(f.external);
 }
 
 void fields(IO &io, model::AttachmentField &f) {
@@ -361,6 +364,17 @@ void fields(IO &io, model::Message &m) {
         io.num(x.huddle.startSec);
         io.num(x.huddle.endSec);
         io.flags({&x.huddle.ended});
+        // A call block's call.
+        io.str(x.call.id);
+        io.str(x.call.name);
+        io.str(x.call.displayId);
+        io.str(x.call.icon);
+        users(io, x.call.people);
+        io.num(x.call.startSec);
+        io.num(x.call.endSec);
+        io.flags({&x.call.ended, &x.call.peopleKnown});
+        // A channel's copy of a thread reply: its root.
+        io.num(x.broadcastRoot);
         io.close();
     }
 }
@@ -379,11 +393,23 @@ void fields(IO &io, model::Conversation &c) {
     io.num(c.lastRead);
     io.num(c.latest);
     io.cursors(false);
-    io.flags({&c.starred, &c.muted, &c.member});
+    io.flags({&c.starred, &c.muted, &c.member, &c.extShared});
     io.byte(reinterpret_cast<uint8_t &>(c.notify));
     io.str(c.canvasTitle);
     io.str(c.localName);
     io.str(c.canvasId);
+    // Featured workflows: [trigger, title] each (their descriptions are
+    // looked up again).
+    const size_t n = io.open(c.featuredWorkflows.size());
+    if (io.reading())
+        c.featuredWorkflows.resize(n);
+    for (model::WorkflowLink &w : c.featuredWorkflows) {
+        io.open(2);
+        io.str(w.trigger);
+        io.str(w.title);
+        io.close();
+    }
+    io.close();
 }
 
 // ── Files ───────────────────────────────────────────────────────────────────
@@ -461,18 +487,18 @@ struct WorkspaceCache::Disk {
     };
     std::string              dir;
     uint32_t                 clearGen = 0;
-    std::mutex               mutex; // the members below (never held while writing)
+    base::Mutex              mutex; // the members below (never held while writing)
     std::vector<File>        queue; // oldest first; one entry per file
     std::vector<std::string> failed;
     bool                     draining = false; // a worker is asked to drain
 
     // Writes the queue out, oldest first.
     void drain() {
-        std::lock_guard<std::mutex> io(diskMutex());
+        base::Lock io(diskMutex());
         for (;;) {
             File f;
             {
-                std::lock_guard<std::mutex> lock(mutex);
+                base::Lock lock(mutex);
                 if (queue.empty()) {
                     draining = false;
                     return;
@@ -484,7 +510,7 @@ struct WorkspaceCache::Disk {
                 continue; // Clear cache ran since: nothing more
             if (!file::writeAtomic(file::join(dir, f.name), f.data, 0600, false)) {
                 LOG_WARN("cache", "can't write %s/%s", dir.c_str(), f.name.c_str());
-                std::lock_guard<std::mutex> lock(mutex);
+                base::Lock lock(mutex);
                 failed.push_back(std::move(f.name));
             }
         }
@@ -526,12 +552,12 @@ int64_t WorkspaceCache::diskBytes(plat::App &app) {
 
 void WorkspaceCache::clearAll(plat::App &app) {
     ++g_clearGen;
-    std::lock_guard<std::mutex> io(diskMutex());
+    base::Lock io(diskMutex());
     if (const std::string r = root(app); !r.empty())
         file::removeTree(r);
 }
 
-void WorkspaceCache::diskBytesAsync(plat::App &app, std::function<void(int64_t)> done) {
+void WorkspaceCache::diskBytesAsync(plat::App &app, prim::Fn<void(int64_t)> done) {
     auto bytes = std::make_shared<int64_t>(0);
     model::runInBackground(
         app,
@@ -543,12 +569,12 @@ void WorkspaceCache::diskBytesAsync(plat::App &app, std::function<void(int64_t)>
     );
 }
 
-void WorkspaceCache::clearAllAsync(plat::App &app, std::function<void()> done) {
+void WorkspaceCache::clearAllAsync(plat::App &app, prim::Fn<void()> done) {
     ++g_clearGen; // at once: caches still open write nothing more
     model::runInBackground(
         app,
         [r = root(app)] {
-            std::lock_guard<std::mutex> io(diskMutex());
+            base::Lock io(diskMutex());
             if (!r.empty())
                 file::removeTree(r);
         },
@@ -557,7 +583,7 @@ void WorkspaceCache::clearAllAsync(plat::App &app, std::function<void()> done) {
 }
 
 void WorkspaceCache::remove(plat::App &app, std::string_view key) {
-    std::lock_guard<std::mutex> io(diskMutex());
+    base::Lock io(diskMutex());
     if (const std::string d = dirFor(app, key); !d.empty())
         file::removeTree(d);
 }
@@ -638,6 +664,9 @@ bool WorkspaceCache::load(json::Document *meta) {
         for (const json::Value t : r["muted"])
             if (const ConvRef c = _store.findConversation(t[0].str()); c != model::kNoConv)
                 _store.setThreadMuted(c, t[1].integer(), true);
+        for (const json::Value t : r["hidden"])
+            if (const ConvRef c = _store.findConversation(t[0].str()); c != model::kNoConv)
+                _store.setThreadHidden(c, t[1].integer(), true, t[2].integer());
         for (const json::Value t : r["rem"])
             if (const ConvRef c = _store.findConversation(t[0].str()); c != model::kNoConv)
                 _store.setReminderAt(c, t[1].integer(), t[2].integer());
@@ -653,15 +682,10 @@ bool WorkspaceCache::load(json::Document *meta) {
                 _store.setDraft(c, d[1].integer(), std::string(d[2].str()), std::move(files));
             }
     }
-    // The user groups: their own file, or where meta.json kept them before.
     std::vector<model::Store::Usergroup> ug;
-    bool                                 migrate = false;
     if (readDoc(file::join(_dir, "usergroups.json"), &groups, &hGroups)) {
         _written["usergroups.json"] = hGroups;
         readUsergroups(groups.root()["g"], &ug);
-    } else if (haveMeta) {
-        readUsergroups(m.root()["x"]["ug"], &ug);
-        migrate = !ug.empty();
     }
     if (!ug.empty())
         _store.setUsergroups(std::move(ug));
@@ -682,8 +706,6 @@ bool WorkspaceCache::load(json::Document *meta) {
         _cursorHash[c]     = h.cursors;
     }
     observe();
-    if (migrate) // the new file now; meta.json drops them with its next write
-        mark(kGroups | kMeta);
     LOG_INFO(
         "cache",
         "%s: %zu conversations, %zu users from the cache",
@@ -721,8 +743,10 @@ Ts WorkspaceCache::loadMessages(ConvRef c) {
         fields(io, m);
         if (m.ts <= 0)
             continue;
-        if (m.isReply())
-            m.threadTs = 0; // a top-level list: a page must not mix in replies
+        if (m.isReply()) { // a top-level list: a page must not mix in replies
+            m.extras().broadcastRoot = m.threadTs;
+            m.threadTs               = 0;
+        }
         page.push_back(std::move(m));
     }
     if (page.empty())
@@ -863,8 +887,8 @@ void WorkspaceCache::write(const char *name, std::string data) {
     _written[name] = h;
     Disk &d        = *_disk;
     {
-        std::lock_guard<std::mutex> lock(d.mutex);
-        bool                        queued = false;
+        base::Lock lock(d.mutex);
+        bool       queued = false;
         for (Disk::File &f : d.queue)
             if (f.name == name) { // still waiting: the newer bytes instead
                 f.data = std::move(data);
@@ -903,14 +927,32 @@ void WorkspaceCache::writePending() {
         return;
     {
         // A write that failed is tried again with the next bytes, same or not.
-        Disk                       &d = *_disk;
-        std::lock_guard<std::mutex> lock(d.mutex);
+        Disk      &d = *_disk;
+        base::Lock lock(d.mutex);
         for (const std::string &name : d.failed)
             _written.erase(name);
         d.failed.clear();
     }
     const model::Store &s = _store;
     if (dirty & kConvs) {
+        // A permalink identifies a workspace by hostname. Keep just its public identity
+        // with the cached roster so a reader can verify links while the app is closed.
+        net::Url url;
+        if (s.workspaceId.starts_with("T") && url.parse(s.workspaceUrl) && url.scheme == "https" &&
+            url.port == 443 && url.host.ends_with(".slack.com")) {
+            json::Writer identity;
+            identity.beginObject()
+                .key("v")
+                .value(kVersion)
+                .key("id")
+                .value(s.workspaceId)
+                .key("name")
+                .value(s.workspaceName)
+                .key("host")
+                .value(url.host)
+                .endObject();
+            write("workspace.json", identity.take());
+        }
         // {"v":1,"c":[record,…]}, each record hashed as it goes: a later
         // Meta that leaves a record as it is writes nothing.
         json::Writer w;
@@ -979,10 +1021,15 @@ void WorkspaceCache::writePending() {
         for (const std::string &g : s.myGroups)
             w.value(g);
         w.endArray();
-        for (int k = 0; k < 2; ++k) { // muted threads, reminders
-            w.key(k ? "rem" : "muted").beginArray();
-            for (const model::Store::Mark &m : k ? s.reminders() : s.mutedThreads()) {
-                if (m.conv >= s.conversationCount())
+        // Muted threads, reminders, hidden threads (not those a reply
+        // brought back).
+        static constexpr const char *kMarks[] = {"muted", "rem", "hidden"};
+        for (int k = 0; k < 3; ++k) {
+            w.key(kMarks[k]).beginArray();
+            for (const model::Store::Mark &m : k == 0   ? s.mutedThreads()
+                                               : k == 1 ? s.reminders()
+                                                        : s.hiddenThreadMarks()) {
+                if (m.conv >= s.conversationCount() || (k == 2 && !s.threadHidden(m.conv, m.ts)))
                     continue;
                 w.beginArray().value(s.conversation(m.conv).id).value(int64_t(m.ts));
                 if (k)

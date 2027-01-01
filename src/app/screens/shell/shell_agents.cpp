@@ -17,6 +17,7 @@
 #include "screens/shell/recent_folders.h"
 #include "screens/shell/session_dialogs.h"
 #include "screens/shell/shell.h"
+#include "screens/shell/shell_dialogs.h"
 #include "screens/shell/teammate_page.h"
 #include "screens/shell/typing_indicator.h"
 
@@ -48,7 +49,7 @@ void Shell::buildTeammatePage(View *stack) {
     _teammatePage->onFolderChanged = [this] {
         // ↑'s history for the folder: asked now, so a first look reads it
         // ahead on a worker rather than at the first ↑.
-        _ctx.backend.folderPromptHistory(_teammatePage->folder());
+        _ctx.backend().folderPromptHistory(_teammatePage->folder());
         applyTeammateComposer();
         if (teammateOpen()) // a folder picked: ready to write
             _composer->edit().focus();
@@ -65,7 +66,7 @@ bool Shell::teammateOpen() const {
 // ── The Sessions "+" ────────────────────────────────────────────────────────
 
 void Shell::openSessionFinder() {
-    if (!_ctx.backend.capabilities().agentSessions)
+    if (!_ctx.backend().capabilities().agentSessions)
         return;
     std::weak_ptr<int> alive = _agentAlive;
     showSessionFinder(
@@ -75,7 +76,7 @@ void Shell::openSessionFinder() {
         [this, alive](const std::string &id) {
             if (alive.expired())
                 return;
-            const ConvRef conv = _ctx.backend.addFoundSession(id);
+            const ConvRef conv = _ctx.backend().addFoundSession(id);
             if (conv == kNoConv) {
                 showError(tr("That session is gone: Claude Code no longer has it."));
                 return;
@@ -98,7 +99,7 @@ void Shell::openSessionFinder() {
 // Pick the directory the new session works in, and open its conversation
 // (listed when done runs). The session itself starts with the first message.
 void Shell::startAgentSession(bool skipPermissionChecks) {
-    if (!_ctx.backend.capabilities().agentSessions)
+    if (!_ctx.backend().capabilities().agentSessions)
         return;
     plat::FileDialogDesc d;
     d.mode       = plat::FileDialogDesc::Mode::PickFolder;
@@ -109,15 +110,18 @@ void Shell::startAgentSession(bool skipPermissionChecks) {
                        ? _ctx.app.platform().standardDir(plat::StandardDir::Home)
                        : _settings.claudeLastDir;
     std::weak_ptr<int> alive = _agentAlive;
-    screens::fileDialog(
-        _ctx, std::move(d), [this, alive, skipPermissionChecks](std::vector<std::string> paths) {
+    pickAgentFolder(
+        _ctx,
+        _win,
+        std::move(d),
+        [this, alive, skipPermissionChecks](std::vector<std::string> paths) {
             if (alive.expired() || paths.empty() || paths.front().empty())
                 return;
             const std::string dir   = paths.front();
             _settings.claudeLastDir = dir;
             saveSettingsSoon();
             // The generalist; a specialist is written to on its page.
-            _ctx.backend.startAgentSession(
+            _ctx.backend().startAgentSession(
                 dir,
                 skipPermissionChecks,
                 {},
@@ -142,7 +146,7 @@ void Shell::startAgentSession(bool skipPermissionChecks) {
 void Shell::openTeammate(const std::string &role) {
     if (!_teammatePage || !_signedIn)
         return;
-    const auto       team = _ctx.backend.agentRoles();
+    const auto       team = _ctx.backend().agentRoles();
     const AgentRole *mate = findRole(team, role);
     if (!mate)
         return;
@@ -169,7 +173,10 @@ void Shell::openTeammate(const std::string &role) {
             }
     _phoneView = PhoneView::Chat;
     applyLayout();
-    focusComposer(*_composer);
+    if constexpr (kMobile)
+        showPane(false);
+    else
+        focusComposer(*_composer);
 }
 
 // Leaving the page (a conversation opens, the workspace goes): what was typed
@@ -227,7 +234,7 @@ bool Shell::startSessionWithTeammate() {
     _composer->edit().clear();
     _composer->clearAttachments();
     std::weak_ptr<int> alive = _agentAlive;
-    _ctx.backend.startAgentSession(
+    _ctx.backend().startAgentSession(
         dir, false, role, [this, alive, dir, text, files](ConvRef conv, const std::string &err) {
             if (alive.expired())
                 return;
@@ -242,9 +249,9 @@ bool Shell::startSessionWithTeammate() {
             // open it, then the text is its first message.
             open(conv);
             if (files.empty())
-                _ctx.backend.send(conv, text, 0, nullptr);
+                _ctx.backend().send(conv, text, 0, nullptr);
             else
-                _ctx.backend.sendWithFiles(conv, text, 0, files, nullptr);
+                _ctx.backend().sendWithFiles(conv, text, 0, files, nullptr);
         }
     );
     return true;
@@ -264,16 +271,15 @@ void Shell::prefillTeammate(
             text = str::concat({_composer->mrkdwn(), "\n", text});
         loadMrkdwn(_composer->edit(), _ctx.store(), text);
     }
-    _composer->addAttachments(paths); // skips the ones attached already
-    _composer->edit().focus();
+    _composer->attachFiles(paths); // skips the ones attached already
 }
 
 void Shell::refreshTeammates() {
     _sidebar->rebuild();
     if (!teammateOpen())
         return;
-    const auto team = _ctx.backend.capabilities().agentSessions ? _ctx.backend.agentRoles()
-                                                                : std::vector<AgentRole>{};
+    const auto team = _ctx.backend().capabilities().agentSessions ? _ctx.backend().agentRoles()
+                                                                  : std::vector<AgentRole>{};
     // The page shows the teammate as it is now — or, once it's off the team,
     // the Generalist.
     if (const AgentRole *r = findRole(team, _teammatePage->teammate().id)) {
@@ -295,7 +301,7 @@ void Shell::editTeammate(const std::string &id) {
         role.glyph = "pen-tool"; // a starting point, changed in the dialog
         role.color = 0x0e8c9a;
     } else {
-        const auto       team = _ctx.backend.agentRoles();
+        const auto       team = _ctx.backend().agentRoles();
         const AgentRole *r    = findRole(team, id);
         if (!r)
             return;
@@ -306,12 +312,12 @@ void Shell::editTeammate(const std::string &id) {
         if (alive.expired())
             return;
         if (restore) {
-            _ctx.backend.restoreAgentRole(id);
+            _ctx.backend().restoreAgentRole(id);
             refreshTeammates();
             return;
         }
         std::string       error;
-        const std::string saved = _ctx.backend.saveAgentRole(edited, &error);
+        const std::string saved = _ctx.backend().saveAgentRole(edited, &error);
         if (saved.empty()) {
             showError(error);
             return;
@@ -323,12 +329,12 @@ void Shell::editTeammate(const std::string &id) {
 }
 
 void Shell::restoreTeammate(const std::string &id) {
-    _ctx.backend.restoreAgentRole(id);
+    _ctx.backend().restoreAgentRole(id);
     refreshTeammates();
 }
 
 void Shell::removeTeammate(const std::string &id) {
-    const auto       team = _ctx.backend.agentRoles();
+    const auto       team = _ctx.backend().agentRoles();
     const AgentRole *r    = findRole(team, id);
     if (!r || r->name.empty())
         return;
@@ -336,7 +342,7 @@ void Shell::removeTeammate(const std::string &id) {
     showRemoveTeammateDialog(_win, r->name, [this, alive, id] {
         if (alive.expired())
             return;
-        _ctx.backend.removeAgentRole(id);
+        _ctx.backend().removeAgentRole(id);
         refreshTeammates();
     });
 }

@@ -51,7 +51,9 @@ const char *kWorkspace = R"({
      {"type": "message", "ts": "1700000002.000000", "user": "UME", "text": "second"},
      {"type": "message", "ts": "1700000001.000000", "user": "UMIRA", "text": "first",
       "files": [{"id": "F1", "name": "cat.png", "mimetype": "image/png",
-                 "url_private": "https://files/cat.png", "original_w": 16, "original_h": 9}]}]}
+                 "url_private": "https://files/cat.png", "original_w": 16, "original_h": 9},
+                {"id": "F2", "name": "Terms", "pretty_type": "Google Docs", "is_external": true,
+                 "external_url": "https://docs.google.com/document/d/X/edit"}]}]}
 })";
 
 int count(std::string_view method) {
@@ -135,6 +137,7 @@ void coldStart() {
     });
     e.store.setAiTranscript("F1", "Hello there", "OpenAI"); // "Transcribe with AI"
     e.store.setThreadMuted(general, model::parseTs("1700000002.000000"), true);
+    e.store.setThreadHidden(general, model::parseTs("1700000002.000000"), true, 42);
     e.store.setDraft(general, 0, "half a thought", {"/tmp/a.txt"});
 }
 
@@ -148,6 +151,14 @@ TEST("slack cache: a cold start writes it, a warm start shows it before the netw
     for (const char *f :
          {"roster.json", "users.json", "emoji.json", "meta.json", "messages/C1.json"})
         CHECK(file::exists(file::join(dir, f)));
+
+    std::string workspace;
+    REQUIRE(file::readAll(file::join(dir, "workspace.json"), &workspace));
+    json::Document identity;
+    REQUIRE(identity.parse(workspace));
+    CHECK_STR(identity.root()["id"].str(), "T1");
+    CHECK_STR(identity.root()["name"].str(), "Lumen");
+    CHECK_STR(identity.root()["host"].str(), "lumen.slack.com");
 
     // While we were away: a new channel, a message deleted and one added.
     // And a slow Slack: auth.test takes its time.
@@ -179,6 +190,9 @@ TEST("slack cache: a cold start writes it, a warm start shows it before the netw
     CHECK_STR(e.store.emojiFor("yay").image, "https://e/party.png");
     REQUIRE(e.store.myGroups.size() == 1);
     CHECK(e.store.threadMuted(e.conv("C1"), model::parseTs("1700000002.000000")));
+    CHECK(e.store.threadHidden(e.conv("C1"), model::parseTs("1700000002.000000")));
+    REQUIRE(e.store.hiddenThreadMarks().size() == 1);
+    CHECK(e.store.hiddenThreadMarks()[0].value == 42); // the newest reply it was hidden at
     REQUIRE(e.store.aiTranscript("F1") != nullptr);
     CHECK_STR(e.store.aiTranscript("F1")->text, "Hello there");
     CHECK_STR(e.store.aiTranscript("F1")->by, "OpenAI");
@@ -193,8 +207,9 @@ TEST("slack cache: a cold start writes it, a warm start shows it before the netw
     REQUIRE(general.messages.size() == 3);
     CHECK(!general.hasMoreBefore); // the cache held the whole history
     CHECK_STR(general.messages[0].text, "first");
-    REQUIRE(general.messages[0].files().size() == 1);
+    REQUIRE(general.messages[0].files().size() == 2);
     CHECK_STR(general.messages[0].files()[0].path, "https://files/cat.png");
+    CHECK_STR(general.messages[0].files()[1].external, "https://docs.google.com/document/d/X/edit");
     REQUIRE(general.messages[2].reactions.size() == 1);
     CHECK(general.messages[2].reactions[0].users[0] == e.store.me);
     CHECK(general.messages[1].user == e.store.me);
@@ -211,6 +226,38 @@ TEST("slack cache: a cold start writes it, a warm start shows it before the netw
         3000
     ));
     CHECK_STR(e.c("C1").messages[1].text, "third"); // "second" was deleted
+}
+
+// "Replied to a thread: …" on a reply also sent to the channel comes back
+// from the cache too: its thread's root is kept with it.
+TEST("slack cache: a reply also sent to the channel keeps its thread's root") {
+    if (!haveServer())
+        return;
+    wipe();
+    {
+        Env e;
+        set(R"({"conversations.history": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000003.000000", "thread_ts": "1700000001.000000",
+               "user": "UME", "text": "also here", "subtype": "thread_broadcast"},
+              {"type": "message", "ts": "1700000001.000000", "thread_ts": "1700000001.000000",
+               "user": "UMIRA", "text": "root", "reply_count": 1}]}})");
+        REQUIRE(e.connect());
+        e.be->setActiveConversation(e.conv("C1"), 0);
+        bool done = false;
+        e.be->loadHistory(e.conv("C1"), 0, [&](bool, const std::string &) { done = true; });
+        REQUIRE(pumpUntil([&] { return done; }));
+        REQUIRE(e.c("C1").messages.size() == 2);
+    }
+    Env e(false);
+    REQUIRE(e.warm);
+    const model::Conversation &general = e.c("C1");
+    e.be->setActiveConversation(e.conv("C1"), 0); // its cached page shows at once
+    REQUIRE(general.messages.size() == 2);
+    const model::Message &copy = general.messages[1];
+    CHECK_STR(copy.text, "also here");
+    CHECK(copy.threadTs == 0);
+    REQUIRE(copy.extra);
+    CHECK(copy.extra->broadcastRoot == model::parseTs("1700000001.000000"));
 }
 
 TEST("slack cache: a presence flip doesn't re-serialise users.json; a profile change does") {
@@ -327,7 +374,7 @@ TEST("slack cache: reminder previews persist, so a restart doesn't fetch them ag
     CHECK(it->thread == 0);
 }
 
-TEST("slack cache: user groups have a file of their own; meta.json's old copy moves there") {
+TEST("slack cache: user groups have a file of their own") {
     if (!haveServer())
         return;
     coldStart();
@@ -339,32 +386,22 @@ TEST("slack cache: user groups have a file of their own; meta.json's old copy mo
     CHECK(text.find("\"S1\"") != std::string::npos);
     REQUIRE(file::readAll(meta, &text));
     CHECK(text.find("\"ug\"") == std::string::npos);
-
-    // A cache from before: the groups only in meta.json's "x"."ug".
-    REQUIRE(file::remove(groups));
-    const size_t x = text.find("\"x\":{");
-    REQUIRE(x != std::string::npos);
-    text.insert(x + 5, R"("ug":[["S7","old","Old",["UME"]]],)");
-    REQUIRE(file::writeAtomic(meta, text));
     {
         Env e(false);
         REQUIRE(e.warm);
-        const model::Store::Usergroup *g = e.store.findUsergroup("S7");
-        REQUIRE(g);
-        CHECK_STR(g->handle, "old");
-        CHECK(e.store.myGroups.size() == 1);
+        CHECK(e.store.findUsergroup("S1") != nullptr);
         // A reminder is app-local: meta.json follows it.
         e.store.setReminderAt(e.conv("C1"), model::parseTs("1700000002.000000"), 1900000000);
-        REQUIRE(pumpUntil([&] { return file::exists(groups); }, 3000));
+        REQUIRE(pumpUntil(
+            [&] {
+                return file::readAll(meta, &text) && text.find("1900000000") != std::string::npos;
+            },
+            3000
+        ));
     }
-    REQUIRE(file::readAll(groups, &text));
-    CHECK(text.find("\"S7\"") != std::string::npos);
-    REQUIRE(file::readAll(meta, &text));
-    CHECK(text.find("\"ug\"") == std::string::npos);
-    CHECK(text.find("1900000000") != std::string::npos);
     Env again(false);
     REQUIRE(again.warm);
-    CHECK(again.store.findUsergroup("S7") != nullptr);
+    CHECK(again.store.findUsergroup("S1") != nullptr);
     CHECK(
         again.store.reminderAt(again.conv("C1"), model::parseTs("1700000002.000000")) == 1900000000
     );
@@ -630,6 +667,88 @@ TEST("slack cache: both names and Slack's Names answer show before the network d
     wipe();
 }
 
+TEST("slack cache: mutes set here before Slack's list was read stay, and only here") {
+    if (!haveServer())
+        return;
+    wipe();
+    ctl("POST", "/_ctl/reset");
+    set(kWorkspace);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {}}})");
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        // What a build without the sync kept: a mute Slack never heard of.
+        e.store.updateConversation(e.conv("C1"), [](model::Conversation &c) { c.muted = true; });
+    }
+    // The first start that reads Slack's list (D1 muted there): the old
+    // mute stays, and nothing is written to Slack for it.
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "D1"}},
+            "users.prefs.set": {"ok": true}})");
+    {
+        Env e(false);
+        REQUIRE(e.warm);
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] { return e.c("D1").muted; }, 3000));
+        CHECK(e.c("C1").muted);
+        CHECK(count("users.prefs.set") == 0);
+    }
+    // Next start: still kept (meta.json), and an unmute here retires it with
+    // no write either (Slack's list never had it).
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] { return e.c("D1").muted; }, 3000));
+        CHECK(e.c("C1").muted);
+        const int gets = count("users.prefs.get");
+        e.be->setMuted(e.conv("C1"), false);
+        // The unmute's read (another of the connect's own may land too).
+        REQUIRE(pumpUntil([&] { return count("users.prefs.get") > gets; }, 5000));
+        fakeslack::pumpFor(150);
+        CHECK(!e.c("C1").muted);
+        CHECK(count("users.prefs.set") == 0);
+    }
+    // Gone for good; Slack's unmute of D1 now shows too.
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": ""}}})");
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] { return !e.c("D1").muted; }, 3000));
+        CHECK(!e.c("C1").muted);
+    }
+    wipe();
+}
+
+TEST("slack cache: unmuting a local-only mute holds even when Slack refuses the batch") {
+    if (!haveServer())
+        return;
+    wipe();
+    ctl("POST", "/_ctl/reset");
+    set(kWorkspace);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {}}})");
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        e.store.updateConversation(e.conv("C1"), [](model::Conversation &c) { c.muted = true; });
+    }
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "D1"}},
+            "users.prefs.set": {"ok": false, "error": "invalid_prefs"}})");
+    Env e(false);
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.c("D1").muted; }, 3000));
+    REQUIRE(e.c("C1").muted); // local-only
+    // A first cycle out (D1), then C1's unmute in one batch with a real
+    // change (D1 again), which Slack refuses.
+    e.be->setMuted(e.conv("D1"), false);
+    e.be->setMuted(e.conv("D1"), true);
+    e.be->setMuted(e.conv("D1"), false);
+    e.be->setMuted(e.conv("C1"), false);
+    REQUIRE(pumpUntil([&] { return count("users.prefs.set") == 2; }, 5000));
+    fakeslack::pumpFor(200);
+    CHECK(e.c("D1").muted);  // Slack refused: its list stands
+    CHECK(!e.c("C1").muted); // never needed Slack
+    wipe();
+}
+
 TEST("slack cache: a users.list under a day old stands in; a warm start lists no users") {
     if (!haveServer())
         return;
@@ -652,6 +771,75 @@ TEST("slack cache: a users.list under a day old stands in; a warm start lists no
     REQUIRE(pumpUntil([&] { return !e.store.user(e.c("D2").dmUser).placeholder; }, 3000));
     CHECK_STR(e.store.displayName(e.conv("D2")), "New Hire");
     CHECK(count("users.list") == 0);
+    wipe();
+}
+
+// Slack's listings still carry a closed IM: the close is ours to remember.
+TEST("slack cache: a DM closed here stays closed across restarts until something newer comes") {
+    if (!haveServer())
+        return;
+    wipe();
+    {
+        Env e;
+        set(R"({"conversations.close": {"ok": true}})");
+        REQUIRE(e.connect());
+        REQUIRE(e.c("D1").member);
+        e.be->leave(e.conv("D1"));
+        REQUIRE(pumpUntil([&] { return count("conversations.close") == 1; }));
+    }
+    {
+        Env e(false); // users.conversations still lists D1
+        REQUIRE(e.warm);
+        REQUIRE(e.connect());
+        CHECK_FALSE(e.c("D1").member);
+    }
+    // A message came while away: the listing's latest is past the close.
+    set(R"({"users.conversations": {"ok": true, "channels": [
+              {"id": "C1", "name": "general", "is_channel": true, "is_member": true},
+              {"id": "D1", "is_im": true, "user": "UMIRA", "latest": "4000000000.000100"}],
+            "response_metadata": {"next_cursor": ""}}})");
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        CHECK(e.c("D1").member);
+    }
+    set(kWorkspace); // no latest again: reopened, it isn't closed again
+    set(R"({"client.counts": {"ok": true, "channels": [], "mpims": [], "ims": []}})");
+    {
+        Env e(false);
+        REQUIRE(e.connect());
+        CHECK(e.c("D1").member);
+        // Closed again; client.counts then shows a newer message: open at once.
+        e.be->leave(e.conv("D1"));
+        REQUIRE(pumpUntil([&] { return count("conversations.close") == 2; }));
+        CHECK_FALSE(e.c("D1").member);
+        set(R"({"client.counts": {"ok": true, "channels": [], "mpims": [], "ims": [
+                  {"id": "D1", "latest": "4000000000.000200", "dm_count": 1}]}})");
+        REQUIRE(pumpUntil([&] { return e.c("D1").member; }, 5000));
+    }
+    {
+        Env e(false); // ...and stays open across a restart
+        REQUIRE(e.connect());
+        CHECK(e.c("D1").member);
+    }
+    wipe();
+}
+
+// Slack refused the close: the DM is back and nothing is remembered.
+TEST("slack cache: a refused close is forgotten") {
+    if (!haveServer())
+        return;
+    wipe();
+    {
+        Env e;
+        set(R"({"conversations.close": {"ok": false, "error": "not_allowed"}})");
+        REQUIRE(e.connect());
+        e.be->leave(e.conv("D1"));
+        REQUIRE(pumpUntil([&] { return count("conversations.close") >= 1 && e.c("D1").member; }));
+    }
+    Env e(false);
+    REQUIRE(e.connect());
+    CHECK(e.c("D1").member);
     wipe();
 }
 

@@ -5,12 +5,16 @@ add_library(msga_screens_messages STATIC
     rich.cpp
     table_view.cpp
     rows.cpp
+    rows_model.cpp
     audio_card.cpp
     message_list.cpp
+    message_list_model.cpp
     thread_panel.cpp
     thread_export.cpp
+    add_emoji.cpp
     emoji_picker.cpp
     message_dialogs.cpp
+    pdf_pages.cpp
     summary.cpp
 )
 # The scroll torture test (msga --debug-scroll): demo workspace only.

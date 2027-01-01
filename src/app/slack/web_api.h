@@ -7,7 +7,7 @@
 #include "base/json.h"
 #include "net/net.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -27,7 +27,15 @@ struct Auth {
     // "https://team.slack.com/api/" for session workspaces (a Grid session
     // token only resolves on its own workspace host); "" = kApiBase.
     std::string base;
+
+    // For enterprise grid workspaces
+    std::string orgToken;
+    std::string orgBase;
+    std::string orgTeamId;
 };
+
+// "https://host/…" → "https://host/api/"; "" when it is not an https URL.
+std::string hostApiBase(std::string_view url);
 
 // Where calls go: MSGA_SLACK_API_BASE (tests point it at a local fake;
 // one process may run several), else auth.base, else kApiBase.
@@ -38,7 +46,7 @@ std::string apiBase(const Auth &auth);
 // "timeout" …, see net::Response::error), or "bad_json". The document is
 // the parsed answer either way (empty on transport failures). An HTTP 429
 // answers {"ok":false,"error":"ratelimited","retry_after":<Retry-After secs>}.
-using ApiDone = std::function<void(const json::Document &doc, const std::string &error)>;
+using ApiDone = prim::Fn<void(const json::Document &doc, const std::string &error)>;
 
 // The one classification of an ApiDone error both the read queue and the
 // write actions use. A transport failure: no answer at all (net's "dns",
@@ -46,6 +54,8 @@ using ApiDone = std::function<void(const json::Document &doc, const std::string 
 // without ": detail") or one that isn't Slack's ("bad_json": a proxy's 5xx
 // or HTML gateway page). The request may or may not have reached Slack.
 bool isTransportError(const std::string &error);
+// Failed to reach the server or lost the connection before its response arrived.
+bool isConnectionError(const std::string &error);
 // Slack's own "likely a transient issue on our end" codes.
 bool isTransientSlackError(const std::string &error);
 // The endpoint itself is refused for this token (an internal method on
@@ -57,6 +67,9 @@ bool isAuthError(const std::string &error);
 // The retry backoff: 1 s, 2 s, 4 s … capped at 60 s, for retry `attempt`
 // (0-based).
 int  retryBackoffMs(int attempt);
+
+// Appends key=value to a form body, percent-encoded, "&"-joined.
+void addParam(std::string &form, std::string_view key, std::string_view value);
 
 net::RequestId apiCall(
     net::Client &client, const Auth &auth, std::string_view method, std::string form, ApiDone done
@@ -89,5 +102,9 @@ struct TeamAuth {
 };
 const Auth *
 downloadAuth(std::string_view url, const std::vector<TeamAuth> &signedIn, const Auth *onScreen);
+// `auth`'s headers for a GET of a file at `url`, by downloadAuth's rule: a
+// remote file names any address its sharer likes, which must not get them.
+// (The API's own origin counts too: tests stand in for Slack there.)
+void addFileAuthHeaders(std::vector<net::Header> &headers, const Auth &auth, std::string_view url);
 
 } // namespace slack

@@ -11,14 +11,14 @@
 //    bus and the fakes, blocking; the address must carry no guid).
 //  - with $PLAT_PROBE_NO_SERVICES set (nothing on the buses): a file dialog
 //    answers {} at once and networkOnline() stays unknown; nothing else runs.
-// Built by src/linux/services.cmake, run by plat-selftest-linux-services.sh.
+// Built by src/freedesktop/services.cmake, run by plat-selftest-linux-services.sh.
 #include "plat/plat.h"
 #include "plat/testing.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
+#include "prim/fn.h"
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,7 +33,7 @@ int                  g_themeChanges = 0;
 int                  g_failures     = 0;
 std::vector<Event>   g_events;
 
-bool pumpUntil(const std::function<bool()> &pred, int ms) {
+bool pumpUntil(const prim::Fn<bool()> &pred, int ms) {
     const auto end = Clock::now() + std::chrono::milliseconds(ms);
     while (!pred() && Clock::now() < end)
         g_app->pump(10);
@@ -125,8 +125,9 @@ void checkActivationTokens() {
         return;
     }
     g_events.clear();
-    const uint64_t id = g_app->notify({.title = "token", .body = "click me"});
-    report(id && hooks->notificationInvoke(id, ""), "notification clicked through the fake server");
+    const uint64_t id = 1;
+    const bool     ok = g_app->notify(id, {.title = "token", .body = "click me"});
+    report(ok && hooks->notificationInvoke(id, ""), "notification clicked through the fake server");
     const Event *e = nullptr;
     pumpUntil(
         [&] {

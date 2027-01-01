@@ -30,53 +30,33 @@
 
 #include "screens/common/context.h"
 #include "screens/shell/avatars.h"
+#include "screens/shell/sidebar_model.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace shell {
 
-// The notification window: a message older than this never notifies, and a
-// conversation idle for longer neither badges nor counts.
-inline constexpr int64_t kMaxNotifyAgeSecs = 30 * 86400; // 30 days
-
-// A workspace's share of the tray dot, the launcher badge and its rail
-// tile's dot: `important` = unread direct
-// messages + mentions (an agent workspace: only what needs you, its
-// answers), `unread` = other unread activity in channels on "All new posts"
-// (`fallback`: the global level). Muted, "Nothing", left and closed
-// conversations, and ones idle past the notification window, count for
-// neither.
-struct Attention {
-    int  important = 0;
-    bool unread    = false;
-    int  dot() const { return important > 0 ? 2 : unread ? 1 : 0; } // 0, 1 blue, 2 red
-    bool operator==(const Attention &) const = default;
-};
-Attention
-workspaceAttention(const model::Store &store, model::NotifyLevel fallback, int64_t nowSecs);
-
-// The liveness filter, shared by the sidebar and the
-// quick switcher: a DM outlives its peer (the service never prunes it), so
-// one whose peer was deactivated or never resolves to a name is not listed.
-// A peer not loaded yet (a placeholder) is let through.
-bool deadDm(const model::Store &store, const model::Conversation &c);
-
 // How a section orders its rows: as listed (the service's order, a custom
 // section's own), by name, or most recent activity first; unreads on top
-// lifts the bold rows over the rest, each part in that order.
+// lifts the bold rows over the rest, mentions on top the rows with a red
+// count (a mention, an unread direct message) over those, each part in that
+// order.
 struct SectionSort {
     enum class By : uint8_t { Default, Alpha, Recent };
-    By                 by           = By::Default;
-    bool               unreadsFirst = false;
-    bool               plain() const { return by == By::Default && !unreadsFirst; }
-    bool               operator==(const SectionSort &) const = default;
-    // "alpha", "recent,unreads"… ("" = plain); unknown parts are ignored.
-    std::string        encode() const;
+    By          by            = By::Default;
+    bool        unreadsFirst  = false;
+    bool        mentionsFirst = false;
+    bool        plain() const { return by == By::Default && !unreadsFirst && !mentionsFirst; }
+    bool        operator==(const SectionSort &) const = default;
+    // "alpha", "recent,unreads,mentions"… ("" = plain); unknown parts are
+    // ignored.
+    std::string encode() const;
     static SectionSort decode(std::string_view s);
 };
 
@@ -91,10 +71,30 @@ public:
     Sidebar(screens::Context &ctx, Avatars &avatars);
     ~Sidebar() override;
 
+    // A section header's kind. Every Custom section (Store::sections) shares
+    // this one value, told apart by sectionId. Team lists teammates, not
+    // conversations.
+    enum Kind : uint8_t {
+        Starred,
+        Channels,
+        Direct,
+        Apps,
+        Team,
+        Custom,
+        External,
+        Vip,
+        Drafts,
+        KindCount
+    };
+
     // The Settings → Appearance / Notifications choices the list follows.
     struct Filters {
         int                relevantDays   = 14;
         bool               showAgentsApps = true, unreadsOnly = false;
+        bool               externalSection = true; // off: Connect chats stay in Channels / DMs
+        bool               unreadsOnlyAppliesToCustomSections = false;
+        bool               unreadsOnlyAppliesToStarred        = false;
+        bool               directAndExternalFirst             = false;
         bool               highlightMentionsOnly = true; // "Highlight mentions-only channels…"
         model::NotifyLevel defaultLevel          = model::NotifyLevel::All;
         bool               operator==(const Filters &) const = default;
@@ -105,21 +105,35 @@ public:
     // persists it (Settings::visitedAt) whenever onVisitedChanged fires.
     using VisitStamps = std::unordered_map<std::string, int64_t>; // conv id → epoch secs
 
-    void                  setVisited(VisitStamps stamps);
-    const VisitStamps    &visited() const { return _visited; }
-    void                  clearVisited(); // Settings → "Clear state"
-    std::function<void()> onVisitedChanged;
+    void               setVisited(VisitStamps stamps);
+    const VisitStamps &visited() const { return _visited; }
+    void               clearVisited(); // Settings → "Clear state"
+    prim::Fn<void()>   onVisitedChanged;
     // Each section's sort by its key (sectionKey; plain ones left out). The
     // shell keeps them per workspace and sets them on a switch;
     // onSortsChanged fires when the section menu changed one.
     using Sorts = std::unordered_map<std::string, SectionSort>;
-    void                  setSorts(Sorts sorts);
-    const Sorts          &sorts() const { return _sorts; }
-    std::function<void()> onSortsChanged;
-    void                  setSort(const std::string &key, SectionSort sort);
-    // A section's key: a custom one's id, "#starred", "#channels",
-    // "#direct", "#apps" for the built-ins ("" for the Team).
-    static std::string    sectionKey(int kind, const std::string &id);
+    void             setSorts(Sorts sorts);
+    const Sorts     &sorts() const { return _sorts; }
+    prim::Fn<void()> onSortsChanged;
+    void             setSort(const std::string &key, SectionSort sort);
+    // The sections the user collapsed, by key (sectionKey; only collapsed
+    // ones listed). The shell keeps them per workspace and sets them when one
+    // opens; onCollapsedChanged fires when a header click changed them, or a
+    // custom section in them was deleted (onSortsChanged likewise for the
+    // sorts). A section opened up to show the chat being opened stays
+    // collapsed here: that is no choice of the user's, and it lasts until the
+    // next set.
+    using Collapsed = std::unordered_map<std::string, bool>;
+    void               setCollapsed(Collapsed collapsed);
+    // The Store open at the last setCollapsed goes (detached): nothing is
+    // pruned against the open one until the next set.
+    void               forgetStore();
+    const Collapsed   &collapsed() const { return _collapsed; }
+    prim::Fn<void()>   onCollapsedChanged;
+    // A section's key: a custom one's id, a "#"-prefixed name for every
+    // other built-in.
+    static std::string sectionKey(Kind kind, const std::string &id);
 
     void                        rebuild();                   // from the Store (roster changed)
     // Rows for fingers (the phone and tablet layouts): at least `target` px
@@ -127,6 +141,11 @@ public:
     // desktop's. Rebuilds the rows when it changes.
     void                        setTouchRows(float target);
     float                       rowHeight() const; // tests
+    // The main window shown or not (hidden to the tray, minimized): while
+    // it isn't, a rebuild that can wait (a move, a peer's new status) only
+    // marks the list stale, and showing it rebuilds once. A Roster change
+    // still rebuilds at once: the rows must never point past the Store.
+    void                        setWindowShown(bool shown);
     void                        select(model::ConvRef conv); // highlight only (kNoConv clears)
     model::ConvRef              selected() const { return _selected; }
     // Conversations in on-screen order (the quick switcher's empty query).
@@ -134,14 +153,18 @@ public:
 
     // What a row shows (tests, and the tray/badge code).
     struct RowState {
-        bool exists = false, visible = false, bold = false, dot = false, selected = false;
-        int  badge  = 0;
-        int  huddle = 0; // a live huddle's pill: its participant count (1 when none listed)
+        bool        exists = false, visible = false, bold = false, dot = false, selected = false;
+        int         badge  = 0;
+        int         huddle = 0; // a live huddle's pill: its participant count (1 when none listed)
+        std::string section;    // its section header's title
+        bool        draft = false; // the "Draft" label shows
+        bool        muted = false; // the bell-off shows
     };
     RowState                 rowState(model::ConvRef conv) const;
     // Tests: how many times the rows were rebuilt, and a row's identity (the
     // view object; null: no row), to prove a change restyled in place.
     int                      rebuildCount() const { return _rebuilds; }
+    void                     focusSelected(); // the open conversation's row, or its folded section
     const ui::View          *rowView(model::ConvRef conv) const;
     // Sum the app badge shows: mentions + unread direct messages.
     int                      attentionCount() const;
@@ -158,22 +181,22 @@ public:
     std::string              rowSection(model::ConvRef conv) const;
     void                     showAllChannels(); // the "N more channels" row
 
-    std::function<void()>                    onActivity;      // the Activity entry
-    std::function<void()>                    onThreads;       // the Threads entry
-    std::function<void()>                    onSavedMessages; // the Saved messages entry
-    std::function<void()>                    onScheduled;     // the Scheduled messages entry
-    std::function<void()>                    onFindChannel;   // "Add channels" → Find a channel
-    std::function<void()>                    onCreateChannel; // "Add channels" → Create a channel
-    std::function<void()>                    onBrowsePeople;  // the Direct messages header's "+"
+    prim::Fn<void()>                    onActivity;      // the Activity entry
+    prim::Fn<void()>                    onThreads;       // the Threads entry
+    prim::Fn<void()>                    onSavedMessages; // the Saved messages entry
+    prim::Fn<void()>                    onScheduled;     // the Scheduled messages entry
+    prim::Fn<void()>                    onFindChannel;   // "Add channels" → Find a channel
+    prim::Fn<void()>                    onCreateChannel; // "Add channels" → Create a channel
+    prim::Fn<void()>                    onBrowsePeople;  // the Direct messages header's "+"
     // Agent workspace: the Sessions "+" and "Add sessions", a
     // teammate's row, the Team header's "+".
-    std::function<void(ui::PointF at)>       onSessionMenu;
-    std::function<void(const std::string &)> onTeammate;
-    std::function<void()>                    onAddTeammate;
+    prim::Fn<void(ui::PointF at)>       onSessionMenu;
+    prim::Fn<void(const std::string &)> onTeammate;
+    prim::Fn<void()>                    onAddTeammate;
     // Highlights a teammate's row as the open page ("" clears it); no
     // conversation is highlighted meanwhile.
-    void                                     selectTeammate(const std::string &role);
-    const std::string                       &selectedTeammate() const { return _selectedTeammate; }
+    void                                selectTeammate(const std::string &role);
+    const std::string                  &selectedTeammate() const { return _selectedTeammate; }
     // The entries over the sections, each an overview page: Activity,
     // Threads, Saved messages (shown while something is saved,
     // Store::hasSaved), Scheduled messages (while something is scheduled,
@@ -183,6 +206,10 @@ public:
     // conversation or a teammate clears it.
     void selectNav(Nav n);
     Nav  selectedNav() const { return _navSelected; }
+#ifdef MSGA_MULTIBACKEND
+    // Tests: a nav entry's red count (Threads).
+    int navMentions(Nav n) const;
+#endif
     bool threadsUnread() const;  // the Threads entry is bright (Store::unreadThreads)
     bool activityUnread() const; // the Activity entry is bright (Store::unreadActivity)
     // A click on a row's huddle pill (tests): false when it shows none.
@@ -218,11 +245,25 @@ private:
     void               showNavSelection(); // the entries' checked look
     // The unread / effective level (Settings' default) / badge rules.
     bool               paintsUnread(const model::Conversation &c) const;
+    // The red count a row shows (0: none): every unread message of a direct
+    // conversation, a channel's mentions; nothing muted or long gone quiet.
+    int                redCount(const model::Conversation &c) const;
     model::NotifyLevel level(const model::Conversation &c) const;
     bool               muted(const model::Conversation &c) const;
     bool               isApp(const model::Conversation &c) const;
+    bool               isExternal(const model::Conversation &c) const;
+    bool               isVip(const model::Conversation &c) const;
+    // The section kind this conversation belongs in. Shared by rebuild() and
+    // the Meta-event flip check so they can't disagree.
+    Kind               classify(model::ConvRef ref) const;
+    bool               misplaced(model::ConvRef ref) const; // its row would move
     bool               relevant(model::ConvRef c) const;
     void               applyCollapse(SectionHeader *h);
+    // A header's state from _collapsed and _openedUp, its rows shown or hidden.
+    void               restoreCollapse(SectionHeader *h);
+    void               toggleCollapse(SectionHeader *h); // a click on the header
+    void               openUp(SectionHeader *h);         // shows a row in it
+    void               forgetDeletedSections();          // see its definition
     // A conversation row dragged onto a section (ConvRow's press handling).
     SectionHeader     *sectionAt(ui::PointF windowPos) const;
     void               dragRow(ConvRow *row, ui::PointF windowPos);
@@ -230,6 +271,9 @@ private:
     void               moveInto(model::ConvRef conv, SectionHeader *to);
     // reveal: scroll the selected row into view afterwards.
     void               rebuildSoon(bool reveal = true);
+    // The text size changed: rows were built at the old height.
+    void               styleChanged() override;
+    void               revealSelectedAfterLayout(); // once its row has a frame
     void               usersSoon();
     void               sectionsSoon(); // refreshSections + refreshTeammates, coalesced
     uint64_t           userShape() const;
@@ -270,18 +314,30 @@ private:
     model::Store::ObserverId _observer        = 0;
     std::shared_ptr<int>     _alive           = std::make_shared<int>(0);
     plat::TimerId            _rebuildTimer    = 0;
+    float                    _builtRowH       = 0; // rowH() at the last rebuild
     plat::TimerId            _usersTimer      = 0;
     plat::TimerId            _sectionsTimer   = 0;
     uint64_t                 _userShape       = 0; // userShape() at the last rebuild
     // The Store and its profile / text revisions _userShape was taken at.
     const model::Store      *_shapeStore      = nullptr;
     uint64_t                 _shapeProfileRev = 0, _shapeTextRev = 0;
-    model::UserRef           _shapeMe         = model::kNoUser;
-    int                      _rebuilds        = 0;
-    bool                     _revealOnRebuild = false;
-    int                      _hiddenChannels  = 0;
-    bool                     _collapsed[5]    = {};         // starred, channels, DMs, apps, team
-    std::unordered_map<std::string, bool> _collapsedCustom; // the user's sections, by id
+    model::UserRef           _shapeMe                = model::kNoUser;
+    int                      _rebuilds               = 0;
+    bool                     _revealOnRebuild        = false;
+    bool                     _windowShown            = true;
+    bool                     _staleWhileHidden       = false; // a rebuild waits for the show
+    bool                     _revealSelectedOnLayout = false; // see revealSelectedAfterLayout()
+    int                      _hiddenChannels         = 0;
+
+    // The user's collapsed sections, and those of them opened up to show a
+    // chat (see setCollapsed).
+    Collapsed                       _collapsed;
+    std::unordered_set<std::string> _openedUp;
+    // The Store open at setCollapsed, and the one (and its sections
+    // revision) deleted sections were last looked for in.
+    const model::Store             *_collapsedOf = nullptr, *_prunedOf = nullptr;
+    uint64_t                        _prunedRev = 0;
+
     uint64_t _sectionsRev     = 0;       // Store::sectionsRevision at the last rebuild
     ConvRow *_dragRow         = nullptr; // a row being dragged
     bool     _showAllChannels = false;

@@ -51,9 +51,10 @@ using base::cfString;
 // place for test items. Their credentials go where Linux and Windows keep
 // them, the settings store of earlier versions, which in tests is a temporary INI file
 // (old_settings.h). Only test_secret.cpp's throwaway keychain file
-// (detail::testKeychain) is a real one.
+// (detail::testKeychain) is a real one. A demo run (base::isolatedStorage())
+// keeps to that INI file too, under its throwaway XDG_CONFIG_HOME.
 bool testStore() {
-    return !detail::testKeychain && base::testProcess();
+    return !detail::testKeychain && base::isolatedStorage();
 }
 
 // msga's own items, and earlier versions' (the top of this file). Tests' items in
@@ -65,7 +66,7 @@ enum class Service { Own, Old };
 // testStore() stops, loudly, before the keychain can prompt.
 CFMutableDictionaryRef itemQuery(Service which, std::string_view key) {
     if (testStore()) {
-        std::fprintf(stderr, "secret: a test reached the user's keychain; aborting\n");
+        std::fprintf(stderr, "secret: an isolated process reached the user's keychain; aborting\n");
         std::abort();
     }
     CFMutableDictionaryRef q = CFDictionaryCreateMutable(
@@ -204,7 +205,7 @@ bool write(std::string_view key, std::string_view value) {
         return true;
     }
     if (!g_refused && keychainStore(key, value)) {
-        if (oldsettings::get(key).kind != oldsettings::Value::Kind::None)
+        if (oldsettings::get(key))
             oldsettings::remove(key); // in the keychain now: scrub the plaintext copy
         return true;
     }
@@ -216,10 +217,11 @@ bool write(std::string_view key, std::string_view value) {
 
 std::string read(std::string_view key, bool *found) {
     if (testStore()) {
-        const oldsettings::Value v = oldsettings::get(key);
+        std::string text;
+        const bool  stored = oldsettings::get(key, &text);
         if (found)
-            *found = v.kind != oldsettings::Value::Kind::None;
-        return v.text();
+            *found = stored;
+        return text;
     }
     bool        have  = false;
     std::string value = keychainRead(Service::Own, key, &have);
@@ -245,10 +247,10 @@ std::string read(std::string_view key, bool *found) {
     }
     // In no keychain item: a plaintext copy from before the keychain (or
     // from a refused write) is moved in, once.
-    const oldsettings::Value legacy = oldsettings::get(key);
+    std::string text;
+    const bool  stored = oldsettings::get(key, &text);
     if (found)
-        *found = legacy.kind != oldsettings::Value::Kind::None;
-    const std::string text = legacy.text();
+        *found = stored;
     if (!text.empty() && !g_refused) {
         if (keychainStore(key, text))
             oldsettings::remove(key);
@@ -276,7 +278,7 @@ void remove(std::string_view key) {
     case OldItem::None:
         break;
     }
-    if (!detail::testKeychain && oldsettings::get(key).kind != oldsettings::Value::Kind::None)
+    if (!detail::testKeychain && oldsettings::get(key))
         oldsettings::remove(key);
 }
 

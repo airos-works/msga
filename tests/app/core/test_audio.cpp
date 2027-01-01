@@ -7,13 +7,14 @@
 #include "app/media/sounds.h"
 #include "base/file.h"
 #include "base/i18n.h"
+#include "base/str.h"
 #include "support/test.h"
 #include "plat/audio.h"
 #include "plat/plat.h"
 
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <sys/stat.h>
@@ -29,7 +30,7 @@ plat::App &app() {
     return *a;
 }
 
-bool pumpUntil(const std::function<bool()> &done, int timeoutMs) {
+bool pumpUntil(const prim::Fn<bool()> &done, int timeoutMs) {
     for (int waited = 0; !done(); waited += 10) {
         if (waited >= timeoutMs)
             return false;
@@ -117,8 +118,8 @@ TEST("audio: wavFromPcm16 writes a plain 44-byte RIFF/WAVE header") {
     CHECK(chime.substr(0, 44) == plat::audio::wavFromPcm16(chimePcm(), 16000, 1).substr(0, 44));
 }
 
-#if defined(__linux__)
-// Linux: audio is the sound server's CLI helpers, faked here.
+#if defined(MSGA_FREEDESKTOP)
+// Linux and the BSDs: audio is the sound server's CLI helpers, faked here.
 
 TEST("audio: the player decodes in-process and pipes the PCM to pw-cat") {
     Scratch s;
@@ -216,6 +217,44 @@ TEST("audio: AAC (Slack's url_private transcode) plays through the real ffmpeg")
     CHECK(bytes >= 76800 * 95 / 100 && bytes <= 76800 * 115 / 100);
 }
 
+TEST("audio: a longer ffmpeg clip reaches the sink whole while its read PCM is dropped") {
+    // 4 s = 768 KB of PCM: well past the point where the read part goes.
+    Scratch           s;
+    const std::string m4a = s.path("tone.m4a"), want = s.path("want.pcm");
+    std::string       ffmpeg;
+    if (FILE *w = popen("command -v ffmpeg", "r")) {
+        char buf[512] = {};
+        if (std::fgets(buf, sizeof buf, w))
+            ffmpeg = buf;
+        pclose(w);
+    }
+    while (!ffmpeg.empty() && ffmpeg.back() == '\n')
+        ffmpeg.pop_back();
+    const std::string enc = "ffmpeg -nostdin -loglevel quiet -y -f lavfi -i "
+                            "'sine=frequency=440:duration=4' -c:a aac '" +
+                            m4a + "'";
+    const std::string dec = "ffmpeg -nostdin -loglevel quiet -y -i '" + m4a +
+                            "' -f s16le -ac 2 -ar 48000 '" + want + "'";
+    if (ffmpeg.empty() || std::system(enc.c_str()) != 0 || std::system(dec.c_str()) != 0) {
+        std::printf("  no ffmpeg with lavfi and an AAC encoder: skipped\n");
+        return;
+    }
+    REQUIRE(::symlink(ffmpeg.c_str(), s.path("ffmpeg").c_str()) == 0);
+    s.helper("pw-cat", "cat > '" + s.path("pcm") + "'");
+    auto        p = plat::audio::Player::create(app());
+    PlayerProbe probe;
+    probe.attach(*p);
+    p->load(m4a);
+    REQUIRE(pumpUntil([&] { return probe.loaded || probe.failed; }, 10000));
+    p->play();
+    REQUIRE(pumpUntil([&] { return probe.ended || probe.failed; }, 20000));
+    CHECK(probe.ended);
+    const std::string got = s.read("pcm"), expected = s.read("want.pcm");
+    CHECK(expected.size() > (512u << 10));
+    CHECK(got.size() == expected.size());
+    CHECK(got == expected);
+}
+
 TEST("audio: a sink that dies hands over to the next helper") {
     Scratch s;
     s.helper("pw-cat", "exit 1"); // no PipeWire running
@@ -229,6 +268,36 @@ TEST("audio: a sink that dies hands over to the next helper") {
     REQUIRE(pumpUntil([&] { return probe.ended || probe.failed; }, 5000));
     CHECK(probe.ended);
     CHECK(s.read("pcm") == chimePcm());
+}
+
+TEST("audio: sndio's aucat plays and records when nothing else is there") {
+    Scratch s;
+    s.helper("aucat", "echo \"$@\" > '" + s.path("args") + "'\ncat > '" + s.path("pcm") + "'");
+    auto        p = plat::audio::Player::create(app());
+    PlayerProbe probe;
+    probe.attach(*p);
+    p->load(chimePath());
+    REQUIRE(pumpUntil([&] { return probe.loaded || probe.failed; }, 5000));
+    REQUIRE(probe.loaded);
+    p->play();
+    REQUIRE(pumpUntil([&] { return probe.ended || probe.failed; }, 5000));
+    CHECK(probe.ended);
+    CHECK_STR(s.read("args"), "-h raw -e s16le -r 16000 -c 0:0 -i -\n");
+    CHECK(s.read("pcm") == chimePcm());
+
+    s.helper(
+        "aucat",
+        "echo \"$@\" > '" + s.path("args") +
+            "'\ndd if=/dev/zero bs=3200 count=1 2>/dev/null; exec sleep 30"
+    );
+    auto r       = plat::audio::Recorder::create(app());
+    bool started = false;
+    r->onStarted = [&] { started = true; };
+    r->start();
+    REQUIRE(pumpUntil([&] { return started; }, 5000));
+    CHECK_STR(s.read("args"), "-h raw -e s16le -r 16000 -c 0:0 -o -\n");
+    r->cancel();
+    CHECK_FALSE(r->isRecording());
 }
 
 TEST("audio: pause holds the position, seek moves it, stop drops the media") {
@@ -321,7 +390,7 @@ TEST("audio: other formats decode through ffmpeg, its banner giving the duration
         "ffmpeg",
         "echo \"$@\" > '" + s.path("ffargs") +
             "'\necho '  Duration: 00:00:01.50, start: 0.000000, bitrate: 64 kb/s' >&2\n"
-            "head -c 48000 /dev/zero"
+            "dd if=/dev/zero bs=48000 count=1 2>/dev/null" // OpenBSD's head has no -c
     );
     s.helper("pw-cat", "cat > '" + s.path("pcm") + "'");
     const std::string m4a = s.path("clip.m4a");
@@ -418,7 +487,7 @@ TEST("audio: no capture helper at all, and cancel stops a recording silently") {
         REQUIRE(pumpUntil([&] { return failed; }, 5000));
         CHECK(f.code == Error::NoCaptureTool);
     }
-    s.helper("parecord", "head -c 3200 /dev/zero; exec sleep 30");
+    s.helper("parecord", "dd if=/dev/zero bs=3200 count=1 2>/dev/null; exec sleep 30");
     auto r       = plat::audio::Recorder::create(app());
     bool started = false, other = false;
     r->onStarted  = [&] { started = true; };
@@ -519,6 +588,49 @@ TEST("sounds: the bundled chime is the default and plays from the cache dir") {
     sounds::play(app(), "system:nothing-like-it");
     REQUIRE(pumpUntil([&] { return !s.read("played").empty(); }, 3000));
     CHECK(s.read("played") == played + "\n");
+}
+
+TEST("sounds: an installed Slack app's are listed and played from there; so is a chosen file") {
+    Scratch           s;
+    const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
+    const std::string dir =
+        s.path(".local/share/flatpak/app/com.slack.Slack/current/active/files/extra/resources");
+    REQUIRE(file::makeDirs(dir));
+    std::string mp3;
+    REQUIRE(file::readAll(file::join(MSGA_SOURCE_DIR, "tests/assets/audio/voice-note.mp3"), &mp3));
+    file::writeAtomic(dir + "/knock_brush.mp3", mp3);
+    file::writeAtomic(dir + "/app.asar", "x");
+    file::writeAtomic(s.path("mine.wav"), "x");
+    base::test::setEnv("HOME", s.path(""));
+    std::vector<sounds::Entry> got;
+    bool                       done = false;
+    sounds::systemSounds(app(), [&](std::vector<sounds::Entry> e) {
+        got  = std::move(e);
+        done = true;
+    });
+    REQUIRE(pumpUntil([&] { return done; }, 3000));
+    REQUIRE(!got.empty());
+    CHECK_STR(got[0].id, "slack:knock_brush.mp3");
+    CHECK_STR(got[0].label, "Slack: Knock brush");
+    CHECK(got.size() == 1 || !str::startsWith(got[1].id, "slack:"));
+    s.helper("pw-play", "echo \"$@\" >> '" + s.path("played") + "'");
+    const auto played = [&](const std::string &id) {
+        file::writeAtomic(s.path("played"), "");
+        sounds::play(app(), id);
+        CHECK(pumpUntil([&] { return !s.read("played").empty(); }, 3000));
+        return std::string(file::baseName(str::trim(s.read("played"))));
+    };
+    // An MP3 is decoded in-process, never handed to a player that may not know it.
+    const std::string sink =
+        "cat > '" + s.path("pcm") + "'\necho decoded >> '" + s.path("played") + "'";
+    s.helper("aplay", sink);
+    CHECK_STR(played("slack:knock_brush.mp3"), "decoded");
+    CHECK(s.read("pcm").size() > mp3.size());
+    CHECK_STR(played("file:" + s.path("mine.wav")), "mine.wav");
+    // Gone: the chime.
+    CHECK_STR(played("slack:other.mp3"), "sfx-notify.wav");
+    CHECK_STR(played("file:" + s.path("gone.wav")), "sfx-notify.wav");
+    base::test::setEnv("HOME", home);
 }
 
 #else

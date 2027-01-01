@@ -3,7 +3,10 @@
 
 #include <cstdlib>
 #include <string>
-#include <unistd.h>
+#include <vector>
+#if !defined(_WIN32) && !defined(__PEOS__)
+#include <unistd.h> // symlink
+#endif
 
 static std::string tempDir() {
     const std::string d = base::test::makeTempDir("msga_base_test_");
@@ -26,14 +29,55 @@ TEST("file: atomic write creates parents and replaces content") {
     REQUIRE(file::readAll(path, &got));
     CHECK(got == "not flushed");
     CHECK(file::isDir(file::join(dir, "a/b")));
-    // No temp file left behind.
-    CHECK_FALSE(file::exists(path + ".tmp" + std::to_string(getpid())));
+    // No temp file left behind: the folder holds the file alone.
+    std::vector<file::DirEntry> left;
+    REQUIRE(file::listDir(file::dirName(path), &left));
+    CHECK(left.size() == 1 && left[0].name == "c.json");
     CHECK(file::remove(path));
     CHECK_FALSE(file::readAll(path, &got));
     CHECK(got.empty());
     CHECK(file::size(path) == -1);
     file::remove(file::join(dir, "a/b"));
     file::remove(file::join(dir, "a"));
+    CHECK(file::remove(dir));
+}
+
+TEST("file: a part writer puts the file in place whole, or leaves nothing") {
+    const std::string dir  = tempDir();
+    const std::string path = file::join(dir, "d/clip.bin");
+    {
+        file::PartWriter w(path);
+        REQUIRE(w.write("abc", 3));
+        REQUIRE(w.write("defg", 4));
+#ifndef __PEOS__ // PEOS makes a written file at its close (LIBC.md "Whole-file buffers")
+        CHECK(file::exists(path + ".part"));
+#endif
+        CHECK_FALSE(file::exists(path)); // not before commit
+        REQUIRE(w.commit());
+        CHECK_FALSE(w.commit()); // once
+    }
+    std::string got;
+    REQUIRE(file::readAll(path, &got));
+    CHECK(got == "abcdefg");
+    CHECK_FALSE(file::exists(path + ".part"));
+    // Never committed (a cancel): the .part goes, the old file stays.
+    {
+        file::PartWriter w(path);
+        REQUIRE(w.write("new", 3));
+    }
+    CHECK_FALSE(file::exists(path + ".part"));
+    REQUIRE(file::readAll(path, &got));
+    CHECK(got == "abcdefg");
+    // Nothing written: an empty file.
+    const std::string empty = file::join(dir, "d/empty.bin");
+    {
+        file::PartWriter w(empty, 0600);
+        REQUIRE(w.commit(false));
+    }
+    CHECK(file::size(empty) == 0);
+    file::remove(path);
+    file::remove(empty);
+    file::remove(file::join(dir, "d"));
     CHECK(file::remove(dir));
 }
 
@@ -156,7 +200,7 @@ TEST("file: stat, treeBytes and removeTree, links not followed") {
     CHECK(file::treeBytes(t) == 8);
     CHECK(file::treeBytes(a) == 3);
     CHECK(file::treeBytes(file::join(dir, "missing")) == 0);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PEOS__) // PEOS has no links
     const std::string keep = file::join(dir, "keep/k");
     REQUIRE(file::writeAtomic(keep, "1234567"));
     REQUIRE(::symlink(file::join(dir, "keep").c_str(), file::join(t, "link").c_str()) == 0);
@@ -164,7 +208,7 @@ TEST("file: stat, treeBytes and removeTree, links not followed") {
 #endif
     CHECK(file::removeTree(t));
     CHECK_FALSE(file::exists(t));
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PEOS__)
     CHECK(file::exists(keep)); // what the link pointed at is still there
 #endif
     CHECK(file::removeTree(t)); // nothing there: done

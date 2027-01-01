@@ -1,9 +1,12 @@
 // Ctrl/Cmd+F and the header's search button: an overlay over the message area (list, typing line,
 // composer) that dims it and puts a card at its top: the search icon, the
-// "Search messages…" field and a close button, then the results once a
-// search ran. Enter searches (Backend::search); ↑ / ↓ move through the
-// results, Enter or a click opens one (onResult) and closes; Esc and the
-// close button fade it out.
+// "Search messages…" field and a close button, then a scope toggle
+// ("Only in this chat", on while a conversation is open), then the results
+// once a search ran. Editing the field searches live (debounced) and drops the
+// previous query's results and pick; Enter searches at once, or opens the
+// pick while the text is unchanged. ↑ / ↓ move through the results, Enter
+// or a click opens one (onResult) and closes; Esc and the close button fade
+// it out.
 #pragma once
 
 #include "screens/common/context.h"
@@ -13,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "prim/fn.h"
 
 namespace shell {
 
@@ -37,16 +41,26 @@ public:
     void reset();
     bool shown() const { return visible() && !_closing; }
 
-    // A result picked: its conversation and message. The search closes.
-    std::function<void(model::ConvRef, model::Ts ts)> onResult;
+    // A result picked: its conversation, message and optional thread. The search closes.
+    prim::Fn<void(model::ConvRef, model::Ts ts, model::Ts thread)> onResult;
     // The search hid (closed or toggled off) while its field had the focus.
-    std::function<void()>                             onHidden;
+    prim::Fn<void()>                                               onHidden;
 
-    void runSearch(const std::string &query);
-    void navigateBy(int delta);
-    void activate(int index);
+    void           runSearch(const std::string &query);
+    // The conversation the scope toggle names — the open one, set by the
+    // shell on every open (kNoConv: no conversation, the toggle hides and
+    // the search is workspace-wide). Scoped by default in each newly opened
+    // one; reopened in the same one, the toggle is as it was left.
+    void           setScopeConv(model::ConvRef conv);
+    bool           onlyHere() const { return _onlyHere; }
+    model::ConvRef scopeConv() const { return _scopeConv; }
+    void           setOnlyHere(bool on); // the toggle (and tests)
+    void           navigateBy(int delta);
+    void           activate(int index);
 
     ui::TextEdit                                 &field() const { return *_field; }
+    // The trimmed query _results belongs to (empty: no live results).
+    const std::string                            &query() const { return _query; }
     const std::vector<model::Backend::SearchHit> &results() const { return _results; }
     int                                           selected() const { return _sel; }
     // What the list shows: the results' rows, or the one status row
@@ -60,11 +74,20 @@ public:
 
 private:
     class Card;
+    // The field's text changed: while it no longer matches _query the
+    // results and the pick are stale — drop them and search the new text
+    // once typing pauses.
+    void        onFieldChanged();
+    void        scheduleSearch(std::string query);
+    void        cancelDebounce();
+    // Results, rows and the pick go; a reply still in flight is ignored.
+    void        clearResults();
     void        populate();
     // The rows' texts again, in place (a user resolved: a mention's name);
     // the keyboard selection stays. Coalesced: once per burst of changes.
     void        renameSoon();
     void        rename();
+    void        refreshScope(); // the row's visibility, check and name
     std::string headText(const model::Backend::SearchHit &r) const;
     void        addStatus(std::string text);
     bool        key(const ui::Event &e);
@@ -72,13 +95,20 @@ private:
     void        finishHide();
 
     screens::Context                      &_ctx;
-    Card                                  *_card  = nullptr;
-    ui::TextEdit                          *_field = nullptr;
-    ui::ScrollView                        *_list  = nullptr;
+    Card                                  *_card      = nullptr;
+    ui::TextEdit                          *_field     = nullptr;
+    ui::View                              *_scopeRow  = nullptr;
+    ui::CheckBox                          *_scopeBox  = nullptr;
+    ui::Label                             *_scopeName = nullptr;
+    ui::ScrollView                        *_list      = nullptr;
+    model::ConvRef                         _scopeConv = model::kNoConv;
+    bool                                   _onlyHere  = false;
     std::vector<ui::Clickable *>           _rows;
     std::vector<ui::Label *>               _heads, _previews; // per row: its two lines
     std::vector<model::Backend::SearchHit> _results;
+    std::string                            _query; // trimmed query _results belongs to
     std::string                            _statusText;
+    plat::TimerId                          _debounce   = 0; // live search, once typing pauses
     int                                    _sel        = -1;
     uint32_t                               _generation = 0; // the search a reply belongs to
     model::Store::ObserverId               _observer   = 0;
@@ -90,6 +120,7 @@ private:
     double                                 _start        = -1;
     bool                                   _closing      = false;
     bool                                   _renameQueued = false;
+    uint64_t _namedRev = 0; // Store::namedRevision the rows were named at
 };
 
 } // namespace shell

@@ -17,7 +17,7 @@ MessageStandIn::MessageStandIn(screens::Context &ctx, Avatars &avatars)
     content()->style().padding(0, 12, 0, 12).spacing(2);
     _observer = ctx.store.observe(model::Store::kAnyConv, [this](const model::Change &ch) {
         if (ch.conv == _conv && ch.kind != model::ChangeKind::Typing &&
-            ch.kind != model::ChangeKind::Meta)
+            ch.kind != model::ChangeKind::Meta && ch.kind != model::ChangeKind::ThreadRead)
             rebuild();
     });
 }
@@ -74,11 +74,8 @@ void MessageStandIn::rebuild() {
             col->setEnabled(false);
         col->add<Label>(std::move(body), Font::Body, m->pending ? C::TextMuted : C::Text);
         if (!_thread && m->replyCount) {
-            auto *replies = col->add<Button>(
-                m->replyCount == 1 ? std::string(tr("1 reply"))
-                                   : i18n::arg(tr("%1 replies"), str::number(m->replyCount)),
-                Button::Kind::Ghost
-            );
+            auto *replies =
+                col->add<Button>(screens::repliesText(m->replyCount), Button::Kind::Ghost);
             replies->setTextColor(C::Link);
             replies->style().alignSelf(Align::Start);
             const model::Ts root = m->ts;

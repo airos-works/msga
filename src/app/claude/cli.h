@@ -7,7 +7,7 @@
 
 #include "app/auth/workspaces.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 
 namespace plat {
@@ -24,6 +24,11 @@ inline constexpr const char *kWorkspaceId = "local";
 
 struct Credentials {
     std::string claudePath; // the `claude` executable; empty = not found (read-only use)
+    // "Runs on": "" = this computer, else the SSH destination ("user@box",
+    // a Host alias) whose Claude Code sessions msga drives through its relay
+    // (host.h), with msga there at `remoteMsga` ("" = on its PATH).
+    std::string sshDestination;
+    std::string remoteMsga;
     bool        operator==(const Credentials &) const = default;
 };
 
@@ -42,6 +47,6 @@ std::string notLoggedInMessage();
 // The add flow: the CLI found, Claude Code's state directory there, the CLI
 // logged in. done(creds, "") when the workspace can be added, done({}, why)
 // when not. On the plat loop, never re-entrantly.
-void checkSetup(plat::App &app, std::function<void(Credentials creds, std::string error)> done);
+void checkSetup(plat::App &app, prim::Fn<void(Credentials creds, std::string error)> done);
 
 } // namespace claude

@@ -15,7 +15,7 @@
 #include "screens/shell/session_dialogs.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 #include <vector>
 
@@ -23,23 +23,25 @@ namespace shell {
 
 // "Find a channel" on its Channels (tab 0) or People (tab 1) tab. channel(c)
 // / person(u) after a row was chosen, create() after "Create channel" (the
-// dialog is closed in each case).
+// dialog is closed in each case). people(users) starts the group DM picked in
+// "New group DM", the People tab's other button; null leaves that button out.
 ui::Popup *showFindChannel(
-    screens::Context                   &ctx,
-    ui::Window                         &w,
-    Avatars                            &avatars,
-    int                                 tab,
-    std::function<void(model::ConvRef)> channel,
-    std::function<void(model::UserRef)> person,
-    std::function<void()>               create
+    screens::Context                                   &ctx,
+    ui::Window                                         &w,
+    Avatars                                            &avatars,
+    int                                                 tab,
+    prim::Fn<void(model::ConvRef)>                      channel,
+    prim::Fn<void(model::UserRef)>                      person,
+    prim::Fn<void()>                                    create,
+    prim::Fn<void(const std::vector<model::UserRef> &)> people = {}
 );
 
 // "Create a channel": done(name, isPrivate) after Create; the name is
 // normalised: trimmed, lower-cased, spaces as dashes.
 ui::Popup *showCreateChannel(
-    ui::Window                                             &w,
-    const std::string                                      &workspaceName,
-    std::function<void(const std::string &name, bool priv)> done
+    ui::Window                                        &w,
+    const std::string                                 &workspaceName,
+    prim::Fn<void(const std::string &name, bool priv)> done
 );
 
 // The rows, ordered by lower-cased name: every channel the Store

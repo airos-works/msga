@@ -7,7 +7,7 @@
 #include "ui/view.h"
 #include "ui/widgets.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,9 +38,20 @@ public:
     std::vector<Run>   runs() const;
     // Replace the selection (typing formats apply) / insert parsed HTML.
     void               insertText(std::string_view utf8);
-    void               insertHtml(std::string_view html);
+    // Replace a byte range with what the owner rewrote it into — a smiley
+    // finished into its emoji — as one undo step of its own, in the formatting
+    // being typed. The caret keeps its place in the text around the range.
+    void               replaceTyped(uint32_t from, uint32_t to, std::string_view utf8);
+    // Several ranges at once, ascending and apart, as one undo step; the text
+    // between them keeps its formats. The caret goes after the first one's text.
+    struct Part {
+        uint32_t    from = 0, to = 0;
+        std::string text;
+    };
+    void        replaceParts(const std::vector<Part> &parts);
+    void        insertHtml(std::string_view html);
     // The selection (or everything when there is none) as an HTML fragment.
-    std::string        html() const;
+    std::string html() const;
 
     // ── Selection ───────────────────────────────────────────────────────────
     uint32_t    caret() const { return _caret; }
@@ -53,14 +64,24 @@ public:
     // ── Formatting ──────────────────────────────────────────────────────────
     // With a selection: toggles the format over it (undoable). Without one:
     // toggles the format of what is typed next.
-    void toggleFormat(Format f);
-    bool formatActive(Format f) const; // for toolbar button state
-    void setLink(std::string url);     // on the selection; empty removes links
+    void        toggleFormat(Format f);
+    bool        formatActive(Format f) const; // for toolbar button state
+    void        setLink(std::string url);     // on the selection; empty removes links
+    // A link that is a raw Slack token ("<@U…>", "<#C…|name>", a GIF's
+    // "<url|label>"): drawn as a pill on the link background, not as a link.
+    static bool pillLink(std::string_view url);
+    // The link covering byte `offset`: its URL, and its byte range in text().
+    // False when that byte is in no link.
+    bool        linkAt(uint32_t offset, std::string_view *url, uint32_t *from, uint32_t *to) const;
+    // Where a byte range is drawn, in window coordinates (the first line it
+    // touches): what an owner anchors a chip to.
+    RectF       rangeRect(uint32_t from, uint32_t to) const;
 
     // ── Behaviour ───────────────────────────────────────────────────────────
     void setPlaceholder(std::string s);
     void setMinLines(int n);
     void setMaxLines(int n); // 0 = grow without limit
+    int  maxLines() const { return _maxLines; }
     void setFont(Font f);
     // Links drawn as pills on this background (C::None: plain link colour).
     void setLinkBackground(C c);
@@ -74,20 +95,28 @@ public:
     void setMaxLength(int n);
 
     // Enter without Shift: return true to consume (send), false inserts a newline.
-    std::function<bool()>              onSubmit;
+    prim::Fn<bool()>              onSubmit;
     // Every KeyDown first: return true to consume (mention popup navigation,
     // Up in an empty composer to edit the last message, …).
-    std::function<bool(const Event &)> onKey;
-    std::function<void()>              onChange;          // text or formats changed
-    std::function<void()>              onSelectionChange; // caret/selection moved
-    std::function<void(bool focused)>  onFocusChange;
+    prim::Fn<bool(const Event &)> onKey;
+    // The pointer over a plain link (a pill never), or off one: `url` empty.
+    struct LinkHover {
+        std::string url;
+        uint32_t    from = 0, to = 0; // its byte range in text()
+        RectF       rect;             // its first line, window coordinates
+    };
+
+    prim::Fn<void()>                  onChange;          // text or formats changed
+    prim::Fn<void()>                  onSelectionChange; // caret/selection moved
+    prim::Fn<void(bool focused)>      onFocusChange;
+    prim::Fn<void(const LinkHover &)> onLinkHover; // the chip the composer shows
     // Before a paste inserts text: the clipboard's MIME types (plat's
     // normalised names) and which clipboard (Primary: a middle click on
     // Linux). Return true when the owner takes the paste (files, a picture:
     // the composer attaches them); it then reads what it needs itself
     // from that selection, and may still call pasteText() when that turns
     // out to be text.
-    std::function<bool(const std::vector<std::string> &mimes, plat::Selection sel)> onPasteMedia;
+    prim::Fn<bool(const std::vector<std::string> &mimes, plat::Selection sel)> onPasteMedia;
 
     // ── Squiggles (the composer's misspelled words) ─────────────────────────
     // Wavy underlines under byte ranges of text(). They follow edits; one an
@@ -110,11 +139,15 @@ public:
     // Right-click at text offset `offset`: return true when the owner shows a
     // menu of its own (the composer's spelling suggestions, above the
     // standard items, which standardMenuItems / runStandardItem provide).
-    std::function<bool(uint32_t offset, PointF windowPos)> onContextMenu;
-    std::vector<MenuItem>                                  standardMenuItems() const;
-    void                                                   runStandardItem(int id);
+    prim::Fn<bool(uint32_t offset, PointF windowPos)> onContextMenu;
+    std::vector<MenuItem>                             standardMenuItems() const;
+    void                                              runStandardItem(int id);
     // Ids the standard items use: an owner's own start here.
-    static constexpr int                                   kFirstOwnerMenuId = 100;
+    static constexpr int                              kFirstOwnerMenuId = 100;
+
+    // True while a paste's text goes in (onChange sees it): a pasted URL is
+    // linked at once, a typed one when its word ends.
+    bool inPaste() const { return _pasting; }
 
     bool undo();
     bool redo();
@@ -135,7 +168,7 @@ public:
     void        layout() override;
     void        paint(gfx::Painter &p) override;
     bool        onEvent(Event &e) override;
-    uint8_t     cursorAt(PointF) const override { return uint8_t(plat::Cursor::IBeam); }
+    uint8_t     cursorAt(PointF) const override; // a hand over links
     void        styleChanged() override;
     void        windowChanged() override;
     std::string accessibleName() const override { return _placeholder; }
@@ -160,10 +193,13 @@ private:
         EditKind         kind
     );
     void     apply(const Edit &e, bool reverse);
+    void     placeAfterEdit(uint32_t anchor, uint32_t caret);
     void     deleteSelection(EditKind kind = EditKind::Other);
     void     moveTo(uint32_t caret, bool extend);
     void     contentChanged();
     void     selectionChanged();
+    void     updateLinkHover(PointF local);
+    void     clearLinkHover();
     void     ensureCaretVisible();
     void     updateIme();
     void     startBlink();
@@ -257,6 +293,9 @@ private:
     bool                          _typingSet = false, _caretOn = true, _dragging = false;
     bool                          _caretTyped = false; // the caret last moved by an edit
     bool                          _masked = false, _plainPaste = false;
+    bool                          _pasting   = false; // a paste's text is going in
+    bool                          _hoverLink = false; // the pointer is on a plain link
+    uint32_t                      _hoverFrom = 0, _hoverTo = 0;
     bool                          _parasDirty = true; // a layout to build or tops to place
     bool                          _wavesValid = false;
     C                             _linkBg     = C::None;

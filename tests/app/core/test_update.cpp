@@ -36,16 +36,34 @@ TEST("update: msga.app's asset names per platform") {
     CHECK_STR(update::assetFor("windows", "x86_64"), "msga-windows-x86_64.exe");
     CHECK_STR(update::assetFor("macos", "arm64"), "msga-macos-arm64.dmg");
     CHECK(update::assetFor("linux", "arm64").empty());
-    CHECK(update::assetFor("macos", "x86_64").empty());
+    CHECK_STR(update::assetFor("macos", "x86_64"), "msga-macos-x86_64.dmg");
     // As scripts/release-*.sh write them and msga.app serves them (issue #95:
     // "<asset>.manifest" 404'd on Windows and macOS).
     CHECK_STR(update::manifestFor("msga-linux-x86_64"), "msga-linux-x86_64.manifest");
     CHECK_STR(update::manifestFor("msga-windows-x86_64.exe"), "msga-windows-x86_64.manifest");
     CHECK_STR(update::manifestFor("msga-macos-arm64.dmg"), "msga-macos-arm64.manifest");
+    CHECK_STR(update::manifestFor("msga-macos-x86_64.dmg"), "msga-macos-x86_64.manifest");
     CHECK(update::manifestFor("").empty());
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && defined(__x86_64__) && !defined(MSGA_MULTIBACKEND)
     CHECK_STR(update::assetUrl(), "https://msga.app/download/msga-linux-x86_64");
     CHECK_STR(update::manifestUrl(), "https://msga.app/download/msga-linux-x86_64.manifest");
+#endif
+}
+
+TEST("update: the Multibackend build's assets carry -multi") {
+    CHECK_STR(update::assetFor("linux", "x86_64", true), "msga-linux-x86_64-multi");
+    CHECK_STR(update::assetFor("windows", "x86_64", true), "msga-windows-x86_64-multi.exe");
+    CHECK_STR(update::assetFor("macos", "arm64", true), "msga-macos-arm64-multi.dmg");
+    CHECK(update::assetFor("macos", "x86_64", true).empty()); // none for Intel Macs
+    CHECK(update::assetFor("linux", "arm64", true).empty());
+    CHECK_STR(update::manifestFor("msga-linux-x86_64-multi"), "msga-linux-x86_64-multi.manifest");
+    CHECK_STR(
+        update::manifestFor("msga-windows-x86_64-multi.exe"), "msga-windows-x86_64-multi.manifest"
+    );
+    CHECK_STR(update::manifestFor("msga-macos-arm64-multi.dmg"), "msga-macos-arm64-multi.manifest");
+#if defined(__linux__) && defined(__x86_64__) && defined(MSGA_MULTIBACKEND)
+    CHECK_STR(update::assetUrl(), "https://msga.app/download/msga-linux-x86_64-multi");
+    CHECK_STR(update::manifestUrl(), "https://msga.app/download/msga-linux-x86_64-multi.manifest");
 #endif
 }
 

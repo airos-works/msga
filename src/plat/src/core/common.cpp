@@ -1,8 +1,10 @@
+#include "plat/instance.h"
 #include "core/backends.h"
 #include "core/pacing.h"
 
 #include <cstdlib>
 #include <cstring>
+#include "prim/fn.h"
 
 namespace plat {
 
@@ -57,15 +59,11 @@ uint32_t primaryMod() {
 #endif
 }
 
-void App::showFileDialogEx(const FileDialogDesc &d, std::function<void(FileDialogResult)> cb) {
+void App::showFileDialogEx(const FileDialogDesc &d, prim::Fn<void(FileDialogResult)> cb) {
     // Backends whose dialog is always there (panels, IFileDialog) cannot
     // tell a cancel from anything else: empty = Cancelled.
     showFileDialog(d, [cb = std::move(cb)](std::vector<std::string> paths) {
-        FileDialogResult r;
-        r.status =
-            paths.empty() ? FileDialogResult::Status::Cancelled : FileDialogResult::Status::Chosen;
-        r.paths = std::move(paths);
-        cb(std::move(r));
+        cb(FileDialogResult::of(std::move(paths)));
     });
 }
 
@@ -94,12 +92,28 @@ std::vector<std::string> App::preferredLanguages() const {
     return out;
 }
 
+#if !defined(PLAT_HAS_WAYLAND) && !defined(PLAT_HAS_X11) && !defined(PLAT_HAS_COCOA) &&            \
+    !defined(PLAT_HAS_WIN32)
+bool forwardToInstance(std::string_view, const std::vector<std::string> &) {
+    return false;
+}
+bool instanceRunning(std::string_view) {
+    return false;
+}
+#endif
+
 std::unique_ptr<App> App::create(std::string *error) {
     const char           *forced = std::getenv("PLAT_BACKEND");
     [[maybe_unused]] auto is     = [&](const char *name) {
         return forced && std::strcmp(forced, name) == 0;
     };
 
+#if defined(PLAT_PORT)
+    // A port build has one backend; $PLAT_BACKEND (the tests' "headless")
+    // has nothing to choose between.
+    (void)is;
+    return createPortApp(error);
+#else
 #ifdef PLAT_TEST_HOOKS
     if (is("headless"))
         return createHeadlessApp(error);
@@ -134,6 +148,7 @@ std::unique_ptr<App> App::create(std::string *error) {
     if (error)
         *error = why.empty() ? "no usable backend" : why;
     return nullptr;
+#endif
 #endif
 }
 

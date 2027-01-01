@@ -5,6 +5,7 @@
 // and Wine; on macOS/Windows run it in a logged-in desktop session.
 //
 // Output is one PASS/FAIL/SKIP line per case; exit status 1 on any FAIL.
+#include "plat/instance.h"
 #include "plat/plat.h"
 #include "plat/testing.h"
 #include "test_util.h"
@@ -27,6 +28,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "prim/fn.h"
 extern char **environ;
 #endif
 
@@ -44,10 +46,15 @@ constexpr uint32_t kRight   = 0xff2040d0;
 std::unique_ptr<App>    g_app;
 std::unique_ptr<Window> g_win;
 std::vector<Event>      g_events;
-int                     g_frames    = 0;
-bool                    g_skipPaint = false; // Frames present nothing, ask for another
+int                     g_frames          = 0;
+bool                    g_skipPaint       = false; // Frames present nothing, ask for another
+// The scale the app last learnt for g_win: at creation, then from each
+// Resized. A Frame painted at another scale means a scale change went
+// unreported (issue #182: a HiDPI Wayland window kept 1x text).
+double                  g_seenScale       = 0;
+int                     g_staleScaleFrame = 0;
 
-bool pumpUntil(const std::function<bool()> &pred, int ms) {
+bool pumpUntil(const prim::Fn<bool()> &pred, int ms) {
     const auto end = Clock::now() + std::chrono::milliseconds(ms);
     while (!pred() && Clock::now() < end)
         g_app->pump(10);
@@ -57,7 +64,7 @@ void pumpFor(int ms) {
     pumpUntil([] { return false; }, ms);
 }
 
-const Event *find(EventType t, const std::function<bool(const Event &)> &extra = nullptr) {
+const Event *find(EventType t, const prim::Fn<bool(const Event &)> &extra = nullptr) {
     for (auto &e : g_events)
         if (e.type == t && (!extra || extra(e)))
             return &e;
@@ -70,7 +77,9 @@ void paint(Window &w) {
         w.requestFrame(); // from inside the Frame, as an animating app does
         return;
     }
-    Canvas    c    = w.beginPaint();
+    Canvas c = w.beginPaint();
+    if (&w == g_win.get() && c.scale != g_seenScale && !g_staleScaleFrame)
+        g_staleScaleFrame = g_frames + 1;
     const int capH = int(std::lround(30 * c.scale));
     for (int y = 0; y < c.height; ++y) {
         uint32_t *row = c.pixels + size_t(y) * c.stride;
@@ -104,6 +113,11 @@ void caseFirstFrame() {
     const double s = g_win->scale();
     CHECK(s >= 0.5 && s <= 4.0);
     std::printf("    size %dx%d scale %.3f\n", g_win->size().w, g_win->size().h, s);
+    // Every scale the window paints at was announced (creation or Resized).
+    if (g_staleScaleFrame)
+        std::printf("    frame %d painted at a scale never announced\n", g_staleScaleFrame);
+    CHECK(g_staleScaleFrame == 0);
+    CHECK(g_seenScale == s);
 }
 
 // An app that asks for a frame from every Frame but presents nothing (no
@@ -199,6 +213,34 @@ void caseWatchFd() {
     }
     close(fds[0]);
     close(fds[1]);
+#endif
+}
+
+// App::watchDirectory: a file written into a watched folder is named; the
+// folder going away ends the watch. Linux (inotify) only; elsewhere the
+// default watches nothing and callers look on a timer.
+void caseWatchDirectory() {
+#if !defined(__linux__)
+    skip("directory watches are Linux-only (inotify)");
+#else
+    char tmpl[] = "/tmp/plat-watch-XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr);
+    const std::string        dir = tmpl;
+    std::vector<std::string> names;
+    bool                     cameOrWent = false, gone = false;
+    const uint64_t           id = g_app->watchDirectory(dir, [&](const DirChange &c) {
+        if (!c.name.empty())
+            names.emplace_back(c.name);
+        cameOrWent = cameOrWent || c.cameOrWent;
+        gone       = gone || c.gone;
+    });
+    CHECK(id != 0);
+    std::ofstream(dir + "/a.json") << "{}";
+    CHECK(pumpUntil([&] { return cameOrWent && !names.empty(); }, 2000));
+    CHECK(std::find(names.begin(), names.end(), "a.json") != names.end());
+    std::filesystem::remove_all(dir);
+    CHECK(pumpUntil([&] { return gone; }, 2000));
+    g_app->unwatchDirectory(id); // ended already: does nothing
 #endif
 }
 
@@ -381,7 +423,7 @@ Image solidImage(int w, int h, uint32_t argb) {
 // after the locals the timers capture, so it runs first.
 struct TimerGuard {
     std::vector<TimerId> ids;
-    TimerId              add(int ms, std::function<void()> fn) {
+    TimerId              add(int ms, prim::Fn<void()> fn) {
         ids.push_back(g_app->addTimer(ms, false, std::move(fn)));
         return ids.back();
     }
@@ -519,13 +561,13 @@ void caseDragAndDropBetweenWindows() {
     pumpFor(100);
     g_events.clear();
 
-    const std::string                  uri     = "file:///tmp/plat%20drop/a.txt";
-    bool                               started = false, startedOk = false;
-    Window                            *tgt = target.get();
-    TimerGuard                         timers;
+    const std::string             uri     = "file:///tmp/plat%20drop/a.txt";
+    bool                          started = false, startedOk = false;
+    Window                       *tgt = target.get();
+    TimerGuard                    timers;
     // Everything after the press runs from timers, because Win32's DoDragDrop
     // (and macOS's drag session) own the loop until the drop.
-    std::function<void(const Event &)> onDown = [&](const Event &e) {
+    prim::Fn<void(const Event &)> onDown = [&](const Event &e) {
         if (started || e.type != EventType::PointerDown || e.window != g_win.get())
             return;
         started = true;
@@ -742,9 +784,17 @@ void caseBadge() {
         return;
     }
     CHECK(seen == 7);
+    CHECK(!hooks()->badgeDot()); // a count wins over the dot
     g_app->setBadgeCount(0);
     pumpFor(100);
     CHECK(hooks()->badgeCount() == 0);
+    // The dot reads as a count of 0; only some OSes show it (not launchers).
+    g_app->setBadgeCount(0, true);
+    pumpFor(100);
+    CHECK(hooks()->badgeCount() == 0);
+    g_app->setBadgeCount(0);
+    pumpFor(100);
+    CHECK(!hooks()->badgeDot());
 }
 
 void caseTray() {
@@ -830,9 +880,10 @@ void caseNotification() {
     n.body            = "Did you see the new engine? ✓";
     n.image           = solidImage(64, 64, 0xff2b8a3e);
     n.actions         = {{"reply", "Reply"}, {"read", "Mark as read"}};
-    const uint64_t id = g_app->notify(n);
-    CHECK(id > 0);
-    if (!id)
+    const uint64_t id = 1;
+    const bool     ok = g_app->notify(id, n);
+    CHECK(ok);
+    if (!ok)
         return;
     pumpFor(500);
     if (const Event *f = find(EventType::NotificationFailed)) {
@@ -867,8 +918,8 @@ void caseNotification() {
         std::printf("    (no action buttons to click here)\n");
     }
 
-    const uint64_t id2 = g_app->notify({.title = "Second", .body = "body click"});
-    CHECK(id2 > 0 && id2 != id);
+    const uint64_t id2 = id + 1;
+    CHECK(g_app->notify(id2, {.title = "Second", .body = "body click"}));
     pumpFor(200);
     g_events.clear();
     const bool clickable = hooks()->notificationInvoke(id2, "");
@@ -881,6 +932,44 @@ void caseNotification() {
     // without a way to click, the case as named is not proven.
     if (!clickable)
         skip("content and image verified; clicks cannot be synthesised here");
+}
+
+// withdrawNotification: gone from the server without a NotificationClosed,
+// also when it comes before the server has answered the Notify.
+void caseNotificationWithdraw() {
+    if (!g_app->notificationsAvailable()) {
+        skip("no notification service");
+        return;
+    }
+    if (!hooks()) {
+        skip("no test hooks");
+        return;
+    }
+    const uint64_t shown = 101, early = 102, kept = 103;
+    CHECK(g_app->notify(shown, {.title = "Withdrawn", .body = "read elsewhere"}));
+    CHECK(g_app->notify(kept, {.title = "Kept", .body = "still unread"}));
+    pumpFor(300);
+    if (find(EventType::NotificationFailed)) {
+        skip("OS refused the notification");
+        return;
+    }
+    TestHooks::NotificationProbe probe;
+    const bool                   readable = hooks()->notificationProbe(shown, &probe);
+    g_events.clear();
+    g_app->withdrawNotification(shown);
+    CHECK(g_app->notify(early, {.title = "Early", .body = "withdrawn at once"}));
+    g_app->withdrawNotification(early); // before its Notify reply
+    g_app->withdrawNotification(999);   // never shown: ignored
+    pumpFor(500);
+    CHECK(!find(EventType::NotificationClosed));
+    CHECK(!find(EventType::NotificationFailed));
+    if (!readable) {
+        skip("withdrawn without errors; no server-side readback here");
+        return;
+    }
+    CHECK(!hooks()->notificationProbe(shown, &probe));
+    CHECK(!hooks()->notificationProbe(early, &probe));
+    CHECK(hooks()->notificationProbe(kept, &probe) && probe.title == "Kept");
 }
 
 // ── Round 3: monitors, instances, system events, files ──────────────────────
@@ -958,10 +1047,13 @@ void caseWindowPosition() {
 
 // Runs a second copy of this program as `--plat-secondary <key> args…`;
 // returns its exit status (-1 = could not start).
-int runSecondary(const std::string &key, const std::vector<std::string> &args) {
+int runSecondary(
+    const std::string &key, const std::vector<std::string> &args, bool background = false
+) {
+    const char *mode = background ? "--plat-forward-only" : "--plat-secondary";
 #if defined(_WIN32)
     auto        quote = [](const std::string &a) { return "\"" + a + "\""; };
-    std::string cmd   = quote(g_self) + " --plat-secondary " + quote(key);
+    std::string cmd   = quote(g_self) + " " + mode + " " + quote(key);
     for (auto &a : args)
         cmd += " " + quote(a);
     std::wstring        wcmd(cmd.begin(), cmd.end()); // args are ASCII here
@@ -981,7 +1073,7 @@ int runSecondary(const std::string &key, const std::vector<std::string> &args) {
     CloseHandle(pi.hProcess);
     return code == STILL_ACTIVE ? -1 : int(code);
 #else
-    std::vector<std::string> all = {g_self, "--plat-secondary", key};
+    std::vector<std::string> all = {g_self, mode, key};
     all.insert(all.end(), args.begin(), args.end());
     std::vector<char *> argv;
     for (auto &a : all)
@@ -1014,7 +1106,14 @@ void caseSingleInstance() {
                                                    getpid()
 #endif
                                                );
+    // A background secondary cannot start an absent primary.
+    CHECK(runSecondary(key, {"notify"}, true) == 11);
     CHECK(g_app->claimSingleInstance(key, {}));
+    g_events.clear();
+    CHECK(runSecondary(key, {"notify"}, true) == 0);
+    CHECK(pumpUntil([] { return find(EventType::InstanceActivated) != nullptr; }, 3000));
+    if (const auto *e = find(EventType::InstanceActivated))
+        CHECK(e->strings == std::vector<std::string>{"notify"});
     const bool schemes = std::getenv("PLAT_SELFTEST_ALLOW_REGISTRATION") != nullptr;
     if (schemes)
         CHECK(g_app->registerUrlScheme("plat-selftest"));
@@ -1391,6 +1490,8 @@ static int secondaryMain(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 3 && std::string_view(argv[1]) == "--plat-forward-only")
+        return forwardToInstance(argv[2], std::vector<std::string>(argv + 3, argv + argc)) ? 0 : 11;
     if (argc >= 3 && std::string(argv[1]) == "--plat-secondary")
         return secondaryMain(argc, argv);
     {
@@ -1412,6 +1513,8 @@ int main(int argc, char **argv) {
     std::printf("# backend: %s\n", g_app->backendName());
     g_app->setEventHandler([](const Event &e) {
         g_events.push_back(e);
+        if (e.type == EventType::Resized && e.window && e.window == g_win.get())
+            g_seenScale = e.window->scale();
         if (e.type == EventType::Frame && e.window)
             paint(*e.window);
     });
@@ -1425,6 +1528,7 @@ int main(int argc, char **argv) {
         std::printf("FAIL create window\n");
         return 1;
     }
+    g_seenScale = g_win->scale();
     g_win->setHitTest([](Point p) { return p.y < 30 ? HitArea::Caption : HitArea::Client; });
 
     runCase("window maps and gets a first Frame", caseFirstFrame);
@@ -1433,6 +1537,7 @@ int main(int argc, char **argv) {
     runCase("50 ms timer fires on time", caseTimer);
     runCase("post() from a thread wakes a blocking pump", casePostFromThread);
     runCase("fd watch reports readability", caseWatchFd);
+    runCase("directory watch names a written file", caseWatchDirectory);
     runCase("clipboard text round-trips (UTF-8)", caseClipboard);
     runCase("pointer motion arrives in logical coords", casePointerMove);
     runCase("click arrives as down/up with click count", caseClick);
@@ -1456,6 +1561,7 @@ int main(int argc, char **argv) {
     runCase("badge count reaches the Dock/taskbar/launcher", caseBadge);
     runCase("tray: icon, tooltip, menu; click and menu events", caseTray);
     runCase("notification: content, action and body clicks", caseNotification);
+    runCase("notification: withdrawn ones leave quietly", caseNotificationWithdraw);
 
     runCase("monitors: sane bounds, work areas, one primary", caseMonitors);
     runCase("window position can be read and set", caseWindowPosition);

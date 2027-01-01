@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace screens {
 
@@ -31,10 +32,18 @@ std::string emojiText(std::string unicode, uint8_t skinTone);
 // isn't the one on screen (a background workspace's notification).
 std::string plainText(const model::Store &store, std::string_view mrkdwn, bool fullUrls = false);
 
+// What an attachment says, a part each and none empty: its pretext, title,
+// text, fields ("title: value") and blocks, through plainText.
+std::vector<std::string>
+attachmentTexts(const model::Store &store, const model::Attachment &a, bool fullUrls = false);
+
 // The first URL the message links to: a Link's URL, or a MessageLink's
 // permalink (the app's own thread links have none and are skipped). "" when
 // there is none. The forward dialog's "Copy link" uses it.
 std::string firstLink(std::string_view mrkdwn);
+
+// "1 reply", "%1 replies": a thread's reply count in words.
+std::string repliesText(int64_t n);
 
 // A local path as a file:// URL; a URL (it has "://") is returned as is.
 std::string fileUrl(const std::string &pathOrUrl);

@@ -1,15 +1,18 @@
 #include "app/claude/launcher.h"
 
+#include "app/claude/worktrees.h"
 #include "app/model/jobs.h"
 #include "base/file.h"
 #include "base/i18n.h"
 #include "base/json.h"
+#include "base/log.h"
 #include "base/str.h"
 #include "base/utf8.h"
 #include "plat/plat.h"
 
 #include <algorithm>
 #include <utility>
+#include "prim/fn.h"
 
 namespace claude {
 
@@ -168,7 +171,7 @@ Launcher::~Launcher() {
     *_alive = false;
 }
 
-void Launcher::later(int ms, std::function<void()> fn) {
+void Launcher::later(int ms, prim::Fn<void()> fn) {
     _app.addTimer(ms, false, [alive = _alive, fn = std::move(fn)] {
         if (*alive)
             fn();
@@ -189,33 +192,81 @@ void Launcher::commandFor(std::string &program, std::vector<std::string> &argv) 
 #endif
 }
 
+namespace {
+
+// The session a command is about, if it names one in full (a resume, a fork).
+std::string resumedSession(const std::vector<std::string> &args) {
+    for (size_t i = 0; i + 1 < args.size(); ++i)
+        if (args[i] == "--resume")
+            return args[i + 1];
+    return {};
+}
+
+// Where a command for a session whose folder is gone runs: the project it
+// belongs to (its worktree was removed — Claude Code resumes a session from
+// any folder, its transcript found by id, seen 2.1.353). `stop` and `rm` find
+// the job by its id wherever they run: msga's own folder ("") will do for
+// them. False when there's nowhere to run it.
+bool folderInstead(const Paths &paths, const std::vector<std::string> &args, std::string &cwd) {
+    const std::string        session = resumedSession(args);
+    std::vector<WorktreeRef> recorded;
+    if (!session.empty())
+        recorded = worktreesOfTranscript(paths.findTranscript(session));
+    std::string project = projectFolderOf(cwd, recorded);
+    if (project.empty() && (args.empty() || (args.front() != "stop" && args.front() != "rm")))
+        return false;
+    LOG_INFO(
+        "claude",
+        "%s is gone: running in %s",
+        cwd.c_str(),
+        project.empty() ? "msga's folder" : project.c_str()
+    );
+    cwd = std::move(project);
+    return true;
+}
+
+} // namespace
+
 void Launcher::spawn(
-    std::vector<std::string> args, base::RunOptions o, std::function<void(base::RunResult)> done
+    std::vector<std::string>                            args,
+    base::RunOptions                                    o,
+    prim::Fn<void(base::RunResult, bool folderMissing)> done
 ) {
     // A background session refuses a folder Claude Code doesn't trust: the
     // user picked it in msga, which says as much as its trust prompt would.
-    const bool  bg = !args.empty() && args.front() == "--bg";
-    std::string program;
-    commandFor(program, args);
-    auto r = std::make_shared<base::RunResult>();
+    const bool               bg = !args.empty() && args.front() == "--bg";
+    std::string              program;
+    std::vector<std::string> argv = args;
+    commandFor(program, argv);
+    auto r       = std::make_shared<base::RunResult>();
+    auto missing = std::make_shared<bool>(false);
     model::runInBackground(
         _app,
-        [r, bg, program = std::move(program), args = std::move(args), o = std::move(o)] {
-            if (bg && !isFolderTrusted(o.cwd))
+        [r,
+         missing,
+         bg,
+         paths   = _paths,
+         args    = std::move(args),
+         program = std::move(program),
+         argv    = std::move(argv),
+         o       = std::move(o)]() mutable {
+            if (!o.cwd.empty() && !file::isDir(o.cwd) && !folderInstead(paths, args, o.cwd)) {
+                *missing = true; // a start there would fail before Claude Code runs
+                return;
+            }
+            if (bg && !o.cwd.empty() && !isFolderTrusted(o.cwd))
                 trustFolder(o.cwd);
-            *r = base::run(program, args, o);
+            *r = base::run(program, argv, o);
         },
-        [r, alive = _alive, done = std::move(done)] {
+        [r, missing, alive = _alive, done = std::move(done)] {
             if (*alive)
-                done(std::move(*r));
+                done(std::move(*r), *missing);
         }
     );
 }
 
 void Launcher::run(
-    std::vector<std::string>              args,
-    const std::string                    &cwd,
-    std::function<void(int, std::string)> done
+    std::vector<std::string> args, const std::string &cwd, prim::Fn<void(int, std::string)> done
 ) {
     base::RunOptions o;
     o.cwd         = cwd;
@@ -227,7 +278,21 @@ void Launcher::run(
         std::move(args),
         std::move(o),
         [name = std::string(file::baseName(_claudePath)),
-         done = std::move(done)](base::RunResult r) {
+         cwd,
+         done = std::move(done)](base::RunResult r, bool folderMissing) {
+            if (folderMissing) {
+                done(
+                    -1,
+                    i18n::arg(
+                        i18n::tr(
+                            "This session's folder, %1, no longer exists, and msga can't "
+                            "tell which project it belongs to. Start a new session instead."
+                        ),
+                        cwd
+                    )
+                );
+                return;
+            }
             if (!r.started) {
                 done(-1, i18n::arg(i18n::tr("Couldn't start %1: %2"), name, r.output));
                 return;
@@ -238,7 +303,7 @@ void Launcher::run(
 }
 
 void Launcher::listCommands(
-    const std::string &cwd, std::function<void(std::vector<SlashCommand>, Account)> done
+    const std::string &cwd, prim::Fn<void(std::vector<SlashCommand>, Account)> done
 ) {
     base::RunOptions o;
     o.cwd         = cwd;
@@ -258,17 +323,17 @@ void Launcher::listCommands(
          "--no-session-persistence",
          "--strict-mcp-config"},
         std::move(o),
-        [done = std::move(done)](base::RunResult r) {
+        [done = std::move(done)](base::RunResult r, bool) {
             done(parseCommandList(r.output), parseAccount(r.output));
         }
     );
 }
 
-void Launcher::checkLogin(std::function<void(Login)> done) {
+void Launcher::checkLogin(prim::Fn<void(Login)> done) {
     base::RunOptions o;
     o.mergeStderr = false; // unread, it could fill up
     o.timeoutMs   = 15'000;
-    spawn({"auth", "status"}, std::move(o), [done = std::move(done)](base::RunResult r) {
+    spawn({"auth", "status"}, std::move(o), [done = std::move(done)](base::RunResult r, bool) {
         done(r.started && !r.timedOut ? parseLoginStatus(r.output, r.code) : Login::Unknown);
     });
 }
@@ -281,10 +346,7 @@ std::string Launcher::sessionIdForShort(std::string_view shortId) const {
 }
 
 void Launcher::waitStopped(
-    const std::string    &sessionId,
-    std::vector<int64_t>  pids,
-    int                   attemptsLeft,
-    std::function<void()> then
+    const std::string &sessionId, std::vector<int64_t> pids, int attemptsLeft, prim::Fn<void()> then
 ) {
     // The worker's pid file goes when it exits. The job's state is no help: a
     // worker stopped while idle leaves it reading "done" (verified 2026-09-25).
@@ -303,11 +365,11 @@ void Launcher::waitStopped(
 }
 
 void Launcher::reapLeftovers(
-    const std::string &sessionId, std::function<void()> done, const std::string &jobId
+    const std::string &sessionId, prim::Fn<void()> done, const std::string &jobId
 ) {
     // Looked for on a worker: that reads every process's environment (/proc).
-    const std::string shortId = jobId.empty() ? sessionId.substr(0, 8) : jobId;
-    const auto        signal  = [paths = _paths, sessionId, shortId](bool force) {
+    const std::string shortId(jobIdOr(sessionId, jobId));
+    const auto        signal = [paths = _paths, sessionId, shortId](bool force) {
         auto pids = leftoverProcesses(sessionId, shortId);
         for (const int64_t pid : strandedWorker(paths, sessionId, shortId))
             pids.push_back(pid);
@@ -343,9 +405,7 @@ void Launcher::reapLeftovers(
     );
 }
 
-void Launcher::stop(
-    const std::string &sessionId, const std::string &cwd, std::function<void()> done
-) {
+void Launcher::stop(const std::string &sessionId, const std::string &cwd, prim::Fn<void()> done) {
     const std::string shortId = sessionId.substr(0, 8);
     auto              pids    = liveWorkerPids(_paths, sessionId);
     run({"stop", shortId},
@@ -359,13 +419,13 @@ void Launcher::stop(
 }
 
 void Launcher::remove(
-    const std::string                       &sessionId,
-    const std::string                       &jobId,
-    const std::string                       &cwd,
-    std::function<void(std::string refusal)> done
+    const std::string                  &sessionId,
+    const std::string                  &jobId,
+    const std::string                  &cwd,
+    prim::Fn<void(std::string refusal)> done
 ) {
-    const std::string shortId = jobId.empty() ? sessionId.substr(0, 8) : jobId;
-    auto              pids    = liveWorkerPids(_paths, sessionId, shortId);
+    const std::string shortId(jobIdOr(sessionId, jobId));
+    auto              pids = liveWorkerPids(_paths, sessionId, shortId);
     run({"rm", shortId},
         cwd,
         [this, sessionId, shortId, pids = std::move(pids), done = std::move(done)](
@@ -417,9 +477,14 @@ void Launcher::start(
     addStartSettings(args);
     if (skipPermissionChecks)
         args.emplace_back("--dangerously-skip-permissions");
-    if (!rolePrompt.empty()) {
+    // One appended part (the flag takes one): the role's — whose header
+    // line, first, tells the role (roles.h) — then msga's note.
+    std::string appended = rolePrompt;
+    if (!_promptNote.empty())
+        appended = appended.empty() ? _promptNote : str::concat({appended, "\n\n", _promptNote});
+    if (!appended.empty()) {
         args.emplace_back("--append-system-prompt");
-        args.push_back(rolePrompt);
+        args.push_back(std::move(appended));
     }
     if (!agentsJson.empty()) {
         args.emplace_back("--agents");

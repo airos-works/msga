@@ -78,16 +78,27 @@ set(_hb_off HB_NO_BUFFER_MESSAGE HB_NO_BUFFER_SERIALIZE HB_NO_BUFFER_VERIFY
     HB_NO_LAYOUT_FEATURE_PARAMS HB_NO_LAYOUT_UNUSED HB_NO_OT_FONT_GLYPH_NAMES HB_NO_GETENV
     HB_NO_SETLOCALE HB_NO_OPEN HB_NO_MMAP HB_NO_ERRNO HB_NO_ATEXIT HB_DISABLE_DEPRECATED
     HB_NO_CUBIC_GLYF HB_NO_VAR_COMPOSITES HB_NO_VAR_HVF)
+if(APPLE)
+    # Apple's size-dependent tracking requires HarfBuzz's STAT support.
+    list(REMOVE_ITEM _hb_off HB_NO_STYLE)
+endif()
 if(NOT APPLE)
     # Apple Color Emoji's ZWJ sequences are AAT (morx); fonts elsewhere are OpenType.
     list(APPEND _hb_off HB_NO_AAT)
 endif()
 add_library(msga_harfbuzz STATIC ${_hb}/src/harfbuzz.cc)
 target_include_directories(msga_harfbuzz SYSTEM PUBLIC ${_hb}/src)
-target_compile_definitions(msga_harfbuzz PRIVATE ${_hb_off} $<$<NOT:$<BOOL:${WIN32}>>:HAVE_PTHREAD>)
 target_compile_options(msga_harfbuzz PRIVATE ${_third_party_flags}
     -fno-exceptions -fno-rtti -fvisibility-inlines-hidden)
-if(NOT WIN32)
-    find_package(Threads REQUIRED)
-    target_link_libraries(msga_harfbuzz PUBLIC Threads::Threads)
+if(MSGA_PORT)
+    # Its lock is the port's (font_libs/hb_port_mutex.h), not pthreads.
+    target_compile_definitions(msga_harfbuzz PRIVATE ${_hb_off})
+    target_compile_options(msga_harfbuzz PRIVATE -include ${_cfg}/hb_port_mutex.h)
+    target_link_libraries(msga_harfbuzz PRIVATE msga_port_contract)
+else()
+    target_compile_definitions(msga_harfbuzz PRIVATE ${_hb_off} $<$<NOT:$<BOOL:${WIN32}>>:HAVE_PTHREAD>)
+    if(NOT WIN32)
+        find_package(Threads REQUIRED)
+        target_link_libraries(msga_harfbuzz PUBLIC Threads::Threads)
+    endif()
 endif()

@@ -3,10 +3,13 @@
 // attachment chips, the editor and the bottom bar (attach, emoji, GIF,
 // mention … voice, send + schedule).
 //
-// The editor is plain text: the toolbar and the format keys
-// type Slack's markers ("*bold*", "> quote", "```"), and a link is typed as
-// <url|label>. Mentions, channels and GIFs picked from the popups are pills
-// that show "@Name" / "#name" / "GIF · title" and send their raw token.
+// The editor is plain text: the toolbar and the format keys type Slack's
+// markers ("*bold*", "> quote", "```"). Mentions, channels and GIFs picked
+// from the popups are pills that show "@Name" / "#name" / "GIF · title" and
+// send their raw token. A link is a link in the editor too: a typed or pasted
+// URL and a selection the Link button is given both make one (blue,
+// underlined, "<url|label>" on the way out, never a token in the text), and a
+// chip on hover edits or unlinks it.
 //
 // Draft invariant (the composer draft stash): whatever is typed — text and
 // attached files — is stashed per (conversation, thread) on EVERY path that
@@ -22,6 +25,7 @@
 // size on plates; remove); sending hands them to Backend::sendWithFiles.
 #pragma once
 
+#include "app/mrkdwn/smileys.h"
 #include "screens/common/context.h"
 #include "screens/shell/composer_popups.h"
 #include "screens/shell/shortcuts.h"
@@ -30,7 +34,9 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
+#include "prim/fn.h"
 
 namespace shell {
 
@@ -50,7 +56,7 @@ std::string toMrkdwn(std::string_view text, const std::vector<ui::TextEdit::Run>
 // At most 8.
 struct EmojiCompletion {
     std::string name;
-    bool        custom = false; // inserted as :name: (no Unicode form)
+    bool        custom = false; // a workspace emoji: :name:, or an alias's character
 };
 std::vector<EmojiCompletion> emojiCompletions(const model::Store &store, std::string_view query);
 // The other way, for editing a sent message: the
@@ -83,7 +89,7 @@ public:
     };
     // The Store of a workspace key, for a draft touched while it is not the
     // open one. The shell's: nullptr for a workspace that is gone.
-    void                     setStoreOf(std::function<model::Store *(const std::string &scope)> fn);
+    void                     setStoreOf(prim::Fn<model::Store *(const std::string &scope)> fn);
     // The open workspace's key.
     void                     setScope(std::string scope) { _scope = std::move(scope); }
     const std::string       &scope() const { return _scope; }
@@ -107,8 +113,8 @@ public:
 private:
     model::Store *storeOf(const std::string &scope) const;
 
-    std::function<model::Store *(const std::string &scope)> _storeOf;
-    std::string                                             _scope;
+    prim::Fn<model::Store *(const std::string &scope)> _storeOf;
+    std::string                                        _scope;
 };
 
 class Composer : public ui::View {
@@ -162,15 +168,36 @@ public:
     // follows, unless locked or fixed.
     void               refreshPlaceholder();
 
+    // ── Featured workflows ──────────────────────────────────────────────────
+    // A channel's featured workflows (Conversation::featuredWorkflows):
+    // while it has any, the composer is a bar of their ▶ start buttons with
+    // "Send a message" at its end. That shows the editor, the buttons in a
+    // strip above the toolbar and a × there going back to the bar — kept per
+    // conversation while the app runs. A conversation with a draft opens on
+    // the editor; a thread's composer never has the bar.
+    void setFeaturedWorkflows(std::vector<model::WorkflowLink> list);
+    bool workflowBarShown() const;
+    // "Send a message" (true) or the strip's × (false).
+    void showEditor(bool on);
+    // While a start waits for its form: the buttons hold (no second start).
+    void setWorkflowBusy(bool busy);
+    // A ▶ pressed: the workflow's trigger.
+    prim::Fn<void(const std::string &trigger)> onStartWorkflow;
+    // The bar's and the strip's buttons (tests).
+    ui::View                                  *workflowBar() const { return _wfBar; }
+    ui::View                                  *workflowStrip() const { return _wfStrip; }
+    // Where Tab stops: the editor, or "Send a message" while the bar shows.
+    ui::View *tabStop() const { return workflowBarShown() ? _wfWrite : _edit; }
+
     // ── Agent sessions ──────────────────────────────────────────────────────
     // The prompt history source (newest first): ↑ / ↓ from an empty
     // editor step through it, Ctrl+R searches it. Unset: no history.
-    std::function<std::vector<std::string>()> historySource;
-    HistorySearch                            *historySearch() const { return _historySearch; }
+    prim::Fn<std::vector<std::string>()> historySource;
+    HistorySearch                       *historySearch() const { return _historySearch; }
     // "/name args" for a known command msga runs itself (Command::local,
     // Capabilities::slashCommands): asked instead of sending; others go out
     // as messages (Claude Code's commandsAreMessages).
-    std::function<void(const std::string &name, const std::string &args)> onCommand;
+    prim::Fn<void(const std::string &name, const std::string &args)> onCommand;
     // What the history search dims above the box (the message
     // area; default the composer's parent).
     void setPopupArea(ui::View *v) { _popupArea = v; }
@@ -179,6 +206,10 @@ public:
     // Adds files (absolute local paths; folders, missing files and ones
     // already attached are skipped). Returns how many were added.
     size_t                          addAttachments(const std::vector<std::string> &paths);
+    // Files the user hands over (dropped on the composer or the message list
+    // above it, pasted): attached, and the editor takes the focus so typing
+    // goes on there. The one way in for every drop and paste.
+    void                            attachFiles(const std::vector<std::string> &paths);
     void                            removeAttachment(size_t i);
     void                            clearAttachments(); // all of them, at once
     const std::vector<std::string> &attachments() const { return _files; }
@@ -190,13 +221,14 @@ public:
     void      openGif();
     void      openLinkPopup();
     void      openSchedule();
-    PickList *pickList() const { return _pick; } // the open @ / # / : list
+    PickList *pickList() const { return _pick; }     // the open @ / # / : list
+    LinkChip *linkChip() const { return _linkChip; } // the hovered link's chip
     // Re-reads the trigger before the caret: opens, filters or closes the pick list.
     void      updatePickList();
     // Tests: user labels folded into the @ filter's cache so far (each one
     // once, again only when it changes), and the pick list recomputes (an
     // edit's onChange + onSelectionChange count once).
-    size_t    mentionFolds() const { return _mentionFolds; }
+    size_t    mentionFolds() const { return _ctx.people.folds(); }
     size_t    pickRecomputes() const { return _pickRecomputes; }
     // Undo send: after a send, for 5 s, Ctrl+Z in the empty editor (or the
     // chip) deletes the message and puts the text and files back.
@@ -208,14 +240,14 @@ public:
     void      giveBack(std::string_view mrkdwn, const std::vector<std::string> &files);
 
     // Avatars for the @ list (the shell's).
-    void                                     setAvatars(Avatars *a) { _avatars = a; }
+    void                                setAvatars(Avatars *a) { _avatars = a; }
     // GIF picker hooks (the GIPHY key lives in Settings).
-    std::function<std::string()>             gifKey;
-    std::function<void(const std::string &)> setGifKey;
+    prim::Fn<std::string()>             gifKey;
+    prim::Fn<void(const std::string &)> setGifKey;
     // The attach chooser's start folder, and where the last pick came from
     // (the shell keeps it in Settings).
-    std::function<std::string()>             attachDir;
-    std::function<void(const std::string &)> setAttachDir;
+    prim::Fn<std::string()>             attachDir;
+    prim::Fn<void(const std::string &)> setAttachDir;
 
     // ── Voice input ─────────────────────────────────────────────────────────
     // Dictation (llm::VoiceInput): the mic beside Send — shown while a
@@ -239,21 +271,28 @@ public:
 
     bool onEvent(ui::Event &e) override; // file drops
     void layout() override;
+    void paintOver(gfx::Painter &p) override; // the focus ring, around the box
     void visibilityChanged(bool on) override; // hidden (the canvas tab): no undo offer
     // Hidden by an ancestor: the thread panel closed, another page or workspace
     // shown — the same as being hidden itself.
     void hiddenByAncestor() override { visibilityChanged(false); }
     // The tooltips that name a key which can change (the send key).
     void refreshTips();
+    // The backend's slash commands changed: an open "/" list (or one that
+    // found nothing yet) is looked up again.
+    void commandsChanged();
 
-    std::function<void()> onSent;
+    prim::Fn<void()> onSent;
     // The thread panel's "Also send to channel" tick, read at send.
-    std::function<bool()> broadcastWanted;
+    prim::Fn<bool()> broadcastWanted;
     // Edit mode entered or left, attachments went from none to some or back.
-    std::function<void()> onCompositionChanged;
+    prim::Fn<void()> onCompositionChanged;
     // Set: Enter / Send call it instead of sending (the
     // forward dialog's composer).
-    std::function<bool()> onSendRequest;
+    prim::Fn<bool()> onSendRequest;
+    // The messages above: PageUp/PageDown typed here scroll them, and
+    // Home/End while there is no text.
+    ui::ScrollArea  *pageTarget = nullptr;
 
 private:
     void rebuildChips();
@@ -282,11 +321,31 @@ private:
     void resetPromptHistory();
     void setHistoryText(const std::string &text, bool caretAtStart);
     void prefixLines(std::string_view prefix, bool numbered);
+    bool continueList(); // a new line in a list; false: not in one
     void wrapCodeBlock();
     void wrapInline(std::string_view marker);
     void insertPill(uint32_t from, uint32_t to, const std::string &display, const std::string &raw);
+    // Puts a link over [from, to): `label` (the URL's own text when it is
+    // empty or the URL) made into a link to `url` — what the Link popup and
+    // the link chip's Edit do. The raw "<url|label>" token never reaches the
+    // editor: it is an outgoing form only.
+    void placeLink(uint32_t from, uint32_t to, const std::string &url, const std::string &label);
+    // Links the bare URLs typed or pasted into the editor, so one reads as a
+    // link before the message is sent (as Slack's does). Skipped while a link
+    // change of the owner's is in flight.
+    void linkify();
+    // The pointer on a link, off one (``url`` empty), or the chip's Edit /
+    // Unlink: the chip's lifecycle is the composer's.
+    void linkHovered(const ui::TextEdit::LinkHover &h);
+    void editLink(uint32_t from, uint32_t to);
+    void unlinkLink(uint32_t from, uint32_t to);
+    void openLinkChip(const ui::TextEdit::LinkHover &h);
+    void closeLinkChip();
+    void armLinkChipClose(); // in a moment, unless the pointer is on the chip
     void pick(const PickList::Item &it);
     void typing();
+    void finishSmiley();                // a smiley the word just ended becomes its emoji
+    void finishSmileyAt(uint32_t stop); // the one ending at `stop`, if any
     void compositionChanged();
     void offerUndo(const std::string &html, const std::vector<std::string> &files);
     void withdrawUndo();
@@ -300,29 +359,34 @@ private:
     VoiceJob *voiceJobHere() const;
     void      voiceEnded(const void *owner, const std::string *text, const std::string *error);
 
-    screens::Context        &_ctx;
-    DraftStash              &_drafts;
-    Avatars                 *_avatars = nullptr;
-    DraftStash::Key          _key;
-    ui::TextEdit            *_edit      = nullptr;
-    GlyphButton             *_tools[10] = {};
-    GlyphButton             *_bottom[4] = {}; // attach, emoji, GIF, mention
-    GlyphButton             *_gifBtn = nullptr, *_mentionBtn = nullptr, *_emojiBtn = nullptr;
-    GlyphButton             *_sendBtn = nullptr, *_dropBtn = nullptr, *_micBtn = nullptr;
-    ui::View                *_sendGroup = nullptr;
-    ui::View                *_seps[2]   = {};
-    ui::View                *_editBar   = nullptr;
-    std::string              _editStash; // the draft set aside while editing
-    std::string              _placeholder, _fixedPlaceholder, _suggestion, _lock;
-    std::vector<std::string> _history; // the source's, while stepping (_historyIndex >= 0)
-    int                      _historyIndex  = -1;
-    HistorySearch           *_historySearch = nullptr;
-    ui::View                *_popupArea     = nullptr;
-    model::Ts                _editTs        = 0;
-    ui::View                *_box = nullptr, *_chips = nullptr;
-    ui::View                *_chipRow  = nullptr;
-    PickList                *_pick     = nullptr;
-    uint32_t                 _pickFrom = 0; // the trigger character's offset
+    screens::Context           &_ctx;
+    DraftStash                 &_drafts;
+    Avatars                    *_avatars = nullptr;
+    DraftStash::Key             _key;
+    ui::TextEdit               *_edit            = nullptr;
+    bool                        _finishingSmiley = false; // in finishSmiley(): its own change
+    bool                        _smileysParsed   = false; // _smileys is _smileyMapParsed's
+    size_t                      _smileyTextLen   = 0;     // the text's size at the last change
+    std::string                 _smileyMapParsed;
+    std::vector<mrkdwn::Smiley> _smileys;
+    GlyphButton                *_tools[10] = {};
+    GlyphButton                *_bottom[4] = {}; // attach, emoji, GIF, mention
+    GlyphButton                *_gifBtn = nullptr, *_mentionBtn = nullptr, *_emojiBtn = nullptr;
+    GlyphButton                *_sendBtn = nullptr, *_dropBtn = nullptr, *_micBtn = nullptr;
+    ui::View                   *_sendGroup = nullptr;
+    ui::View                   *_seps[2]   = {};
+    ui::View                   *_editBar   = nullptr;
+    std::string                 _editStash; // the draft set aside while editing
+    std::string                 _placeholder, _fixedPlaceholder, _suggestion, _lock;
+    std::vector<std::string>    _history; // the source's, while stepping (_historyIndex >= 0)
+    int                         _historyIndex  = -1;
+    HistorySearch              *_historySearch = nullptr;
+    ui::View                   *_popupArea     = nullptr;
+    model::Ts                   _editTs        = 0;
+    ui::View                   *_box = nullptr, *_chips = nullptr;
+    ui::View                   *_chipRow  = nullptr;
+    PickList                   *_pick     = nullptr;
+    uint32_t                    _pickFrom = 0; // the trigger character's offset
     // What the last updatePickList saw (text, caret, anchor…): the same again
     // (an edit's onSelectionChange after its onChange) changes nothing.
     struct PickInputs {
@@ -334,23 +398,37 @@ private:
     PickInputs  _pickIn;
     std::string _pickText;
     bool        _pickInValid = false, _pickShown = false;
-    // The @ filter's folded user names, by UserRef: one buffer per user,
-    // "label\nname\nreal name\nprofile name" folded, with where the label
-    // and the name end. An entry refolds only when its user changed
-    // (Store::userRevision; the id guards a slot reused by another user),
-    // and all of them for another Store.
-    struct FoldedUser {
-        uint64_t    rev = ~uint64_t(0); // none yet
-        std::string id, folded;
-        uint32_t    labelEnd = 0, nameEnd = 0;
-    };
-    std::vector<FoldedUser> _folded;
-    const model::Store     *_foldedStore = nullptr;
+    // The @ filter's folded user names: screens::Context::people, shared
+    // with the other people pickers.
     // The # filter's folded channel names, by ConvRef (refolded on a rename).
     struct FoldedName {
         std::string name, folded;
     };
-    std::vector<FoldedName>              _foldedConvs;
+    std::vector<FoldedName> _foldedConvs;
+
+    // The @ filter's folded user groups, by index into Store::usergroups():
+    // "handle\nname" folded, with where the handle ends (refolded when the
+    // group at that index is another one or renamed).
+    struct FoldedGroup {
+        std::string handle, name, folded;
+        uint32_t    handleEnd = 0;
+    };
+    std::vector<FoldedGroup> _foldedGroups;
+
+    // The @ list's channel members (they rank people who are here first),
+    // by conversation id: loaded on the first @ there, again after
+    // kMembersMaxAgeSecs, never for a channel past kMembersMax.
+    struct ChannelMembers {
+        std::vector<model::UserRef> users;
+        int64_t                     at      = 0; // when asked (epoch secs)
+        bool                        pending = false;
+    };
+    std::unordered_map<std::string, ChannelMembers> _channelMembers;
+    const model::Store                             *_membersStore      = nullptr;
+    static constexpr int64_t                        kMembersMaxAgeSecs = 30 * 60;
+    static constexpr uint32_t                       kMembersMax        = 1000;
+    const std::vector<model::UserRef>              *mentionMembers();
+
     // The / list: the conversation's commands as last fetched, and the same
     // sorted by name with their names folded (redone when the list changes).
     model::ConvRef                       _cmdConv = model::kNoConv;
@@ -358,7 +436,7 @@ private:
     std::vector<std::string>             _cmdNames;
     std::vector<model::Backend::Command> _cmdSorted;
     std::vector<std::string>             _cmdFolded;
-    size_t                               _mentionFolds = 0, _pickRecomputes = 0;
+    size_t                               _pickRecomputes = 0;
     void                                 computePickList();
     void                                 refreshCommands();
     std::vector<std::string>             _files;
@@ -368,23 +446,42 @@ private:
         std::string path, preview;
         int64_t     size = 0;
     };
-    std::vector<ChipInfo>    _chipInfo;
-    std::string              _shownPlaceholder; // what the editor was last given
-    std::shared_ptr<int>     _alive      = std::make_shared<int>(0); // guards dialog callbacks
-    double                   _lastTyping = -1e9;
+    std::vector<ChipInfo>            _chipInfo;
+    // Featured workflows: the bar (in the box's place), the strip (atop the
+    // box), the list both show, and the conversations ("<scope>/<id>") where
+    // "Send a message" was chosen.
+    ui::View                        *_wfBar = nullptr, *_wfStrip = nullptr, *_wfWrite = nullptr;
+    ui::View                        *_wfBarButtons = nullptr, *_wfStripButtons = nullptr;
+    std::vector<model::WorkflowLink> _featured;
+    std::vector<std::string>         _writingIn;
+    bool                             _wfBusy = false;
+    std::string                      writingKey() const;
+    void                             rebuildWorkflowButtons();
+    void                             applyWorkflowMode();
+    std::string                      _shownPlaceholder; // what the editor was last given
+    std::shared_ptr<int>             _alive = std::make_shared<int>(0); // guards dialog callbacks
+    double                           _lastTyping = -1e9;
     // The undo-send offer (the pill above the box, 5 s): the sent message,
     // what the editor held, the pill, its timer.
-    model::Ts                _undoTs     = 0;
-    std::string              _undoHtml;
-    std::vector<std::string> _undoFiles;
-    ui::Popup               *_undoPill    = nullptr;
-    plat::TimerId            _undoTimer   = 0;
-    int                      _composition = -1;
-    bool                     _dropHover = false, _threadMode = false, _focusedLook = false;
-    bool                     _active        = false; // something to send
-    bool                     _inPick        = false; // updatePickList probing the caret
-    plat::TimerId            _spellTimer    = 0;
-    uint32_t                 _spellSeq      = 0; // the newest check; older answers are dropped
+    model::Ts                        _undoTs     = 0;
+    std::string                      _undoHtml;
+    std::vector<std::string>         _undoFiles;
+    ui::Popup                       *_undoPill    = nullptr;
+    plat::TimerId                    _undoTimer   = 0;
+    int                              _composition = -1;
+    bool                             _dropHover = false, _threadMode = false, _focusedLook = false;
+    bool                             _active        = false; // something to send
+    bool                             _inPick        = false; // updatePickList probing the caret
+    plat::TimerId                    _spellTimer    = 0;
+    // The chip of the link under the pointer, its link, and the timer that
+    // closes it once the pointer is off both it and the link.
+    LinkChip                        *_linkChip      = nullptr;
+    plat::TimerId                    _linkChipTimer = 0;
+    std::string                      _linkChipUrl;
+    std::vector<std::string> _unlinked; // URLs the chip unlinked: linkify() leaves them plain
+    uint32_t                 _linkChipFrom = 0, _linkChipTo = 0;
+    bool                     _linkifying    = false; // a link change that is no edit
+    uint32_t                 _spellSeq      = 0;     // the newest check; older answers are dropped
     uint32_t                 _spellObserver = 0;
     VoiceStrip              *_voiceStrip    = nullptr;
     uint32_t                 _voiceObserver = 0, _providersObserver = 0;

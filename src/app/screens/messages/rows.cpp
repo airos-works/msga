@@ -1,14 +1,18 @@
 #include "app/screens/messages/rows.h"
 
 #include "app/mrkdwn/emoji.h"
+#include "app/mrkdwn/list_mark.h"
 #include "app/screens/common/avatar_initial.h"
 #include "app/screens/common/canvas_doc.h"
+#include "app/screens/common/file_badge.h"
 #include "app/screens/common/file_dialogs.h"
 #include "app/screens/common/message_rules.h"
 #include "app/screens/common/message_text.h"
 #include "app/screens/common/tag_badge.h"
 #include "app/screens/messages/audio_card.h"
+#include "app/screens/messages/message_list_model.h"
 #include "app/screens/messages/rich.h"
+#include "app/screens/messages/rows_model.h"
 #include "app/screens/messages/table_view.h"
 #include "base/file.h"
 #include "base/i18n.h"
@@ -19,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "prim/fn.h"
 
 namespace screens {
 
@@ -95,7 +100,12 @@ public:
         const float s = aw > 0 && aw < _dw ? aw / _dw : 1.f;
         return {std::floor(_dw * s), std::floor(_dh * s)};
     }
-    void setTs(Ts ts) { _ts = ts; }
+    ~Thumb() override { _list.fileGone(this); }
+    void setTs(Ts ts) {
+        if (ts != _ts)
+            _list.fileGone(this); // its file bar named the old message
+        _ts = ts;
+    }
     // A gallery tile: the placeholder is clipped to the rounded tile
     // and has no "Loading image…" (a tile is too narrow for it).
     void setTile() {
@@ -104,8 +114,8 @@ public:
     }
     // A file's preview: the viewer opens on the file (with its actions),
     // the file bar names it by `key` (its path; a PDF shows its thumb).
-    std::function<void()> onOpen;
-    std::string           key;
+    prim::Fn<void()> onOpen;
+    std::string      key;
 
     bool onEvent(ui::Event &e) override {
         if (e.type == ui::EventType::PointerDown && e.button == plat::Button::Left)
@@ -136,7 +146,7 @@ protected:
             CachedImage::paintPlaceholder(p, r, radius);
             return;
         }
-        const bool  dark = ui::app()->dark();
+        const bool  dark = ui::darkContent();
         const float rr   = _tile ? radius : 0;
         p.fillRoundRect(r, rr, dark ? 0xff262626U : 0xfff5f5f5U);
         p.strokeRoundRect(r, rr, 1, dark ? 0xff3e3e3eU : 0xffccccccU);
@@ -154,7 +164,7 @@ private:
 
 // A picture shown inline (a canvas is a card).
 bool isInlinePreview(const model::File &f) {
-    return f.hasPreview() && !(f.isCanvas() && !f.id.empty());
+    return (f.hasPreview() || f.hasPoster()) && !(f.isCanvas() && !f.id.empty());
 }
 
 // The multi-image gallery (2+ previews): equal
@@ -200,23 +210,23 @@ private:
 // the type's colour with the extension (or a code glyph); the name in bold
 // (middle-elided), 2 px, then "type · size" at 0.82×. As wide as the text
 // needs, 220…640. No buttons: hovering shows the file bar.
-class FileChip final : public ui::Clickable {
+class FileChip : public ui::Clickable {
 public:
     FileChip(MessageList *list, Ts ts, const model::File &f)
         : _list(list), _ts(ts), _path(f.path), _name(f.name) {
         setLook({C::None, C::None, C::None, C::None, 8});
-        std::string_view ext = file::extension(f.name);
-        _code                = isCodeExt(ext);
-        _color               = typeColor(f, _code);
-        if (ext.size() >= 1 && ext.size() <= 5)
-            _label = str::asciiUpper(ext.substr(0, 4));
-        else if (!f.prettyType.empty())
-            _label = str::asciiUpper(std::string_view(f.prettyType).substr(0, 4));
-        else
-            _label = "FILE";
-        _sub = f.prettyType;
+        FileBadge badge = fileBadge(f);
+        _code           = badge.code;
+        _color          = badge.color;
+        _label          = std::move(badge.label);
+        _sub            = f.prettyType;
         if (const std::string sz = str::byteSize(f.size, str::ByteSize::File); !sz.empty())
             _sub = _sub.empty() ? sz : _sub + " \xC2\xB7 " + sz;
+    }
+    std::string accessibleName() const override { return _name; }
+    ~FileChip() override {
+        if (_list)
+            _list->fileGone(this);
     }
     bool onEvent(ui::Event &e) override {
         if (_list &&
@@ -269,40 +279,7 @@ public:
             s->paint(p, snapPx({60, top + n->height() + 2}));
     }
 
-private:
-    static bool isCodeExt(std::string_view e) {
-        static const char *const kCode[] = {"c",    "cpp", "h",     "hpp", "cs",  "css", "go",
-                                            "java", "js",  "ts",    "tsx", "jsx", "py",  "rb",
-                                            "rs",   "sh",  "swift", "kt",  "php", "sql", "diff"};
-        for (const char *c : kCode)
-            if (e == c)
-                return true;
-        return false;
-    }
-    static gfx::Color typeColor(const model::File &f, bool code) {
-        // The file type's colour.
-        const std::string &m   = f.mime;
-        auto               has = [&](const char *s) { return m.find(s) != std::string::npos; };
-        if (code)
-            return 0xffde4e2bU;
-        if (has("pdf"))
-            return 0xffe44d4dU;
-        if (has("word") || has("document"))
-            return 0xff2b579aU;
-        if (has("excel") || has("spreadsheet"))
-            return 0xff217346U;
-        if (has("powerpoint") || has("presentation"))
-            return 0xffd24726U;
-        if (m.rfind("video/", 0) == 0)
-            return 0xff7b2d8bU;
-        if (m.rfind("audio/", 0) == 0)
-            return 0xff1e7a6eU;
-        if (has("zip") || has("x-tar") || has("gzip") || has("x-7z") || has("x-rar"))
-            return 0xff8b6914U;
-        if (m.rfind("text/", 0) == 0 || has("json") || has("xml"))
-            return 0xff555555U;
-        return 0xff888888U;
-    }
+protected:
     static text::Style nameStyle() {
         return ui::pxFont(15, text::Weight::Bold, ui::color(C::FormText));
     }
@@ -344,6 +321,45 @@ private:
     float                         _cutW = 0, _scale = 0;
     gfx::Color                    _color = 0;
     bool                          _code  = false;
+};
+
+// A video's still under a play badge and its length, white on dark so they
+// show on any picture. Otherwise the file chip: a click opens the video.
+class VideoThumb final : public FileChip {
+public:
+    VideoThumb(MessageList &list, Ts ts, const model::File &f)
+        : FileChip(ts ? &list : nullptr, ts, f), _w(float(f.width)), _h(float(f.height)) {
+        const float s = std::min({1.f, kImgMaxW / _w, kImgMaxH / _h});
+        _w *= s, _h *= s;
+        _label = f.durationMs > 0 ? formatDuration(f.durationMs, true) : std::string();
+        style().noShrink();
+        add<CachedImage>(list.ctx().images, f.thumb, ImageCache::Shape::Rounded, 8)
+            ->setHitTransparent(true);
+        onClick = [&list, f] { list.openFile(f); };
+    }
+    ui::SizeF measureContent(float aw, float) override {
+        const float s = aw > 0 && aw < _w ? aw / _w : 1.f;
+        return {std::floor(_w * s), std::floor(_h * s)};
+    }
+    void layout() override { child(0)->setFrame(bounds()); }
+    void paint(gfx::Painter &) override {}
+    void paintOver(gfx::Painter &p) override {
+        const ui::RectF b = bounds();
+        const float     d = std::min({48.f, b.w, b.h}), g = std::floor(d / 2);
+        p.fillCircle({b.w / 2, b.h / 2}, d / 2, 0xb3000000U);
+        const ui::PointF at = snapPx({(b.w - g) / 2 + 1, (b.h - g) / 2});
+        gfx::drawIcon(p, gfx::Icon::Play, {at.x, at.y, g, g}, 0xffffffffU);
+        if (!_label.empty() && b.w > 100) { // clear of the badge
+            build();
+            const float w = std::ceil(_l->width()) + 10, h = std::ceil(_l->height()) + 4;
+            p.fillRoundRect({b.w - w - 6, b.h - h - 6, w, h}, 4, 0xb3000000U);
+            _l->paint(p, snapPx({b.w - w - 1, b.h - h - 4}));
+        }
+        ui::paintFocusRing(*this, p, b, 8);
+    }
+
+private:
+    float _w, _h; // the size shown
 };
 
 // A message author's avatar: hovering it shows the profile card.
@@ -409,15 +425,14 @@ std::string huddleDuration(int64_t secs) {
     return m ? arg(tr("%1h %2m"), str::number(h), str::number(m)) : arg(tr("%1h"), str::number(h));
 }
 
-} // namespace
-
-// Who is (or was) in the huddle and for how long —
-// "You" first, then the others in Slack's order, more than three cut to two
-// and "N others".
-std::string huddleSummaryText(const Store &st, const model::Huddle &h) {
+// Who's in it, joined ("A, B and C"):
+// - "You" first, then the rest in Slack's order
+// - more than three cut to two names plus "N others"
+// - "" for nobody; `plural` set for more than one, or for me alone
+std::string peopleText(const Store &st, const std::vector<model::UserRef> &users, bool &plural) {
     std::vector<std::string> names;
     bool                     withMe = false;
-    for (model::UserRef u : h.attendees) {
+    for (model::UserRef u : users) {
         if (u == st.me && st.me != model::kNoUser) {
             withMe = true;
             continue;
@@ -427,10 +442,9 @@ std::string huddleSummaryText(const Store &st, const model::Huddle &h) {
     }
     if (withMe)
         names.insert(names.begin(), tr("You"));
+    plural = names.size() > 1 || withMe;
     if (names.empty())
-        return h.ended ? tr("Nobody joined the huddle.")
-                       : tr("The huddle is waiting for people to join.");
-    const bool plural = names.size() > 1 || withMe;
+        return {};
     if (names.size() > 3) {
         const int64_t rest = int64_t(names.size()) - 2;
         names.resize(2);
@@ -443,6 +457,18 @@ std::string huddleSummaryText(const Store &st, const model::Huddle &h) {
             lead += (i ? ", " : "") + names[i];
         who = arg(tr("%1 and %2"), lead, names.back());
     }
+    return who;
+}
+
+} // namespace
+
+// Who is (or was) in the huddle and for how long.
+std::string huddleSummaryText(const Store &st, const model::Huddle &h) {
+    bool              plural = false;
+    const std::string who    = peopleText(st, h.attendees, plural);
+    if (who.empty())
+        return h.ended ? tr("Nobody joined the huddle.")
+                       : tr("The huddle is waiting for people to join.");
     if (!h.ended)
         return arg(plural ? tr("%1 are in the huddle.") : tr("%1 is in the huddle."), who);
     if (h.startSec <= 0 || h.endSec < h.startSec)
@@ -452,6 +478,35 @@ std::string huddleSummaryText(const Store &st, const model::Huddle &h) {
         who,
         huddleDuration(h.endSec - h.startSec)
     );
+}
+
+std::string callStartedText(const model::Call &c, int64_t now) {
+    if (c.ended)
+        return c.startSec > 0 && c.endSec >= c.startSec
+                   ? arg(tr("Ended \xC2\xB7 lasted %1"), huddleDuration(c.endSec - c.startSec))
+                   : std::string(tr("Ended"));
+    return c.startSec > 0 ? arg(tr("Started %1"), base::relativeTime(c.startSec, now))
+                          : std::string();
+}
+
+float callAvatarAlpha(const model::Call &c) {
+    return c.ended ? 0.5f : 1.f; // a pending send's fade
+}
+
+std::string callStatusText(const Store &st, const model::Call &c) {
+    bool              plural = false;
+    const std::string who    = peopleText(st, c.people, plural);
+    if (!who.empty())
+        return arg(
+            c.ended ? (plural ? tr("%1 were in the call") : tr("%1 was in the call"))
+                    : (plural ? tr("%1 are in the call") : tr("%1 is in the call")),
+            who
+        );
+    // Nobody to show: an ended call says nothing either way; a live one
+    // says nothing only when it never said who's in it (not "known empty").
+    if (c.ended || !c.peopleKnown)
+        return {};
+    return std::string(tr("Waiting for people to join"));
 }
 
 namespace {
@@ -471,8 +526,12 @@ text::AttributedText styled(std::string_view s, Font f, C c, uint32_t linkId = 0
 // botButtonBorder hairline. Pressing it is Backend::pressButton.
 class BotButton final : public ui::Clickable {
 public:
+    // Only what's read again after construction: pressButton needs id/url,
+    // paint needs the style. label is consumed into the child Label below;
+    // blockId/value are the backend's own concern (Backend::pressButton
+    // re-reads them off the message's buttons).
     BotButton(MessageList &list, Ts ts, const model::Button &b)
-        : _list(list), _ts(ts), _id(b.id), _style(b.style) {
+        : _list(list), _ts(ts), _id(b.id), _url(b.url), _style(b.style) {
         setLook({C::None, C::None, C::None, C::None, 4});
         // Padding for the 15-px body: 7 px over a 13-px
         // label's line (two body lines tall), 12 px at the sides.
@@ -489,11 +548,23 @@ public:
             ->setHitTransparent(true);
         onClick = [this] {
             const ui::RectF r = windowRect();
-            _list.pressButton(_ts, _id, {r.x + r.w / 2, r.y});
+            model::Button   b;
+            b.id  = _id;
+            b.url = _url;
+            _list.pressButton(_ts, b, {r.x + r.w / 2, r.y});
         };
     }
+    bool onEvent(ui::Event &e) override {
+        // A link button, right-clicked, offers its URL as a link does: the
+        // message menu plus "Open link" and "Copy link address".
+        if (e.type == ui::EventType::ContextMenu && !_url.empty() && window())
+            return showTargetMenu(
+                _list.ctx(), {mrkdwn::Kind::Link, _url}, *window(), e.windowPos, {&_list, _ts}
+            );
+        return ui::Clickable::onEvent(e);
+    }
     void paint(gfx::Painter &p) override {
-        const bool      dark = ui::app()->dark();
+        const bool      dark = ui::darkContent();
         const bool      hov  = hovered();
         const ui::RectF b    = bounds();
         using S              = model::Button::Style;
@@ -504,9 +575,7 @@ public:
                 b, 4, dark ? (hov ? 0xff1a9a78U : 0xff148567U) : (hov ? 0xff148567U : 0xff007a5aU)
             );
         } else {
-            p.fillRoundRect(
-                b, 4, dark ? (hov ? 0xff2e2e2eU : 0xff222222U) : (hov ? 0xfff8f8f8U : 0xffffffffU)
-            );
+            p.fillRoundRect(b, 4, ui::color(hov ? C::SurfaceHover : C::Surface));
             p.strokeRoundRect(b, 4, 1, dark ? 0xff5e5e5eU : 0x4d1d1c1dU);
         }
     }
@@ -514,8 +583,49 @@ public:
 private:
     MessageList         &_list;
     Ts                   _ts;
-    std::string          _id;
+    std::string          _id, _url;
     model::Button::Style _style;
+};
+
+// Stands for a message's "Sent using Claude" line, which its tooltip says.
+class SentUsingIcon final : public ui::IconView {
+public:
+    explicit SentUsingIcon(std::string line)
+        : IconView(gfx::Icon::Sparkles, 14, C::TextMuted), _line(std::move(line)) {}
+    std::string tooltip() const override { return _line; }
+    std::string accessibleName() const override { return _line; }
+
+private:
+    std::string _line;
+};
+
+// Its children painted at `alpha` (as a pending send's row): msga's
+// "inactive" look; it has no greyscale filter.
+class Faded final : public ui::View {
+public:
+    explicit Faded(float alpha) : _alpha(alpha) {}
+    void paint(gfx::Painter &p) override {
+        if (_alpha < 1)
+            p.setOpacity(_alpha);
+    }
+
+private:
+    float _alpha;
+};
+
+// A call block's card: the file chip's frame.
+class CallCard final : public ui::View {
+public:
+    void paint(gfx::Painter &p) override { paintCardFrame(p, bounds()); }
+};
+
+// A call card's shaded section (the meeting id).
+class CallShade final : public ui::View {
+public:
+    void paint(gfx::Painter &p) override {
+        // Inside the card's side borders.
+        p.fillRect({1, 0, width() - 2, height()}, ui::byTheme(0xff1f1f1fU, 0xfff8f8f8U));
+    }
 };
 
 // An attachment card: tells the row it is hovered (the dismiss "×").
@@ -533,24 +643,6 @@ private:
     MessageRow *_row;
     int         _index;
 };
-
-// An attachment that
-// is nothing but image blocks (the GIF picker's) or a table (table messages)
-// draws without the colour bar.
-bool onlyBlocks(const model::Attachment &a, model::Block::Kind kind) {
-    using K  = model::Block::Kind;
-    bool any = false;
-    for (const model::Block &b : a.blocks) {
-        if (b.kind == kind && (kind != K::Image || !b.image.empty()))
-            any = true;
-        else if (
-            b.kind == K::Divider || b.kind == K::Image || b.kind == K::Table || !b.text.empty()
-        )
-            return false;
-    }
-    return any && a.pretext.empty() && a.author.empty() && a.title.empty() && a.text.empty() &&
-           a.fields.empty() && a.footer.empty() && a.image.empty();
-}
 
 } // namespace
 
@@ -655,12 +747,12 @@ text::AttributedText canvasPreviewText(
             st.weight          = text::Weight::Bold;
             st.size *= level == 1 ? 1.4f : level == 2 ? 1.2f : 1.1f;
             a += level + 1;
-        } else if (str::startsWith(line, "- [ ] ") || str::startsWith(line, "- [x] ")) {
-            marker = line[3] == 'x' ? "\xE2\x98\x91 " : "\xE2\x98\x90 ";
-            a += 6;
-        } else if (str::startsWith(line, "- ")) {
-            marker = "\xE2\x80\xA2 ";
-            a += 2;
+        } else if (
+            const mrkdwn::ListMark m = mrkdwn::listMark(line, mrkdwn::kCheckMark);
+            m && !m.indent && m.number < 0 // a number stays as written
+        ) {
+            marker = m.check == 'x' ? "\xE2\x98\x91 " : m.check ? "\xE2\x98\x90 " : "\xE2\x80\xA2 ";
+            a += m.end;
         } else if (str::startsWith(line, "> ")) {
             st.color = ui::themed(C::TextMuted);
             a += 2;
@@ -875,21 +967,20 @@ public:
         style().row().height(36).padding(6, 0, 6, 0).spacing(6).items(Align::Center);
         Context     &ctx = list.ctx();
         const Store &st  = ctx.store;
-        _avatars = add<ui::View>();
-        _avatars->style().row().spacing(3).margins(0, 0, 2, 0).noShrink();
+        auto        *avs = add<ui::View>();
+        avs->style().row().spacing(3).margins(0, 0, 2, 0).noShrink();
         for (size_t i = 0; i < m.replyUsers.size() && i < 5; ++i)
-            _avatars->add<CachedImage>(
+            avs->add<CachedImage>(
                    ctx.images, st.user(m.replyUsers[i]).avatar, ImageCache::Shape::Rounded, 5
             )
                 ->style()
                 .size(kThreadAv, kThreadAv);
-        _count = add<ui::Label>(
-            m.replyCount == 1 ? std::string(tr("1 reply"))
-                              : arg(tr("%1 replies"), str::number(m.replyCount)),
-            Font::SmallBold,
-            C::ReplyLink
-        );
-        _count->style().noShrink();
+        // The avatars and the count never give way: in a narrow column only
+        // "Last reply …" is cut short.
+        auto *count =
+            add<ui::Label>(screens::repliesText(m.replyCount), Font::SmallBold, C::ReplyLink);
+        count->setMaxLines(1);
+        count->style().noShrink();
         _sub = add<ui::Label>("", Font::Small, C::TextMuted);
         _sub->setMaxLines(1);
         _sub->style().shrink = 1;
@@ -904,14 +995,32 @@ public:
     }
     ui::SizeF measureContent(float aw, float ah) override {
         // The bar is half the text column (the spacer makes the flex
-        // measure take all of it); the "Last reply" text shrinks first. A
-        // phone's column is narrow: never less than the faces and the count.
+        // measure take all of it); the "Last reply" text shrinks first.
         const ui::SizeF s = measureFlex(aw, ah);
-        if (aw >= ui::kInf)
+        if (!(aw < ui::kInf))
             return s;
-        const float least = _avatars->measure(ui::kInf, ah).w + _avatars->currentStyle().margin.r
-                          + currentStyle().gap + _count->measure(ui::kInf, ah).w;
-        return {std::min(aw, std::max(std::floor(aw / 2), least)), s.h};
+        // At least wide enough for the parts that never shrink (the avatars
+        // and the count) plus every gap, so the rest can give way to zero
+        // without anything leaving the bar. aw is the content width (measure()
+        // already took the padding off), and the children are asked at the
+        // same size measureFlex() just did, so their measure caches hit.
+        const float gap   = currentStyle().gap;
+        float       fixed = 0;
+        int         shown = 0;
+        for (size_t i = 0; i < childCount(); ++i) {
+            ui::View *c = child(i);
+            if (!c->visible())
+                continue;
+            ++shown;
+            const ui::Style &cs = c->currentStyle();
+            if (cs.shrink > 0 || cs.grow > 0)
+                continue;
+            const float mx = cs.margin.l + cs.margin.r, my = cs.margin.t + cs.margin.b;
+            fixed += c->measure(aw - mx, ah - my).w + mx;
+        }
+        if (shown > 1)
+            fixed += gap * float(shown - 1);
+        return {std::min(aw, std::max(std::floor(aw / 2), std::ceil(fixed))), s.h};
     }
     bool onEvent(ui::Event &e) override {
         if (e.type == ui::EventType::PointerEnter || e.type == ui::EventType::PointerLeave) {
@@ -942,9 +1051,24 @@ private:
     MessageList &_list;
     Ts           _ts;
     std::string  _last;
-    ui::View    *_avatars = nullptr;
-    ui::Label   *_count = nullptr, *_sub = nullptr, *_glyph = nullptr;
+    ui::Label   *_sub = nullptr, *_glyph = nullptr;
     bool         _hover = false;
+};
+
+// Inline replies share their root's visual row but have their own menu.
+class InlineReplyRow final : public ui::View {
+public:
+    InlineReplyRow(MessageList &list, Ts ts) : _list(list), _ts(ts) {}
+    bool onEvent(ui::Event &e) override {
+        if (e.type != ui::EventType::ContextMenu)
+            return false;
+        _list.openMenu(_ts, e.windowPos);
+        return true; // A pending reply must not fall through to the root's menu.
+    }
+
+private:
+    MessageList &_list;
+    Ts           _ts;
 };
 
 // The inline thread's "Reply to thread": bold, 0.9×, the reply-link colour,
@@ -983,34 +1107,66 @@ void paintCardFrame(gfx::Painter &p, ui::RectF r, float radius, ui::C border) {
     p.strokeRoundRect(r, radius, 1, ui::color(border));
 }
 
-std::vector<std::string> selectableTexts(Context &ctx, const model::Message &m) {
-    // What MessageRow registers, in the same order (buildBlocks / buildBody).
+namespace {
+
+RichOptions
+attachmentBodyOptions(const model::Attachment &attachment, bool expanded, int &chars, int &lines) {
+    RichOptions options;
+    options.maxLines = attachment.linkPreview ? 3 : 0;
+    if (!attachment.linkPreview && !expanded) {
+        chars            = 700;
+        lines            = 5;
+        options.cutChars = &chars;
+        options.cutLines = &lines;
+    }
+    return options;
+}
+
+} // namespace
+
+std::vector<std::string> selectableTexts(const MessageList &list, const model::Message &full) {
+    Context                 &ctx = list.ctx();
+    model::Message           copy;
+    const model::Message    &m = withoutSentUsing(ctx.store, full, copy);
+    std::vector<std::string> out;
+    auto                     appendBody = [&](std::string_view text, const RichOptions &options) {
+        for (std::string &part : bodyTexts(ctx, text, options))
+            out.push_back(std::move(part));
+    };
+    // What MessageRow registers, in the same order (buildContent and buildAttachment).
     if (!m.extra || m.extra->blocks.empty()) {
         RichOptions o;
         o.edited = m.edited;
-        return bodyTexts(ctx, m.text, o);
-    }
-    std::vector<std::string> out;
-    for (const model::Block &b : m.extra->blocks) {
-        if (b.kind == model::Block::Kind::Table) {
-            out.push_back(tableText(ctx, b.rows));
-            continue;
+        appendBody(m.text, o);
+    } else {
+        for (const model::Block &b : m.extra->blocks) {
+            if (b.kind == model::Block::Kind::Table) {
+                out.push_back(tableText(ctx, b.rows));
+                continue;
+            }
+            if (b.kind != model::Block::Kind::Text && b.kind != model::Block::Kind::Header)
+                continue;
+            RichOptions o;
+            if (b.kind == model::Block::Kind::Header) {
+                o.font  = Font::BodyBold;
+                o.scale = 1.1f;
+            }
+            appendBody(b.text, o);
         }
-        if (b.kind != model::Block::Kind::Text && b.kind != model::Block::Kind::Header)
-            continue;
-        RichOptions o;
-        if (b.kind == model::Block::Kind::Header) {
-            o.font  = Font::BodyBold;
-            o.scale = 1.1f;
+        if (m.edited) {
+            RichOptions o;
+            o.edited = true;
+            appendBody({}, o);
         }
-        for (std::string &t : bodyTexts(ctx, b.text, o))
-            out.push_back(std::move(t));
     }
-    if (m.edited) {
-        RichOptions o;
-        o.edited = true;
-        for (std::string &t : bodyTexts(ctx, {}, o))
-            out.push_back(std::move(t));
+    for (size_t i = 0; i < m.attachments().size(); ++i) {
+        const auto &attachment = m.attachments()[i];
+        if (attachment.msgUnfurl || attachment.text.empty() || list.attachmentHidden(m, i))
+            continue;
+        int        chars = 0, lines = 0;
+        const auto options =
+            attachmentBodyOptions(attachment, list.unfurlExpanded(m.ts, int(i)), chars, lines);
+        appendBody(attachment.text, options);
     }
     return out;
 }
@@ -1142,6 +1298,11 @@ uint64_t bodyHash(const model::Message &m, const Store &st) {
 bool MessageRow::bodyHolds(const model::Message &m) const {
     // Anything else a body shows (names, emoji, folded images, expanded
     // cards, settings) moves the list's epoch when it changes.
+    // A live call's card tells its age: rebuilt once that's gone stale,
+    // not on every unrelated reason this row gets rebound.
+    if (m.extra && !m.extra->call.id.empty() && !m.extra->call.ended &&
+        (!_dueAt || base::nowSecs() >= _dueAt))
+        return false;
     return _bodyEpoch == _list.bodyEpoch() && _bodyHash == bodyHash(m, _list.ctx().store) &&
            (m.extra ? _bodyExtras && *_bodyExtras == *m.extra : !_bodyExtras);
 }
@@ -1172,11 +1333,24 @@ void MessageRow::buildSystem(const model::Message &m) {
         ctx.images, ctx.store().user(m.user).avatar, ImageCache::Shape::Rounded, 4
     );
     av->style().size(20, 20);
-    std::string text = plainText(ctx.store(), m.text);
-    if (text.empty())
-        text = arg(tr("%1 joined."), ctx.store().user(m.user).label());
-    auto *l = add<ui::Label>(std::move(text), Font::Body, C::TextMuted);
-    l->style().flex(1);
+    auto *col = add<ui::View>();
+    col->style().flex(1);
+    // mrkdwn, not plain text, so a mentioned name gets its hover card.
+    buildBody(
+        ctx, col, systemLineText(ctx.store(), m, _list.conversation()), {.color = C::TextMuted}, col
+    );
+}
+
+void MessageRow::addSentUsing(ui::View *parent, const model::Message &m, float left, float top) {
+    const Store    &st = _list.ctx().store;
+    const SentUsing s  = sentUsing(st, m);
+    if (s.app == model::kNoUser)
+        return;
+    parent->add<SentUsingIcon>(arg(tr("Sent using %1"), st.user(s.app).mentionLabel()))
+        ->style()
+        .size(14, 14)
+        .margins(left, top, 0, 0)
+        .noShrink();
 }
 
 void MessageRow::buildHeader(ui::View *col, const model::Message &m, bool tight) {
@@ -1192,7 +1366,7 @@ void MessageRow::buildHeader(ui::View *col, const model::Message &m, bool tight)
         m.isHuddle()
             ? std::string(x->huddle.ended ? tr("A huddle happened") : tr("A huddle started"))
             : std::string(authorName(st, m));
-    auto                          *nameL = hdr->add<RichLabel>(ctx, this);
+    auto *nameL = hdr->add<RichLabel>(ctx, this, MessageMenuTarget{&_list, m.ts});
     std::vector<RichLabel::Target> targets;
     uint32_t                       link = 0;
     if (m.user != model::kNoUser && !bot) {
@@ -1204,9 +1378,10 @@ void MessageRow::buildHeader(ui::View *col, const model::Message &m, bool tight)
     // Tags after the name: "APP" for bots, "EXT" for Slack Connect
     // users; the time 8 px after the last.
     if (bot)
-        addTagBadge(hdr, false)->style().margins(6, 0, 0, 0);
+        addTagBadge(hdr, TagKind::App)->style().margins(6, 0, 0, 0);
     if (m.user != model::kNoUser && st.user(m.user).stranger)
-        addTagBadge(hdr, true)->style().margins(6, 0, 0, 0);
+        addTagBadge(hdr, TagKind::Ext)->style().margins(6, 0, 0, 0);
+    addSentUsing(hdr, m, 6, 0);
     hdr->add<ui::Label>(base::formatTime(model::tsSecs(m.ts)), Font::Small, C::TextFaint)
         ->style()
         .margins(8, 0, 0, 0);
@@ -1258,16 +1433,63 @@ void MessageRow::buildMessage(const model::Message &m, bool grouped) {
     col->style().flex(1).spacing(0);
     if (!grouped)
         buildHeader(col, m, false);
+    if (m.extra && m.extra->broadcastRoot && !_list.threadMode())
+        buildBroadcastLine(col, m.extra->broadcastRoot);
     buildContent(col, m, true);
     _col = col;
+    if (grouped) // no name line: at the end of the first line
+        addSentUsing(this, m, 0, 4);
     rememberBody(m);
     buildTail(col, m);
+}
+
+// A thread reply also sent to the channel, as Slack marks it: "Replied to a
+// thread:" and the start of the root, which opens the thread.
+void MessageRow::buildBroadcastLine(ui::View *col, Ts root) {
+    Context &ctx  = _list.ctx();
+    auto    *line = col->add<ui::Clickable>();
+    line->style().row().spacing(4).items(Align::Center).margins(0, 0, 0, 2);
+    std::string rootText;
+    if (const model::Message *r = ctx.store().findMessage(_list.conversation(), root))
+        rootText = plainText(ctx.store(), r->text);
+    if (const size_t nl = rootText.find('\n'); nl != std::string::npos)
+        rootText.resize(nl); // its first line
+    auto *lead = line->add<ui::Label>(
+        rootText.empty() ? tr("Replied to a thread") : tr("Replied to a thread:"),
+        Font::Small,
+        C::TextMuted
+    );
+    lead->setMaxLines(1);
+    lead->style().noShrink();
+    lead->setHitTransparent(true);
+    if (!rootText.empty()) {
+        auto *snippet = line->add<ui::Label>(std::move(rootText), Font::Small, C::Link);
+        snippet->setMaxLines(1);
+        snippet->style().flex(1);
+        snippet->setHitTransparent(true);
+    }
+    line->onClick = [this, root] { _list.reply(root); };
 }
 
 void MessageRow::buildTail(ui::View *col, const model::Message &m) {
     if (!m.reactions.empty())
         buildReactions(col, m);
-    if (m.replyCount > 0 && !(_list.threadMode() && m.ts == _list.threadRoot())) {
+    // A thread reply also sent here, its thread gone on since: Slack's "View
+    // newer replies" (the thread, from its root's newest reply).
+    if (const Ts root = m.extra ? m.extra->broadcastRoot : 0; root && !_list.threadMode()) {
+        const model::Message *r = _list.ctx().store().findMessage(_list.conversation(), root);
+        if (r && r->latestReply > m.ts) {
+            auto *more = col->add<ui::Clickable>();
+            more->style().alignSelf(Align::Start).margins(0, 4, 0, 0);
+            more->add<ui::Label>(tr("View newer replies"), Font::SmallSemibold, C::Link)
+                ->setHitTransparent(true);
+            more->onClick = [this, root] { _list.reply(root); };
+        }
+    }
+    // A hidden thread (Hide thread) keeps its message, without the thread.
+    // A fixed list (a Threads card) shows the thread's replies itself.
+    if (m.replyCount > 0 && !_list.fixed() && !(_list.threadMode() && m.ts == _list.threadRoot()) &&
+        !_list.threadHiddenHere(m.ts)) {
         buildThreadSummary(col, m);
         if (_list.inlineOpen(m.ts))
             buildInlineThread(col, m);
@@ -1283,10 +1505,12 @@ ui::View *MessageRow::addAvatar(ui::View *parent, const model::Message &m) {
     return parent->add<LetterAvatar>(ctx.images, avatar, authorName(st, m));
 }
 
-void MessageRow::buildContent(ui::View *col, const model::Message &m, bool root) {
-    Context    &ctx  = _list.ctx();
-    const auto &x    = m.extra;
-    auto       *body = col->add<ui::View>();
+void MessageRow::buildContent(ui::View *col, const model::Message &full, bool root) {
+    Context              &ctx = _list.ctx();
+    model::Message        copy;
+    const model::Message &m    = withoutSentUsing(ctx.store, full, copy);
+    const auto           &x    = m.extra;
+    auto                 *body = col->add<ui::View>();
     body->style().spacing(2).margins(0, root && _kind != kRowGrouped ? 1 : 0, 0, 0);
     // The root's text is what the list selects across (not inline replies').
     std::vector<SelectableText *> *labels = root ? &_sel : nullptr;
@@ -1300,8 +1524,12 @@ void MessageRow::buildContent(ui::View *col, const model::Message &m, bool root)
         RichOptions o;
         o.edited = m.edited;
         o.labels = labels;
-        buildBody(ctx, body, m.text, o, this);
+        buildBody(ctx, body, m.text, o, this, {&_list, m.ts});
     }
+    // A call's card under the text, wherever its block is: Slack draws
+    // Zoom's [call, section] with the passcode note first.
+    if (x && !x->call.id.empty())
+        buildCallCard(body, m);
     buildButtons(col, m, 0);
     buildFilesSection(col, m.files(), root ? m.ts : 0);
     for (size_t i = 0; i < m.attachments().size(); ++i)
@@ -1313,6 +1541,87 @@ void MessageRow::buildContent(ui::View *col, const model::Message &m, bool root)
     }
     if (!m.reactions.empty())
         buildReactions(col, m);
+}
+
+void MessageRow::buildCallCard(ui::View *col, const model::Message &m) {
+    Context           &ctx       = _list.ctx();
+    const Store       &st        = ctx.store;
+    const model::Call &c         = m.extra->call;
+    const int64_t      now       = base::nowSecs();
+    // "Call ▾" over the card, as Slack draws it; it folds the card away (an
+    // image block's title does the same).
+    const bool         collapsed = _list.imageCollapsed(m.ts, -1, -1);
+    auto              *fold      = col->add<ui::Clickable>();
+    fold->style().row().spacing(4).items(Align::Center).alignSelf(Align::Start).margins(0, 4, 0, 2);
+    ui::styledLabel(
+        fold, tr("Call"), ui::pxFont(15 * 0.9f, text::Weight::Regular, ui::themed(C::TextMuted))
+    )
+        ->setHitTransparent(true);
+    fold->add<ui::IconView>(
+            collapsed ? gfx::Icon::ChevronRight : gfx::Icon::ChevronDown, 10, C::TextMuted
+    )
+        ->setHitTransparent(true);
+    fold->onClick = [this, ts = m.ts] { _list.toggleImage(ts, -1, -1); };
+    if (!collapsed) {
+        // Three sections under hairlines, as Slack draws it:
+        // - app icon, name, age
+        // - meeting id, shaded
+        // - who is in it, Join at the right
+        auto *card = col->add<CallCard>();
+        // Slack's 440 px, narrower where the column is (a thin thread panel).
+        card->style().margins(0, 2, 0, 4).alignSelf(Align::Stretch);
+        card->style().maxW = 440;
+        auto *top          = card->add<ui::View>();
+        top->style().row().spacing(10).padding(12, 12).items(Align::Center);
+        if (!c.icon.empty())
+            top->add<CachedImage>(ctx.images, c.icon, ImageCache::Shape::Rounded, 6)
+                ->style()
+                .size(36, 36)
+                .noShrink();
+        auto *head = top->add<ui::View>();
+        head->style().flex(1).spacing(2);
+        head->add<ui::Label>(
+            c.name.empty() ? std::string(tr("Call")) : c.name, Font::BodyBold, C::Text
+        );
+        if (std::string age = callStartedText(c, now); !age.empty())
+            head->add<ui::Label>(std::move(age), Font::Small, C::TextMuted);
+        if (!c.displayId.empty()) {
+            card->add<ui::Separator>(false, C::FileChipBorder);
+            auto *id = card->add<CallShade>();
+            id->style().padding(12, 8);
+            id->add<ui::Label>(arg(tr("Meeting ID: %1"), c.displayId), Font::Small, C::TextMuted);
+        }
+        std::vector<const model::Button *> joins;
+        for (const model::Button &b : m.extra->buttons)
+            if (b.attachment == -1)
+                joins.push_back(&b);
+        const std::string status = callStatusText(st, c);
+        if (!status.empty() || !joins.empty()) {
+            card->add<ui::Separator>(false, C::FileChipBorder);
+            auto *foot = card->add<ui::View>();
+            foot->style().row().spacing(8).padding(12, 10).items(Align::Center);
+            if (!c.people.empty()) {
+                // Who is (or was) in it: their avatars, as the thread
+                // summary's; faded once it has ended, as Slack does.
+                auto *avs = foot->add<Faded>(callAvatarAlpha(c));
+                avs->style().row().spacing(3).noShrink();
+                for (size_t i = 0; i < c.people.size() && i < 5; ++i)
+                    avs->add<AuthorAvatar>(ctx, st.user(c.people[i]).avatar, c.people[i])
+                        ->style()
+                        .size(20, 20);
+            }
+            foot->add<ui::Label>(status, Font::Small, C::TextMuted)->style().flex(1);
+            for (const model::Button *b : joins)
+                foot->add<BotButton>(_list, m.ts, *b);
+        }
+    }
+    // "Started 5 minutes ago" moves on: the row is built again (reuse())
+    // from the next minute.
+    // ponytail: only when the list next binds it; a minute timer if it lags.
+    if (!c.ended && c.startSec > 0) {
+        const int64_t next = now + 60 - (now - c.startSec) % 60;
+        _dueAt             = _dueAt ? std::min(_dueAt, next) : next;
+    }
 }
 
 void MessageRow::buildButtons(ui::View *col, const model::Message &m, int32_t owner) {
@@ -1362,7 +1671,7 @@ void MessageRow::buildBlocks(
                 o.font  = Font::BodyBold;
                 o.scale = 1.1f;
             }
-            buildBody(ctx, w, b.text, o, this);
+            buildBody(ctx, w, b.text, o, this, {&_list, ts});
             break;
         }
         case K::Divider:
@@ -1404,7 +1713,7 @@ void MessageRow::buildBlocks(
             break;
         }
         case K::Table: {
-            auto *t = col->add<TableView>(ctx, b.rows);
+            auto *t = col->add<TableView>(ctx, b.rows, MessageMenuTarget{&_list, ts});
             t->style().alignSelf(Align::Start);
             if (labels) {
                 t->setSelectable(true);
@@ -1418,7 +1727,7 @@ void MessageRow::buildBlocks(
         RichOptions o;
         o.edited = true;
         o.labels = labels;
-        buildBody(ctx, col, {}, o, this);
+        buildBody(ctx, col, {}, o, this, {&_list, ts});
     }
 }
 
@@ -1430,16 +1739,19 @@ ui::View *MessageRow::addThumb(
     int                maxW,
     int                maxH,
     float              gapAbove,
-    bool               file
+    bool               file,
+    bool               animated
 ) {
-    Context &ctx = _list.ctx();
+    Context          &ctx = _list.ctx();
+    // Issue #170: a GIF from Slack's picker is GIPHY's .webp.
+    const std::string src = decodableImageUrl(path);
     if (w <= 0 || h <= 0)
-        ctx.images.naturalSize(path, &w, &h);
+        ctx.images.naturalSize(src, &w, &h);
     float       tw = w > 0 ? float(w) : float(maxW), th = h > 0 ? float(h) : float(maxH) * 0.66f;
     const float s = std::min({1.f, float(maxW) / tw, float(maxH) / th});
     tw            = std::floor(tw * s);
     th            = std::floor(th * s);
-    auto *img     = col->add<Thumb>(_list, path, w, h, tw, th, isGifPath(path), _ts, file);
+    auto *img = col->add<Thumb>(_list, src, w, h, tw, th, isGifPath(src) || animated, _ts, file);
     img->style().alignSelf(Align::Start).margins(0, gapAbove, 0, 2);
     return img;
 }
@@ -1448,6 +1760,10 @@ void MessageRow::buildGallery(ui::View *col, const std::vector<const model::File
     auto *g = col->add<Gallery>();
     g->style().alignSelf(Align::Start).margins(0, 6, 0, 2);
     for (const model::File *f : files) {
+        if (f->hasPoster()) {
+            g->add<VideoThumb>(_list, ts, *f);
+            continue;
+        }
         const std::string &src = f->isImage() ? f->path : f->thumb;
         auto              *t   = g->add<Thumb>(
             _list,
@@ -1456,7 +1772,7 @@ void MessageRow::buildGallery(ui::View *col, const std::vector<const model::File
             f->height,
             Gallery::kTileH,
             Gallery::kTileH,
-            isGifPath(src),
+            isGifPath(src) || f->isAnimatable(),
             ts,
             true
         );
@@ -1474,7 +1790,7 @@ void MessageRow::buildFile(ui::View *col, const model::File &f, Ts ts) {
         col->add<CanvasCard>(_list, f)->style().alignSelf(Align::Start).margins(0, 6, 0, 2);
         return;
     }
-    if (f.hasPreview()) {
+    if (isInlinePreview(f)) {
         // The name in a 14-px band right above the picture, 0.82× in
         // fileNameDim, nothing else (the file bar does the rest). A PDF
         // shows its first page; the viewer opens on the file either way.
@@ -1483,8 +1799,20 @@ void MessageRow::buildFile(ui::View *col, const model::File &f, Ts ts) {
         auto *name = ui::styledLabel(col, f.name, st, 1);
         name->style().height(14).margins(0, 6, 0, 0);
         name->setLineHeight(1.0f);
+        if (f.hasPoster()) {
+            col->add<VideoThumb>(_list, ts, f)->style().alignSelf(Align::Start).margins(0, 0, 0, 2);
+            return;
+        }
         auto             *img  = static_cast<Thumb *>(addThumb(
-            col, f.isImage() ? f.path : f.thumb, f.width, f.height, kImgMaxW, kImgMaxH, 0, true
+            col,
+            f.isImage() ? f.path : f.thumb,
+            f.width,
+            f.height,
+            kImgMaxW,
+            kImgMaxH,
+            0,
+            true,
+            f.isAnimatable()
         ));
         const Ts          msg  = _ts;
         const std::string path = f.path;
@@ -1502,18 +1830,7 @@ void MessageRow::buildFile(ui::View *col, const model::File &f, Ts ts) {
     }
     auto *chip = col->add<FileChip>(ts ? &_list : nullptr, ts, f);
     chip->style().alignSelf(Align::Start).margins(0, 6, 0, 0);
-    const model::File file = f;
-    // A chip click: an HTML file renders in the browser (fetched to a
-    // local copy), anything else opens its Slack page (else the file).
-    chip->onClick          = [this, file] {
-        if (file.isHtml() && !file.path.empty())
-            _list.openHtmlFile(file);
-        else if (_list.ctx().openUrl) {
-            const std::string &url = file.permalink.empty() ? file.path : file.permalink;
-            if (!url.empty())
-                _list.ctx().openUrl(fileUrl(url));
-        }
-    };
+    chip->onClick = [this, file = f] { _list.openFile(file); };
 }
 
 void MessageRow::buildFilesSection(ui::View *col, const std::vector<model::File> &files, Ts ts) {
@@ -1551,7 +1868,7 @@ void MessageRow::buildAttachment(ui::View *col, const model::Message &m, size_t 
     if (!a.pretext.empty()) {
         auto *pre = col->add<ui::View>();
         pre->style().margins(0, 4, 0, 0);
-        buildBody(ctx, pre, a.pretext, {}, this);
+        buildBody(ctx, pre, a.pretext, {}, this, {&_list, m.ts});
     }
     auto *card = col->add<AttachCard>(this, root ? int(index) : -1);
     card->style().row().spacing(10).margins(0, 6, 0, 2).alignSelf(Align::Start);
@@ -1580,9 +1897,9 @@ void MessageRow::buildAttachment(ui::View *col, const model::Message &m, size_t 
         // draws it: Outlook Calendar's "<!date^…> - <!date^…> <url|Event>".
         RichOptions o;
         o.font = Font::BodyBold;
-        buildBody(ctx, c, a.title, o, this);
+        buildBody(ctx, c, a.title, o, this, {&_list, m.ts});
     } else if (!a.title.empty()) {
-        auto                          *t = c->add<RichLabel>(ctx, this);
+        auto *t = c->add<RichLabel>(ctx, this, MessageMenuTarget{&_list, m.ts});
         std::vector<RichLabel::Target> tg;
         uint32_t                       link = 0;
         if (!a.link.empty()) {
@@ -1597,14 +1914,12 @@ void MessageRow::buildAttachment(ui::View *col, const model::Message &m, size_t 
     }
     if (!a.text.empty()) {
         // A bot card's text: 5 lines / 700 characters until "Show more".
-        RichOptions o;
-        o.maxLines          = a.linkPreview ? 3 : 0;
         const int  key      = int(index);
         const bool expanded = root && _list.unfurlExpanded(m.ts, key);
-        int        chars = 700, lines = 5;
-        if (root && !a.linkPreview && !expanded)
-            o.cutChars = &chars, o.cutLines = &lines;
-        if (buildBody(ctx, c, a.text, o, this) != UINT32_MAX || expanded) {
+        int        chars = 0, lines = 0;
+        auto       o = attachmentBodyOptions(a, !root || expanded, chars, lines);
+        o.labels     = root ? &_sel : nullptr;
+        if (buildBody(ctx, c, a.text, o, this, {&_list, m.ts}) != UINT32_MAX || expanded) {
             auto *more = c->add<RichLabel>(ctx, this);
             more->setContent(
                 styled(expanded ? tr("Show less") : tr("Show more"), Font::Body, C::Link, 1),
@@ -1616,7 +1931,7 @@ void MessageRow::buildAttachment(ui::View *col, const model::Message &m, size_t 
     }
     for (const model::AttachmentField &fl : a.fields) {
         c->add<ui::Label>(fl.title, Font::SmallBold, C::Text)->style().margins(0, 4, 0, 0);
-        buildBody(ctx, c, fl.value, {}, this);
+        buildBody(ctx, c, fl.value, {}, this, {&_list, m.ts});
     }
     // An attachment's blocks are drawn when nothing above said anything.
     if (a.title.empty() && a.text.empty() && a.fields.empty() && a.author.empty() &&
@@ -1656,12 +1971,18 @@ void MessageRow::buildUnfurl(ui::View *col, const model::Message &m, size_t inde
     nameL->setMaxLines(1);
     nameL->style().shrink = 1;
     if (a.app)
-        addTagBadge(top, false)->style().margins(6, 0, 0, 0);
+        addTagBadge(top, TagKind::App)->style().margins(6, 0, 0, 0);
     if (a.ts)
         top->add<ui::Label>(base::formatTime(model::tsSecs(a.ts)), Font::Small, C::TextFaint)
             ->style()
             .margins(8, 0, 0, 0);
-    if (const std::string place = placeLabel(ctx.store, a.channel); !place.empty()) {
+    // A channel this workspace doesn't have: as the service named it.
+    std::string place = placeLabel(ctx.store, a.channel);
+#ifdef MSGA_MULTIBACKEND
+    if (place.empty())
+        place = a.place;
+#endif
+    if (!place.empty()) {
         // A thread reply opens in its thread (Slack's from_url has its thread_ts).
         const mrkdwn::MessageRef ref    = mrkdwn::parseMessageLink(a.link);
         const Ts                 thread = ref.conv == a.channel ? model::parseTs(ref.threadTs) : 0;
@@ -1669,16 +1990,26 @@ void MessageRow::buildUnfurl(ui::View *col, const model::Message &m, size_t inde
         // Jumps to the quoted message, same as a permalink link (rich.cpp).
         // Muted, underlines on hover like Slack's own client --
         // Kind::Link targets already get that for free (RichLabel::hoverLink).
+        // The permalink rides the target too, so a right click offers it
+        // ("Open link" / "Copy link address") like any other link.
+        // Another service's link (a Mattermost …/pl/<post id>) is its own.
+        const std::string permalink =
+            ref.valid() ? mrkdwn::messagePermalink(ref) : std::string(a.link);
         auto *posted = lines->add<RichLabel>(ctx, this);
         posted->setContent(
             styled(arg(tr("Posted in %1"), place), Font::Small, C::TextMuted, 1),
-            {{mrkdwn::Kind::Link, {}}},
+            {{mrkdwn::Kind::Link, permalink}},
             {}
         );
-        posted->onLink = [this, channel = a.channel, ts = a.ts, thread](uint32_t) {
-            const model::ConvRef c = _list.ctx().store().findConversation(channel);
-            if (c != model::kNoConv && _list.ctx().openMessage)
-                _list.ctx().openMessage(c, ts, thread);
+        posted->onLink = [this, channel = a.channel, ts = a.ts, thread, permalink](uint32_t) {
+            Context &ctx = _list.ctx();
+            if (!permalink.empty() && ctx.openLink) {
+                openLink(ctx, permalink, window(), {});
+                return;
+            }
+            const model::ConvRef c = ctx.store().findConversation(channel);
+            if (c != model::kNoConv && ctx.openMessage)
+                ctx.openMessage(c, ts, thread);
         };
         posted->setMaxLines(1);
     }
@@ -1693,7 +2024,7 @@ void MessageRow::buildUnfurl(ui::View *col, const model::Message &m, size_t inde
         o.cutLines = &lineBudget;
         auto *w    = body->add<ui::View>();
         w->style().margins(0, 2, 0, 2);
-        truncated = buildBody(ctx, w, t, o, this) != UINT32_MAX || truncated;
+        truncated = buildBody(ctx, w, t, o, this, {&_list, m.ts}) != UINT32_MAX || truncated;
     };
     if (!a.blocks.empty()) {
         for (size_t b = 0; b < a.blocks.size() && !truncated; ++b) {
@@ -1769,7 +2100,10 @@ void MessageRow::buildReactions(ui::View *col, const model::Message &m) {
         }
         pill->setTooltip(arg(tr("%1 reacted with :%2:"), who, r.name));
         const std::string name = r.name;
-        pill->onClick = [&ctx, conv, ts, name, mine] { ctx.backend.react(conv, ts, name, !mine); };
+        pill->onClick          = [list = &_list, conv, ts, name, mine] {
+            if (list->conversation() == conv)
+                list->react(ts, name, !mine);
+        };
     }
     // No "+" pill after the chips: reactions are added from the
     // toolbar's Add reaction.
@@ -1804,7 +2138,7 @@ void MessageRow::buildInlineThread(ui::View *col, const model::Message &root) {
             // Collapsed as in the list: same author within five minutes.
             const bool grouped = prev && groupable(*prev, r);
             prev               = &r;
-            auto *rr           = box->add<ui::View>();
+            auto *rr           = box->add<InlineReplyRow>(_list, r.ts);
             rr->style()
                 .row()
                 .spacing(kAvGap)
@@ -1821,6 +2155,8 @@ void MessageRow::buildInlineThread(ui::View *col, const model::Message &root) {
             if (!grouped)
                 buildHeader(rc, r, false);
             buildContent(rc, r, false);
+            if (grouped)
+                addSentUsing(rr, r, 0, 4);
         }
     }
     auto    *foot = box->add<FooterLink>(tr("Reply to thread"));
@@ -1876,8 +2212,10 @@ void MessageRow::paint(gfx::Painter &p) {
         p.fillRect(bounds(), bannerColor(2));
     if (_list.flashing(_ts))
         p.fillRect(bounds(), ui::color(C::MentionBg));
-    else if (hovered() || _list.toolbarRow() == this)
+    else if (_list.marked(this))
         p.fillRect(bounds(), ui::color(C::SurfaceHover));
+    if (_list.toolbarRow() == this && _list.keyChosen()) // inside the list's own ring
+        ui::paintFocusRing(_list.list(), p, {4, 1, width() - 8, height() - 2}, 6);
     const float scale  = windowScale();
     auto        banner = [&](std::unique_ptr<text::Layout> &l,
                              const std::string             &s,
@@ -1907,7 +2245,7 @@ void MessageRow::paint(gfx::Painter &p) {
             by
         );
     by += _savedText.empty() ? 0 : kBannerH;
-    if (!_hoverTime.empty() && (hovered() || _list.toolbarRow() == this)) {
+    if (!_hoverTime.empty() && _list.marked(this)) {
         if (!_hoverLayout) // a time: one line
             _hoverLayout =
                 text::layoutPlain(_hoverTime, ui::font(Font::Caption, C::TextFaint), windowScale());
@@ -1974,6 +2312,7 @@ bool MessageRow::onEvent(ui::Event &e) {
         }
         return false;
     case ui::EventType::PointerMove: {
+        _list.pointerOn(this, false);
         const bool over = dismissRect().contains(e.pos);
         if (_attach >= 0 && !dismissReach().contains(e.pos) &&
             !(_attachCard && _attachCard->hovered())) {
@@ -1990,13 +2329,16 @@ bool MessageRow::onEvent(ui::Event &e) {
         return false;
     }
     case ui::EventType::PointerDown:
+        _list.pointerOn(this, true);
         if (e.button == plat::Button::Left && dismissRect().contains(e.pos)) {
             _list.dismissAttachment(_ts, size_t(_attach));
             return true;
         }
         return false;
+    case ui::EventType::ContextMenu:
+        return (_kind == kRowFull || _kind == kRowGrouped) && _list.openMenu(_ts, e.windowPos);
     default:
-        return false; // no menu on right click (the toolbar's "…" has it)
+        return false;
     }
 }
 

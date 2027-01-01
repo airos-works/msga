@@ -1,12 +1,14 @@
 #include "ui/scroll.h"
 
+#include "ui/widgets.h"
+
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace ui {
 
 namespace {
-constexpr float kWheelStep = 50;    // px per wheel notch
 constexpr float kLineStep  = 40;    // arrow keys
 constexpr float kGlideTau  = 35;    // ms, wheel glide time constant
 constexpr float kFlingTau  = 325;   // ms, kinetic decay (the iOS-like feel)
@@ -46,6 +48,7 @@ ScrollArea::ScrollArea() {
     setClipChildren(true);
     setLayoutBoundary(true);
     setRole(Role::ScrollArea);
+    setFlag(ScrollKeys, true);
 }
 
 void ScrollArea::setThinThumb(C color) {
@@ -61,6 +64,10 @@ RectF ScrollArea::barZone() const {
     return {width() - kBarZone, 0, kBarZone, height()};
 }
 
+bool ScrollArea::canBlit() const {
+    return opaqueBackground() && !(focused() && window()->focusVisible());
+}
+
 void ScrollArea::moved(float oldOffset, float newOffset, bool blit) {
     if (oldOffset == newOffset)
         return;
@@ -69,10 +76,10 @@ void ScrollArea::moved(float oldOffset, float newOffset, bool blit) {
             const float s = w->scale();
             const int   d =
                 int(std::lround(snapPx(newOffset) * s) - std::lround(snapPx(oldOffset) * s));
-            if (d && opaqueBackground())
+            if (d && canBlit())
                 w->scrollBlit(this, d);
             else if (d)
-                update(); // transparent: what shows through does not move
+                update();
         }
         update(barZone());
         w->refreshHover();
@@ -117,6 +124,7 @@ View *ScrollArea::hitTest(PointF p) {
 }
 
 void ScrollArea::paintOver(gfx::Painter &p) {
+    paintFocusRing(*this, p, bounds(), 0);
     if (!canScroll())
         return;
     const RectF r = thumbRect();
@@ -158,6 +166,10 @@ void ScrollArea::scrollBy(float dy, bool animated) {
 
 void ScrollArea::scrollTo(float y, bool animated) {
     scrollBy(y - offset(), animated);
+}
+
+void ScrollArea::scrollToBottom(bool animated) {
+    scrollTo(std::max(0.f, contentExtent() - height()), animated);
 }
 
 bool ScrollArea::tick(double now) {
@@ -281,8 +293,16 @@ bool ScrollArea::onEvent(Event &e) {
         return false;
     case EventType::KeyDown: {
         // The usual scroll-area keys: a page for PageUp/PageDown (plus the
-        // macOS alternates), a line for Up/Down
-        // whatever the modifiers; Home/End are not handled.
+        // macOS alternates), a line for Up/Down whatever the modifiers, and
+        // a jump to the top or the bottom for Home and End.
+        const bool home = e.key == plat::Key::Home;
+        if ((home || e.key == plat::Key::End) && !(e.mods & kModMask) && canScroll()) {
+            if (home)
+                scrollTo(0);
+            else
+                scrollToBottom();
+            return true;
+        }
         if (const int dir = pageStep(e.key, e.mods)) {
             scrollBy(float(dir) * height() * 0.9f, true);
             return true;
@@ -361,6 +381,149 @@ void ScrollView::ensureVisible(const View *d, float margin, bool animated) {
     else
         return;
     scrollTo(target, animated);
+}
+
+// ── HScroll ─────────────────────────────────────────────────────────────────
+
+HScroll::HScroll() {
+    _content = adopt(std::make_unique<View>());
+    _content->style().row();
+}
+
+SizeF HScroll::measureContent(float aw, float ah) {
+    const SizeF c = _content->measure(kInf, ah);
+    return {std::min(c.w, aw), c.h};
+}
+
+void HScroll::layout() {
+    _contentW     = _content->measure(kInf, height()).w;
+    const bool on = canScroll();
+    setClipChildren(on);
+    setFlag(ScrollsX, on);
+    _offset = std::clamp(_offset, 0.f, std::max(0.f, _contentW - width()));
+    _content->setFrame({-snapPx(_offset), 0, std::max(_contentW, width()), height()});
+    if (const View *v = std::exchange(_reveal, nullptr)) {
+        _content->layout(); // places the items, which it asks about
+        reveal(v);
+    }
+}
+
+void HScroll::scrollTo(float x) {
+    x = std::clamp(x, 0.f, std::max(0.f, _contentW - width()));
+    if (x == _offset)
+        return;
+    _offset = x;
+    RectF f = _content->frame();
+    f.x     = -snapPx(x);
+    _content->setFrameQuiet(f);
+    update();
+    if (window())
+        window()->refreshHover();
+}
+
+void HScroll::reveal(const View *v) {
+    if (!v || !_content->isAncestorOf(v))
+        return;
+    if (width() <= 0 || _contentW <= 0) {
+        _reveal = v;
+        return;
+    }
+    const float peek = 24, left = v->mapToWindow({0, 0}).x - _content->mapToWindow({0, 0}).x;
+    const float right = left + v->width();
+    if (left - peek < _offset)
+        scrollTo(left - peek);
+    else if (right + peek > _offset + width())
+        scrollTo(right + peek - width());
+}
+
+void HScroll::startAnim(bool glide) {
+    _anim     = glide ? Anim::Glide : Anim::Fling;
+    _lastTick = app()->nowMs();
+    startTicking();
+}
+
+bool HScroll::tick(double now) {
+    const float dt = float(std::clamp(now - _lastTick, 1.0, 64.0)), old = _offset;
+    _lastTick = now;
+    if (_anim == Anim::Glide) {
+        float step = _glideLeft * (1 - std::exp(-dt / kGlideTau));
+        if (std::abs(_glideLeft - step) < 0.5f)
+            step = _glideLeft;
+        _glideLeft -= step;
+        scrollTo(_offset + step);
+        if (_glideLeft == 0)
+            _anim = Anim::None;
+    } else if (_anim == Anim::Fling) {
+        scrollTo(_offset + _velocity * dt);
+        _velocity *= std::exp(-dt / kFlingTau);
+        if (std::abs(_velocity) < kStopFling)
+            _anim = Anim::None;
+    }
+    if (_offset == old) // at an edge
+        _anim = Anim::None;
+    return _anim != Anim::None;
+}
+
+bool HScroll::onEvent(Event &e) {
+    using P = plat::ScrollPhase;
+    if (e.type != EventType::Scroll || !canScroll())
+        return false;
+    if (!e.precise) { // wheel notches
+        const float d = e.dx != 0 ? e.dx : (e.mods & plat::ModShift) ? e.dy : 0;
+        if (d == 0)
+            return false;
+        if (app()->reducedMotion()) {
+            scrollTo(_offset + d * kWheelStep);
+            return true;
+        }
+        _glideLeft = (_anim == Anim::Glide ? _glideLeft : 0) + d * kWheelStep;
+        startAnim(true);
+        return true;
+    }
+    if (e.phase == P::None) { // no gesture to follow: each event by its own direction
+        if (std::abs(e.dx) <= std::abs(e.dy))
+            return false;
+        scrollTo(_offset + e.dx);
+        return true;
+    }
+    // A gesture stays with the view that takes its Begin, before its direction
+    // is known: one that turns out up/down is handed on whole.
+    const double now = app()->nowMs();
+    if (e.phase == P::Begin) {
+        _anim     = Anim::None;
+        _axis     = Axis::Undecided;
+        _outer    = nullptr;
+        _velocity = 0;
+        _lastMove = now;
+    }
+    if (_axis == Axis::Undecided && (e.dx != 0 || e.dy != 0)) {
+        _axis = std::abs(e.dx) > std::abs(e.dy) ? Axis::X : Axis::Y;
+        if (_axis == Axis::Y) {
+            Event begin = e;
+            begin.phase = P::Begin;
+            begin.dx = begin.dy = 0;
+            for (View *p = parent(); p && !_outer; p = p->parent())
+                if (p->onEvent(begin))
+                    _outer = p;
+        }
+    }
+    if (_axis == Axis::Y) {
+        if (_outer)
+            _outer->onEvent(e);
+        return true;
+    }
+    if (e.phase == P::Update) {
+        const float dt = float(std::max(4.0, now - _lastMove)), v = e.dx / dt;
+        _velocity = dt > 60 ? v : _velocity * 0.6f + v * 0.4f;
+        _lastMove = now;
+    }
+    scrollTo(_offset + e.dx);
+#ifndef __APPLE__ // macOS follows a lift with Momentum events of its own
+    if (e.phase == P::End && now - _lastMove < 80 && std::abs(_velocity) > kMinFling &&
+        !app()->reducedMotion())
+        startAnim(false);
+#endif
+    return true;
 }
 
 } // namespace ui

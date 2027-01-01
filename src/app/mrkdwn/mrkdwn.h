@@ -71,9 +71,22 @@ std::string escapeEntities(std::string_view s);
 // A URL with a scheme that is linked ("://", mailto:, tel:): what tells a
 // <url|label> token from a literal "<word>" (here and in markdown.cpp).
 bool        looksLikeUrl(std::string_view s);
+// The bare http(s) URLs in plain text — the ones the parser links — as byte
+// ranges [from, to): a scheme and the word after it, the sentence punctuation
+// Slack leaves out trimmed off. The composer links what is typed or pasted
+// with this, so a URL reads as a link before it is sent.
+struct BareUrl {
+    uint32_t from = 0, to = 0;
+};
+std::vector<BareUrl> bareUrls(std::string_view text);
 // A code fence's info string that is a language name ("js", "c++",
 // "objective-c"): ^[A-Za-z][A-Za-z0-9_+#.-]{0,29}$.
-bool        isLanguageHint(std::string_view info);
+bool                 isLanguageHint(std::string_view info);
+// Slack's ``` takes no language hint: "```SELECT\n…```" is code from SELECT
+// on, which parse() and the composer would skip as a hint. A line break
+// after each such opener keeps the word as the first code line (parse and
+// Slack both drop that break). For text from Slack, not from markdown.
+void                 keepFenceHints(std::string &mrkdwn);
 
 // Slack renders a single quote level; deeper '>' stays literal text. It also
 // keeps pathological input ("> > > > …") from building deep layouts.
@@ -84,15 +97,35 @@ constexpr int kMaxParseDepth = 32;
 // ── Message permalinks ──────────────────────────────────────────────────────
 struct MessageRef {
     std::string host, conv, ts, threadTs, author;
-    bool        valid() const { return !conv.empty() && !ts.empty(); }
+#ifdef MSGA_MULTIBACKEND
+    // Another service's own link to the message (Mattermost's
+    // <server>/<team>/pl/<post id>): its permalink, as it is.
+    std::string url;
+    // Where the message lives, as its service named it ("#town-square"),
+    // for a chip whose channel the workspace showing it doesn't have (a
+    // Mattermost post of another team on the same server).
+    std::string place;
+#endif
+    bool valid() const { return !conv.empty() && !ts.empty(); }
 };
 // https://<team>.slack.com/archives/<conv>/p<16 digits>[?thread_ts=…]
 MessageRef  parseMessageLink(std::string_view url);
-std::string refToToken(const MessageRef &ref); // '/'-joined, 5 fields
+// '/'-joined, 5 fields; Multibackend: the url and then the place
+// percent-encoded as a sixth and seventh when set.
+std::string refToToken(const MessageRef &ref);
 MessageRef  refFromToken(std::string_view token);
 // The permalink a ref came from (a link of a workspace we can't open goes to
-// the browser). "" without a host.
+// the browser): its url when set (Multibackend), else Slack's shape. ""
+// without a host.
 std::string messagePermalink(const MessageRef &ref);
+#ifdef MSGA_MULTIBACKEND
+// A backend's chip for another service's message link (Mattermost's, which
+// the server named the channel and post of): "<msga://message/…|label>"
+// parses to a MessageLink of `ref`, a chip like a Slack permalink's. Its
+// host must be set (a chip has one), its url the link it opens.
+std::string serviceMessageLink(const MessageRef &ref);
+MessageRef  parseServiceMessageLink(std::string_view url);
+#endif
 // msga's own link to a thread, for a backend's words of its own
 // ("<msga://thread/<conv>/<root ts>|its thread>"): it parses to a MessageLink
 // that keeps its label and opens the thread in place. No host: there is no
@@ -104,20 +137,27 @@ MessageRef  parseThreadLink(std::string_view url);
 enum class BlockKind : uint8_t {
     Paragraph, // one or more lines ('\n' inside is a hard line break)
     Code,      // a ``` block: monospace, own background, no wrapping of marks
-    ListItem,  // a line starting with "• ", "◦ ", "- " or "1. " / "1) "
+    ListItem,  // a line starting with "• ", "◦ ", "▪ ", "- " or "1. " / "1) "
+               // (nested: also "a. ", "ii. "), after any leading spaces
 };
 
 struct Block {
     BlockKind kind    = BlockKind::Paragraph;
-    bool      quoted  = false;    // inside a "> " quote (draw the bar)
-    uint8_t   indent  = 0;        // ListItem: nesting from leading spaces (0-3)
-    uint16_t  ordinal = 0;        // ListItem: 1.. for "1. ", 0 for bullets
+    bool      quoted  = false; // inside a "> " quote (draw the bar)
+    // ListItem: nesting level (0-7), the rank of the line's leading spaces
+    // among those of its run of list lines ("    ◦ b" under "• a" is 1,
+    // whether nested by 2, 3 or 4 spaces).
+    uint8_t   indent  = 0;
+    uint16_t  ordinal = 0;        // ListItem: 1.. for "1. " ("b. " / "ii. " = 2), 0 for bullets
     uint32_t  start = 0, end = 0; // byte range in Rich::text (trailing '\n' excluded)
     // ListItem: end of the marker ("  2. "); the UI hangs the text after it.
     uint32_t  markerEnd = 0;
 };
 
 std::vector<Block> blocks(const Rich &r);
+// The marker a ListItem draws, by level as the official client draws it:
+// bullets "•" "◦" "▪", numbers "1." "a." "i.", then round again.
+std::string        listMarkerText(const Block &b);
 
 enum Style : uint16_t {
     StyleBold      = 1,

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <unordered_map>
 #include <unordered_set>
+#include "prim/fn.h"
 
 namespace slack {
 
@@ -66,7 +67,7 @@ struct SlackBackend::Live {
     model::OneShotTimers timers{b._app};
 
     int64_t now() const { return base::monotonicMs() * speed; }
-    void    later(int64_t ms, std::function<void()> fn);
+    void    later(int64_t ms, prim::Fn<void()> fn);
     // A throttle stamp: -1 = never.
     bool    due(int64_t &last, int64_t gap) {
         const int64_t t = now();
@@ -99,8 +100,7 @@ struct SlackBackend::Live {
     // conversations.info (with the member count the header shows), mapped:
     // `then` gets the conversation, or one with an empty id and the error.
     void fetchInfo(
-        const std::string                                                    &id,
-        std::function<void(model::Conversation info, const std::string &err)> then
+        const std::string &id, prim::Fn<void(model::Conversation info, const std::string &err)> then
     );
     void onReconnected();
     void onContended();
@@ -117,14 +117,14 @@ struct SlackBackend::Live {
     plat::TimerId                selfTimer = 0;
 
     // ── Token refresh ───────────────────────────────────────────────────────
-    AppConfig                              cfg;
-    bool                                   refreshing = false;
-    std::vector<std::function<void(bool)>> waiters;
-    net::RequestId                         refreshReq   = 0;
-    plat::TimerId                          refreshTimer = 0;
-    void                                   refresh(std::function<void(bool)> then);
-    void                                   finishRefresh(int result, const std::string &err);
-    void                                   maybeProactiveRefresh();
+    AppConfig                         cfg;
+    bool                              refreshing = false;
+    std::vector<prim::Fn<void(bool)>> waiters;
+    net::RequestId                    refreshReq   = 0;
+    plat::TimerId                     refreshTimer = 0;
+    void                              refresh(prim::Fn<void(bool)> then);
+    void                              finishRefresh(int result, const std::string &err);
+    void                              maybeProactiveRefresh();
 };
 
 SlackBackend::Live::Live(SlackBackend &b) : b(b), s(b.store()) {
@@ -151,6 +151,22 @@ SlackBackend::Live::Live(SlackBackend &b) : b(b), s(b.store()) {
                 this->b.refreshSelfPresence(nullptr);
             });
         };
+        rtm->onWorkflow = [this](const json::Value &frame) { this->b.workflowFrame(frame); };
+        // Profiles and statuses of people we hold (others aren't interned).
+        rtm->onUser     = [this](const json::Value &frame) { apply(frame, false); };
+        rtm->onPresence = [this](const std::string &id, bool active) {
+            const UserRef r = s.findUser(id);
+            if (r == kNoUser || s.user(r).active == active)
+                return;
+            s.user(r).active = active;
+            s.usersChanged(r);
+        };
+        // A message event brings that conversation's poll forward; the
+        // frame itself is not applied (polling delivers, as before).
+        rtm->onMessage = [this](std::string_view channel) {
+            if (const ConvRef c = s.findConversation(channel); c != kNoConv)
+                this->b.onSessionMessage(c);
+        };
     }
     // Proactive refresh: a periodic wall-clock check (a timer that long would
     // sleep through a suspend), retrying transient failures by itself. The
@@ -175,7 +191,7 @@ SlackBackend::Live::~Live() {
         b._client.cancel(refreshReq);
 }
 
-void SlackBackend::Live::later(int64_t ms, std::function<void()> fn) {
+void SlackBackend::Live::later(int64_t ms, prim::Fn<void()> fn) {
     // Clamped to what the timer takes: a due time weeks away (a scheduled
     // message) would otherwise wrap and fire at once. It re-arms then.
     timers.after(int(std::clamp<int64_t>(ms / speed, 0, INT32_MAX)), std::move(fn));
@@ -327,20 +343,15 @@ void SlackBackend::Live::apply(const json::Value &ev, bool ours) {
             fetchJoined(std::string(id));
         return;
     }
-    if (type == "user_change") {
+    if (type == "user_change" || type == "user_status_changed") {
         // The full user object (users.list's shape); presence and DND are
         // not in it and stay as they are.
         model::User u = mapjson::toUser(ev["user"]);
         if (u.id.empty())
             return;
-        const UserRef r = s.findUser(u.id);
-        if (r == kNoUser && !ours)
+        if (!ours && s.findUser(u.id) == kNoUser)
             return;
-        if (r != kNoUser) {
-            u.active = s.user(r).active;
-            u.dnd    = s.user(r).dnd;
-        }
-        s.usersChanged(s.addUser(std::move(u)));
+        s.usersChanged(b.mergeUser(std::move(u)));
         return;
     }
     if (type == "subteam_created" || type == "subteam_updated" ||
@@ -453,11 +464,14 @@ void SlackBackend::Live::onMessage(const json::Value &ev, bool ours) {
             return;
         s.updateMessage(c, m.ts, [&m](model::Message &x) {
             const Ts   thread = x.threadTs;
+            const Ts   root   = x.extra ? x.extra->broadcastRoot : 0;
             const bool saved = x.saved, pending = x.pending;
             x          = std::move(m);
             x.threadTs = thread;
             x.saved    = saved;
             x.pending  = pending;
+            if (root) // a channel's copy of a thread reply: "Replied to a thread: …"
+                x.extras().broadcastRoot = root;
         });
         return;
     }
@@ -523,8 +537,7 @@ void SlackBackend::Live::fetchJoined(const std::string &id) {
 }
 
 void SlackBackend::Live::fetchInfo(
-    const std::string                                                    &id,
-    std::function<void(model::Conversation info, const std::string &err)> then
+    const std::string &id, prim::Fn<void(model::Conversation info, const std::string &err)> then
 ) {
     // The count is opt-in on conversations.info.
     b.readCall(
@@ -647,8 +660,17 @@ model::Backend::PresenceLink SlackBackend::presenceLink() const {
     return _live->rtm ? _live->rtm->state() : PresenceLink::Off;
 }
 
+void SlackBackend::subscribePresence(std::vector<std::string> ids) {
+    if (_live->rtm)
+        _live->rtm->setPresenceSubs(std::move(ids));
+}
+
 RtmPresence *SlackBackend::presenceLinkForTest() const {
     return _live->rtm.get();
+}
+
+RtmPresence *SlackBackend::rtmLink() const {
+    return _live ? _live->rtm.get() : nullptr;
 }
 
 void SlackBackend::noteUserActivity() {
@@ -670,7 +692,7 @@ bool SlackBackend::refreshInFlight() const {
     return _live->refreshing;
 }
 
-void SlackBackend::refreshToken(std::function<void(bool ok)> then) {
+void SlackBackend::refreshToken(prim::Fn<void(bool ok)> then) {
     _live->refresh(std::move(then));
 }
 
@@ -686,7 +708,7 @@ void SlackBackend::Live::maybeProactiveRefresh() {
 
 // oauth.v2.access with grant_type=refresh_token (the rotation refresh; the
 // refresh token itself is single-use and comes back renewed).
-void SlackBackend::Live::refresh(std::function<void(bool)> then) {
+void SlackBackend::Live::refresh(prim::Fn<void(bool)> then) {
     if (then)
         waiters.push_back(std::move(then));
     if (refreshing)
@@ -752,7 +774,7 @@ void SlackBackend::Live::finishRefresh(int result, const std::string &err) {
         refreshTimer = 0;
         b.loseAuth(err.empty() ? std::string("invalid_auth") : err);
     }
-    std::vector<std::function<void(bool)>> w = std::move(waiters);
+    std::vector<prim::Fn<void(bool)>> w = std::move(waiters);
     waiters.clear();
     for (auto &fn : w)
         fn(result == 0);

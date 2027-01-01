@@ -188,7 +188,7 @@ public:
     bool                 mobileView() const override { return _mobile; }
     float                touchTarget() const override;
     void                 setCursor(Cursor c) override;
-    void setHitTest(std::function<HitArea(Point)> fn) override { _hitTest = std::move(fn); }
+    void setHitTest(prim::Fn<HitArea(Point)> fn) override { _hitTest = std::move(fn); }
     // Always the native window tab: air/OS draws the title bar.
     bool hasSystemDecorations() const override { return true; }
     void setTextInput(const TextInputState &s) override;
@@ -222,7 +222,7 @@ private:
     bool                           _framePending = false, _painting = false;
     core::Clock::time_point        _lastFrame{};
     BRect                          _beforeFullscreen;
-    std::function<HitArea(Point)>  _hitTest;
+    prim::Fn<HitArea(Point)>  _hitTest;
 };
 
 // ── The tray: MSGA's Deskbar item (deskbar_tray.cpp) ───────────────────────
@@ -284,35 +284,35 @@ public:
     void                    run() override;
     void                    quit() override { _loop.quit(); }
     void                    pump(int timeoutMs) override { _loop.iterate(timeoutMs); }
-    void                    post(std::function<void()> fn) override {
+    void                    post(prim::Fn<void()> fn) override {
         _loop.core.post(std::move(fn));
     }
-    TimerId addTimer(int ms, bool repeat, std::function<void()> fn) override {
+    TimerId addTimer(int ms, bool repeat, prim::Fn<void()> fn) override {
         return _loop.core.addTimer(ms, repeat, std::move(fn));
     }
     void     cancelTimer(TimerId id) override { _loop.core.cancelTimer(id); }
-    uint64_t watchFd(int fd, uint32_t ev, std::function<void(uint32_t)> fn) override {
+    uint64_t watchFd(int fd, uint32_t ev, prim::Fn<void(uint32_t)> fn) override {
         return _loop.watch(fd, ev, std::move(fn));
     }
     void unwatchFd(uint64_t id) override { _loop.unwatch(id); }
 
     void setClipboard(std::vector<DataItem> items, Selection sel) override;
     void requestClipboard(
-        std::string_view mime, std::function<void(std::optional<std::string>)> cb, Selection sel
+        std::string_view mime, prim::Fn<void(std::optional<std::string>)> cb, Selection sel
     ) override;
-    void requestClipboardMimes(std::function<void(std::vector<std::string>)> cb, Selection sel)
+    void requestClipboardMimes(prim::Fn<void(std::vector<std::string>)> cb, Selection sel)
         override;
 
     std::unique_ptr<Tray> createTray() override;
     bool                  notificationsAvailable() const override { return true; }
-    uint64_t              notify(const Notification &n) override;
+    bool                  notify(uint64_t id, const Notification &n) override;
 
     std::vector<Monitor> monitors() const override;
     bool claimSingleInstance(std::string_view key, const std::vector<std::string> &args) override;
     bool registerUrlScheme(std::string_view scheme) override;
     std::optional<bool> networkOnline() const override;
 
-    void showFileDialog(const FileDialogDesc &d, std::function<void(std::vector<std::string>)> cb)
+    void showFileDialog(const FileDialogDesc &d, prim::Fn<void(std::vector<std::string>)> cb)
         override;
     std::string              standardDir(StandardDir d) const override;
     SystemSettings           systemSettings() const override;
@@ -348,7 +348,6 @@ private:
     TimerId                             _frameTimer = 0;
     std::vector<std::string>            _schemes;
     std::optional<bool>                 _online;
-    uint64_t                            _nextNotification = 1;
 
     friend class PlatBApplication;
 };

@@ -30,7 +30,7 @@
 #include "base/process.h"
 #include "net/net.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -54,23 +54,23 @@ public:
     // launch_failed, no_devtools, cdp_failed, cancelled, timeout, or (air/OS)
     // automation_off: Summit's preference doesn't let msga drive it.
     using Done =
-        std::function<void(std::string cookie, std::vector<TeamSession> teams, std::string error)>;
+        prim::Fn<void(std::string cookie, std::vector<TeamSession> teams, std::string error)>;
 
     BrowserLogin(plat::App &app, net::Client &client);
     ~BrowserLogin(); // aborts: closes the browser, wipes the profile; no callback
 
     // done runs exactly once (later, on the UI thread).
-    void start(std::function<void(std::string)> progress, Done done);
+    void start(prim::Fn<void(std::string)> progress, Done done);
 
     // ── Pure helpers (tests) ────────────────────────────────────────────────
     static std::string parseDebuggerUrl(std::string_view jsonVersion);
 
 private:
-    using Handler = std::function<void(const json::Value &result, bool ok)>;
+    using Handler = prim::Fn<void(const json::Value &result, bool ok)>;
 #ifdef __HAIKU__
     // air/OS (browser_login_haiku.cpp): Summit through its WebDriver service
     // (summitdriver), not Chromium's DevTools protocol.
-    using WdDone = std::function<void(int status, const json::Value &value)>;
+    using WdDone = prim::Fn<void(int status, const json::Value &value)>;
     void wd(std::string method, std::string path, std::string body, WdDone done);
     void wdStep();
     void wdPoll();
@@ -105,6 +105,7 @@ private:
     void collectCookies(const json::Value &result);
     void discoverTeams();
     void readLocalConfig(const std::string &session);
+    void windowClosed();
     void finish(std::string cookie, std::vector<TeamSession> teams, std::string error);
     void shutdown();
     std::vector<TeamSession> hostTeams() const;
@@ -127,7 +128,7 @@ private:
     std::unordered_map<std::string, std::string> _pageSessions; // target id → session
     std::unordered_map<int, Handler>             _pending;      // CDP id → continuation
     int                                          _nextId = 1;
-    std::function<void(std::string)>             _progress;
+    prim::Fn<void(std::string)>                  _progress;
     Done                                         _onDone;
 };
 

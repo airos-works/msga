@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include "prim/fn.h"
 
 using namespace plat;
 using namespace plat_test;
@@ -313,11 +314,351 @@ void caseDropTargetEvents() {
     }
 }
 
+bool waitUntil(const prim::Fn<bool()> &done, double seconds) {
+    const CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + seconds;
+    while (!done() && CFAbsoluteTimeGetCurrent() < end)
+        pumpRunLoop(0.02);
+    return done();
+}
+
+// Full screen goes without the empty title-bar toolbar, and every way out of
+// a transition (done, failed or cancelled) leaves a windowed window with it
+// back: the same object, the same title-bar height (the traffic lights'
+// placement).
+void caseFullScreenParksTheToolbar() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win = app->createWindow(
+            {.title = "plat full screen", .size = {480, 320}, .decorations = Decorations::Custom}
+        );
+        auto                &cw  = static_cast<cocoa::CocoaWindow &>(*win);
+        NSWindow            *w   = cw.window;
+        id<NSWindowDelegate> d   = (id<NSWindowDelegate>)cw.delegate;
+        NSToolbar           *bar = w.toolbar;
+        const double         h0  = win->titleBarHeight();
+        CHECK(bar != nil);
+        CHECK(h0 > 0);
+        auto note = [&](NSNotificationName name) {
+            return [NSNotification notificationWithName:name object:w];
+        };
+        auto windowed      = [&] { return w.toolbar == bar && win->titleBarHeight() == h0; };
+        // The optional ones: a delegate without them fails the case, not the run.
+        auto failedToEnter = [&] {
+            const bool has = [d respondsToSelector:@selector(windowDidFailToEnterFullScreen:)];
+            CHECK(has);
+            if (has)
+                [d windowDidFailToEnterFullScreen:w];
+        };
+        auto failedToExit = [&] {
+            const bool has = [d respondsToSelector:@selector(windowDidFailToExitFullScreen:)];
+            CHECK(has);
+            if (has)
+                [d windowDidFailToExitFullScreen:w];
+        };
+
+        // Entered, then left.
+        [d windowWillEnterFullScreen:note(NSWindowWillEnterFullScreenNotification)];
+        CHECK(w.toolbar == nil);
+        [d windowDidEnterFullScreen:note(NSWindowDidEnterFullScreenNotification)];
+        CHECK(w.toolbar == nil);
+        [d windowWillExitFullScreen:note(NSWindowWillExitFullScreenNotification)];
+        CHECK(windowed());
+        [d windowDidExitFullScreen:note(NSWindowDidExitFullScreenNotification)];
+        CHECK(windowed());
+
+        // AppKit refuses the entry: windowed again, with the toolbar.
+        [d windowWillEnterFullScreen:note(NSWindowWillEnterFullScreenNotification)];
+        failedToEnter();
+        CHECK(windowed());
+
+        // The exit fails: still full screen, so without it; a later exit
+        // brings it back.
+        [d windowWillEnterFullScreen:note(NSWindowWillEnterFullScreenNotification)];
+        [d windowDidEnterFullScreen:note(NSWindowDidEnterFullScreenNotification)];
+        [d windowWillExitFullScreen:note(NSWindowWillExitFullScreenNotification)];
+        failedToExit();
+        CHECK(w.toolbar == nil);
+        [d windowWillExitFullScreen:note(NSWindowWillExitFullScreenNotification)];
+        [d windowDidExitFullScreen:note(NSWindowDidExitFullScreenNotification)];
+        CHECK(windowed());
+
+        // The real transition, however AppKit ends it (it refuses while the
+        // screen is locked): full screen without the toolbar, windowed with it.
+        win->show();
+        pumpRunLoop(0.2);
+        win->setFullscreen(true);
+        waitUntil([&] { return win->isFullscreen() && w.toolbar == nil; }, 5);
+        pumpRunLoop(1.5); // a refused entry unwinds after the first resize
+        if (win->isFullscreen()) {
+            CHECK(w.toolbar == nil);
+            CHECK(!win->isMaximized());
+            win->setFullscreen(false);
+            waitUntil([&] { return !win->isFullscreen(); }, 5);
+            pumpRunLoop(1.0);
+        }
+        CHECK(!win->isFullscreen());
+        CHECK(windowed());
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+// A window with the system title bar has no toolbar to park.
+void caseFullScreenLeavesSystemDecorationsAlone() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win =
+            app->createWindow({.title = "plat system", .size = {320, 240}});
+        auto                &cw = static_cast<cocoa::CocoaWindow &>(*win);
+        NSWindow            *w  = cw.window;
+        id<NSWindowDelegate> d  = (id<NSWindowDelegate>)cw.delegate;
+        CHECK(w.toolbar == nil);
+        [d windowWillEnterFullScreen:
+                [NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification
+                                              object:w]];
+        if ([d respondsToSelector:@selector(windowDidFailToEnterFullScreen:)])
+            [d windowDidFailToEnterFullScreen:w];
+        CHECK(w.toolbar == nil);
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+// The Window menu: one full-screen entry. AppKit puts its own (Globe+F) in
+// place of ours and hides ours, which keeps answering the classic ⌃⌘F.
+void caseWindowMenuHasOneFullScreenEntry() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win = app->createWindow(
+            {.title = "plat menu", .size = {320, 240}, .decorations = Decorations::Custom}
+        );
+        NSWindow *w = static_cast<cocoa::CocoaWindow &>(*win).window;
+        win->show();
+        pumpRunLoop(0.3);
+        NSMenu *menu = NSApp.windowsMenu;
+        CHECK(menu != nil);
+        if (!menu)
+            return;
+        [menu update];
+        int shown = 0;
+        for (NSMenuItem *i in menu.itemArray)
+            if (i.action == @selector(toggleFullScreen:) && !i.hidden)
+                ++shown;
+        CHECK(shown == 1);
+
+        auto press = [&](NSEventModifierFlags mods) {
+            NSEvent   *e       = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                  location:NSZeroPoint
+                                             modifierFlags:mods
+                                                 timestamp:0
+                                              windowNumber:w.windowNumber
+                                                   context:nil
+                                                characters:@"f"
+                               charactersIgnoringModifiers:@"f"
+                                                 isARepeat:NO
+                                                   keyCode:3];
+            const bool handled = [NSApp.mainMenu performKeyEquivalent:e];
+            // However the transition ends, end up windowed for the next one.
+            pumpRunLoop(1.5);
+            if (win->isFullscreen()) {
+                win->setFullscreen(false);
+                waitUntil([&] { return !win->isFullscreen(); }, 5);
+                pumpRunLoop(1.0);
+            }
+            return handled;
+        };
+        CHECK(press(NSEventModifierFlagControl | NSEventModifierFlagCommand));
+        CHECK(press(NSEventModifierFlagFunction));
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
+// NSTextInputClient Press-and-Hold and IME replacement handling:
+// - selectedRange advances with committed text so Press-and-Hold passes a
+//   valid replacementRange for the base character.
+// - insertText:replacementRange: forwards deleteBefore for characters outside
+//   any active marked range, while dead-key / CJK commits replacing markedRange
+//   keep deleteBefore == 0.
+// - setMarkedText:replacementRange: deletes replaced committed text before
+//   emitting preedit.
+// - out-of-band doCommandBySelector:@selector(deleteBackward:) emits a
+//   deleteBefore = 1 TextInput event.
+void caseTextInputReplacementRange() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::vector<Event> got;
+        app->setEventHandler([&](const Event &e) { got.push_back(e); });
+        std::unique_ptr<Window> win =
+            app->createWindow({.title = "plat text input", .size = {200, 120}});
+        win->setTextInput({.enabled = true, .caret = {10, 10, 1, 16}});
+        PlatView *view = static_cast<cocoa::CocoaWindow &>(*win).view;
+        pumpRunLoop(0.05);
+
+        // 1. Provisional base letter followed by Press-and-Hold replacement.
+        got.clear();
+        [view insertText:@"o" replacementRange:NSMakeRange(NSNotFound, 0)];
+        CHECK(NSEqualRanges([view selectedRange], NSMakeRange(1, 0)));
+        NSRange             actual = NSMakeRange(NSNotFound, 0);
+        NSAttributedString *sub    = [view attributedSubstringForProposedRange:NSMakeRange(0, 1)
+                                                                   actualRange:&actual];
+        CHECK(sub && [sub.string isEqualToString:@"o"]);
+        CHECK(NSEqualRanges(actual, NSMakeRange(0, 1)));
+        CHECK(
+            got.size() == 1 && got[0].type == EventType::TextInput && got[0].text == "o" &&
+            got[0].deleteBefore == 0
+        );
+
+        got.clear();
+        [view insertText:@"ó" replacementRange:NSMakeRange(0, 1)];
+        CHECK(NSEqualRanges([view selectedRange], NSMakeRange(1, 0)));
+        CHECK(
+            got.size() == 1 && got[0].type == EventType::TextInput && got[0].text == "ó" &&
+            got[0].deleteBefore == 1
+        );
+        sub = [view attributedSubstringForProposedRange:NSMakeRange(0, 1) actualRange:&actual];
+        CHECK(sub && [sub.string isEqualToString:@"ó"]);
+
+        // 2. Dead key / CJK commit whose replacementRange covers markedRange
+        //    must NOT delete committed text before the composition.
+        got.clear();
+        [view setMarkedText:@"´"
+               selectedRange:NSMakeRange(1, 0)
+            replacementRange:NSMakeRange(NSNotFound, 0)];
+        CHECK(NSEqualRanges([view markedRange], NSMakeRange(1, 1)));
+        CHECK(NSEqualRanges([view selectedRange], NSMakeRange(2, 0)));
+        [view insertText:@"á" replacementRange:NSMakeRange(1, 1)];
+        CHECK(![view hasMarkedText]);
+        CHECK(NSEqualRanges([view selectedRange], NSMakeRange(2, 0)));
+        const Event *commit = nullptr;
+        for (const auto &e : got)
+            if (e.type == EventType::TextInput)
+                commit = &e;
+        CHECK(commit && commit->text == "á" && commit->deleteBefore == 0);
+
+        // 3. setMarkedText: with replacementRange replacing the preceding
+        //    committed character deletes it once, and committing that marked
+        //    text does not delete again.
+        got.clear();
+        [view setMarkedText:@"à"
+               selectedRange:NSMakeRange(1, 0)
+            replacementRange:NSMakeRange(1, 1)];
+        CHECK(got.size() == 2);
+        CHECK(
+            got[0].type == EventType::TextInput && got[0].text.empty() && got[0].deleteBefore == 1
+        );
+        CHECK(got[1].type == EventType::TextPreedit && got[1].text == "à");
+        got.clear();
+        [view insertText:@"à" replacementRange:NSMakeRange(1, 1)];
+        commit = nullptr;
+        for (const auto &e : got)
+            if (e.type == EventType::TextInput)
+                commit = &e;
+        CHECK(commit && commit->text == "à" && commit->deleteBefore == 0);
+
+        // 4. Out-of-band deleteBackward: emits deleteBefore = 1.
+        got.clear();
+        [view doCommandBySelector:@selector(deleteBackward:)];
+        CHECK(
+            got.size() == 1 && got[0].type == EventType::TextInput && got[0].text.empty() &&
+            got[0].deleteBefore == 1
+        );
+        CHECK(NSEqualRanges([view selectedRange], NSMakeRange(1, 0)));
+
+        // Disabling text input resets the local cursor.
+        win->setTextInput({.enabled = false});
+        CHECK(NSEqualRanges([view selectedRange], NSMakeRange(0, 0)));
+
+        win.reset();
+        pumpRunLoop(0.05);
+    }
+}
+
 } // namespace
+
+// After a sheet (a file panel) the keys go back to the window's view. (That
+// the window also takes back the key-window status an out-of-process panel
+// can leave with nobody needs an active app, which a test binary can't be:
+// checked by hand.)
+void caseKeysComeBackAfterASheet() {
+    @autoreleasepool {
+        std::string          err;
+        std::unique_ptr<App> app = createCocoaApp(&err);
+        if (!app) {
+            skip("no window-server session: " + err);
+            return;
+        }
+        std::unique_ptr<Window> win = app->createWindow(
+            {.title = "plat sheet keys", .size = {480, 320}, .decorations = Decorations::Custom}
+        );
+        auto                &cw = static_cast<cocoa::CocoaWindow &>(*win);
+        NSWindow            *w  = cw.window;
+        id<NSWindowDelegate> d  = (id<NSWindowDelegate>)cw.delegate;
+        win->show();
+        pumpRunLoop(0.2);
+        CHECK(w.firstResponder == cw.view);
+        // A sheet comes and goes.
+        NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 200, 100)
+                                                      styleMask:NSWindowStyleMaskTitled
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+        [w beginSheet:sheet completionHandler:nil];
+        pumpRunLoop(0.3);
+        [w endSheet:sheet];
+        pumpRunLoop(0.3);
+        CHECK(w.firstResponder == cw.view);
+        // However AppKit leaves it: the window itself first responder, then
+        // the sheet ends or the window becomes key: the view again.
+        [w makeFirstResponder:nil];
+        CHECK(w.firstResponder != cw.view);
+        [d windowDidEndSheet:[NSNotification notificationWithName:NSWindowDidEndSheetNotification
+                                                           object:w]];
+        pumpRunLoop(0.2); // it acts once AppKit is done with the sheet
+        CHECK(w.firstResponder == cw.view);
+        [w makeFirstResponder:nil];
+        [d windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification
+                                                            object:w]];
+        CHECK(w.firstResponder == cw.view);
+    }
+}
 
 int main() {
     runCase("a TIFF-only picture is offered and read as PNG", caseTiffOnlyPictureReadsAsPng);
     runCase("partial presents keep every frame", casePartialPresentsKeepEveryFrame);
     runCase("drop target: types while hovering, data once on drop", caseDropTargetEvents);
+    runCase(
+        "full screen parks the title-bar toolbar and always puts it back",
+        caseFullScreenParksTheToolbar
+    );
+    runCase(
+        "full screen leaves a system title bar alone", caseFullScreenLeavesSystemDecorationsAlone
+    );
+    runCase(
+        "the Window menu has one full-screen entry and both shortcuts",
+        caseWindowMenuHasOneFullScreenEntry
+    );
+    runCase("NSTextInputClient replacementRange and deleteBackward", caseTextInputReplacementRange);
+    runCase("the keys come back to the view after a sheet", caseKeysComeBackAfterASheet);
     return summary();
 }

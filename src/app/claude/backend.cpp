@@ -4,6 +4,7 @@
 #include "app/claude/backend.h"
 
 #include "app/claude/approvals.h"
+#include "app/claude/progress.h"
 #include "app/claude/backend_internal.h"
 #include "app/claude/common.h"
 #include "app/claude/outputs.h"
@@ -13,6 +14,7 @@
 #include "app/mrkdwn/mrkdwn.h"
 #include "base/crypto.h"
 #include "base/file.h"
+#include "base/host.h"
 #include "base/i18n.h"
 #include "base/json.h"
 #include "base/log.h"
@@ -20,16 +22,14 @@
 #include "base/str.h"
 #include "base/time.h"
 #include "plat/plat.h"
+#include "prim/sort.h"
 
 #include <algorithm>
 #include <cstring>
 #include <utility>
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(MSGA_PORT) // a port build reaches no libc extension
 #include <malloc.h>
-#endif
-#if defined(__linux__)
-#include <sys/inotify.h>
-#include <unistd.h>
+#include "prim/fn.h"
 #endif
 
 namespace claude {
@@ -44,10 +44,6 @@ using model::UserRef;
 
 // ── Shared helpers (backend_internal.h) ─────────────────────────────────────
 
-int64_t nowMs() {
-    return base::nowMicros() / 1000;
-}
-
 std::string loginName() {
     std::string n = base::env("USER");
     if (n.empty())
@@ -57,6 +53,10 @@ std::string loginName() {
 
 bool awaitsApproval(const SessionInfo &s) {
     return s.kind == SessionInfo::Kind::Background && s.awaitsApproval && s.running;
+}
+
+bool isAccountQuestion(std::string_view needs) {
+    return str::startsWith(needs, "approve an account");
 }
 
 bool needsLogin(const SessionInfo &s) {
@@ -126,8 +126,10 @@ size_t sharedStart(const std::vector<TranscriptItem> &a, const std::vector<Trans
     return n;
 }
 
-std::string knownSessionsPath() {
-    return dirs().data + "/known-sessions.json";
+std::string knownSessionsPath(std::string_view host) {
+    if (host.empty())
+        return dirs().data + "/known-sessions.json";
+    return str::concat({dirs().data, "/known-sessions-", hostKey(host), ".json"});
 }
 
 std::string profilePath() {
@@ -137,17 +139,50 @@ std::string profilePath() {
 // ── Construction ────────────────────────────────────────────────────────────
 
 Backend::Backend(model::Store &store, plat::App &app, Credentials creds)
-    : model::Backend(store), _app(app), _creds(std::move(creds)), _paths(Paths::detect()),
-      _approvalsDir(dirs().data + "/approvals"), _team(dirs().data + "/team"),
-      _alive(std::make_shared<bool>(true)) {
-    _launcher = std::make_unique<Launcher>(_app, _creds.claudePath, _paths);
-    // Sessions msga starts ask their permission questions through it too
-    // (approvals.h) — not in tests, whose sessions are fakes.
-    if (const std::string exe = base::executablePath();
-        !exe.empty() && !base::testProcess() && file::makeDirs(_approvalsDir))
-        _launcher->setStartSettings(permissionHookSettings(exe, _approvalsDir));
+    : Backend(store, app, creds, makeHost(app, creds)) {}
+
+Backend::Backend(model::Store &store, plat::App &app, Credentials creds, std::unique_ptr<Host> host)
+    : model::Backend(store), _app(app), _creds(std::move(creds)), _team(dirs().data + "/team"),
+      _host(std::move(host)), _alive(std::make_shared<bool>(true)) {
+    _paths           = _host->paths();
+    // The permission hook's folder is watched for this computer's sessions
+    // only: a remote host brings its questions itself.
+    _approvalsDir    = _host->approvalsDir();
+    // Each host's sessions are remembered apart: switching hosts and back
+    // forgets none of them.
+    _knownPath       = knownSessionsPath(_host->name());
+    _host->onChanged = [this, alive = _alive] {
+        if (*alive)
+            scheduleRefresh();
+    };
+    _host->onState = [this, alive = _alive] {
+        if (*alive)
+            hostStateChanged();
+    };
     loadKnown();
     loadProfile();
+}
+
+std::unique_ptr<Host> makeHost(plat::App &app, const Credentials &creds) {
+    if (!creds.sshDestination.empty())
+        return makeRemoteHost(app, creds.sshDestination, creds.remoteMsga);
+    auto host = std::make_unique<LocalHost>(
+        app, creds.claudePath, Paths::detect(), dirs().data + "/approvals"
+    );
+    // Sessions msga starts ask their permission questions through it too
+    // (approvals.h) — not in tests, whose sessions are fakes.
+    if (!base::testProcess())
+        host->useHook(base::host::selfCommand()); // a host path, also in a Flatpak
+    return host;
+}
+
+void Backend::hostStateChanged() {
+    const HostState s = _host->state();
+    if (s.link == HostState::Link::Down && !s.error.empty())
+        reportError(s.error);
+    // Up again: what happened meanwhile is read now; down: no dots, as
+    // nothing is known to run.
+    scheduleRefresh();
 }
 
 Backend::~Backend() {
@@ -165,28 +200,24 @@ void Backend::close() {
         *t = 0;
     }
     _oneShots.cancelAll();
-    if (_inotifyWatch)
-        _app.unwatchFd(std::exchange(_inotifyWatch, 0));
-#if defined(__linux__)
-    if (_inotify >= 0)
-        ::close(_inotify);
-#endif
-    _inotify = -2;
+    for (const auto &[dir, id] : std::exchange(_watchDirs, {}))
+        _app.unwatchDirectory(id);
+    _watchClosed = true;
     for (auto &[id, t] : _sessions) {
         if (const auto typing = std::exchange(t->typing, {}).lock())
             typing->cancel(); // its done finds the backend gone
         t->answering.reset();
         // Without msga, a question it holds is the dialog's again.
         if (!t->hookQuestion.empty() && !t->approvalAnswered)
-            answerHookQuestion(_approvalsDir, t->hookQuestion, {});
+            _host->answerQuestion(t->hookQuestion, {});
     }
 }
 
-void Backend::post(std::function<void()> fn) {
+void Backend::post(prim::Fn<void()> fn) {
     model::postWhileAlive(_app, _alive, std::move(fn));
 }
 
-void Backend::after(int ms, std::function<void()> fn) {
+void Backend::after(int ms, prim::Fn<void()> fn) {
     _oneShots.after(ms, std::move(fn)); // close() cancels the pending ones
 }
 
@@ -210,7 +241,7 @@ Backend::Capabilities Backend::capabilities() const {
 
 void Backend::loadKnown() {
     json::Document doc;
-    if (!doc.parseFile(knownSessionsPath()))
+    if (!doc.parseFile(_knownPath))
         return;
     const json::Value root = doc.root();
     for (const json::Value o : root["sessions"]) {
@@ -232,6 +263,8 @@ void Backend::loadKnown() {
         t.lastRead        = model::parseTs(o["lastRead"].str());
         t.localName       = o["localName"].str();
         t.standalone      = o["standalone"].boolean();
+        t.forkOf          = o["forkOf"].str(); // a /btw's parent, as launched
+        t.forkPinned      = !t.forkOf.empty();
         t.role            = o["role"].str();
         t.starred         = o["starred"].boolean();
         t.muted           = o["muted"].boolean();
@@ -273,7 +306,8 @@ void Backend::saveKnown() {
     // gone. Hundreds of them, a few stats each: looked at once an hour, not
     // on every save.
     constexpr int64_t kPruneMs = 60 * 60'000;
-    if (_prunedMs == 0 || nowMs() - _prunedMs >= kPruneMs) {
+    // Not while a remote host catches up: its mirror lacks what it hasn't sent yet.
+    if (_host->settled() && (_prunedMs == 0 || nowMs() - _prunedMs >= kPruneMs)) {
         _prunedMs        = nowMs();
         const auto jobOf = [this](const std::string &sid) {
             return file::exists(_paths.jobsDir() + "/" + sid.substr(0, 8));
@@ -308,6 +342,8 @@ void Backend::saveKnown() {
             w.key("localName").value(t.localName);
         if (t.standalone)
             w.key("standalone").value(true); // a branch opened as a session
+        if (t.forkPinned && !t.forkOf.empty())
+            w.key("forkOf").value(t.forkOf); // a /btw: its parent, never guessed again
         if (const std::string role = roleOf(t); role != kGeneralist)
             w.key("role").value(role);
         if (t.starred)
@@ -370,7 +406,7 @@ void Backend::saveKnown() {
     const uint64_t h = crypto::fnv1a(w.str());
     if (h == _savedHash)
         return;
-    if (file::writeAtomic(knownSessionsPath(), w.str(), 0600))
+    if (file::writeAtomic(_knownPath, w.str(), 0600))
         _savedHash = h;
 }
 
@@ -448,10 +484,13 @@ bool Backend::working(const Tracked &t) const {
         return true;
     // A turn that ends on a question leaves the job "blocked", and the reply's
     // turn doesn't flip it back to "working" (seen 2026-09-26: blocked for 20
-    // minutes over two turns, nothing in between). A turn still open whose
-    // records are newer than that status, its worker busy, is under way.
+    // minutes over two turns, nothing in between). A turn still open, its
+    // worker busy, is under way — unless the job names what it needs of the
+    // user and nothing was written since. (Without that, its time says
+    // nothing: the job's file is rewritten during a turn too, as a command
+    // starts, and a long one writes no record until it ends. Seen 2026-12-25.)
     return statusIsBusy(t.info.workerStatus) && t.parser.turnOpen() &&
-           t.parser.lastActivity() / 1000 > t.info.statusSinceMs;
+           (t.info.needs.empty() || t.parser.lastActivity() / 1000 > t.info.statusSinceMs);
 }
 
 bool Backend::needsUser(const Tracked &t) const {
@@ -545,8 +584,7 @@ std::string Backend::teammateNames(std::string_view text) const {
 }
 
 bool Backend::readOnly(const Tracked &t) const {
-    return (t.info.running && t.info.kind == SessionInfo::Kind::Interactive) ||
-           _creds.claudePath.empty();
+    return (t.info.running && t.info.kind == SessionInfo::Kind::Interactive) || !_host->hasCli();
 }
 
 std::string Backend::readOnlyReason(const Tracked &t) const {
@@ -561,7 +599,7 @@ std::string Backend::readOnlyReason(const Tracked &t) const {
             "here."
         );
     }
-    if (_creds.claudePath.empty())
+    if (!_host->hasCli())
         return notInstalledMessage();
     return {};
 }
@@ -839,11 +877,26 @@ void Backend::Tracked::restart(TranscriptParser &&p, int64_t from) {
     rendered.clear();
 }
 
-void Backend::whenParsed(Tracked &t, std::function<void()> then) {
+void Backend::whenParsed(Tracked &t, prim::Fn<void()> then) {
     if (t.parsing)
         t.afterParse.push_back(std::move(then));
     else
         then();
+}
+
+void Backend::feedAppended(
+    const std::string &path, int64_t size, int64_t &offset, TranscriptParser &parser
+) {
+    // Only the bytes appended since the last look: a long session's
+    // transcript runs to tens of MB, and a streamed answer grows it several
+    // times a second.
+    std::string chunk;
+    if (size > offset && file::readRange(path, offset, size_t(size - offset), &chunk) &&
+        !chunk.empty()) {
+        parser.feed(chunk);
+        offset += int64_t(chunk.size());
+        _counters.bytesRead += chunk.size();
+    }
 }
 
 void Backend::tail(Tracked &t) {
@@ -879,18 +932,7 @@ void Backend::tail(Tracked &t) {
         parseOnWorker(t);
         return;
     }
-    if (size > t.offset) {
-        // Only the bytes appended since the last look: a long session's
-        // transcript runs to tens of MB, and a streamed answer grows it
-        // several times a second.
-        std::string chunk;
-        if (file::readRange(t.transcriptPath, t.offset, size_t(size - t.offset), &chunk) &&
-            !chunk.empty()) {
-            t.parser.feed(chunk);
-            t.offset += int64_t(chunk.size());
-            _counters.bytesRead += chunk.size();
-        }
-    }
+    feedAppended(t.transcriptPath, size, t.offset, t.parser);
     // A role this machine doesn't know (another machine's teammate, a deleted
     // file) keeps the name its sessions give it.
     if (_team.noteFormer(t.parser.role(), t.parser.roleName()))
@@ -915,15 +957,7 @@ Backend::SubagentFeed &Backend::subagentFeed(const Tracked &t, const std::string
         parseSubagentOnWorker(path, t, f);
         return f;
     }
-    if (size > f.offset) {
-        // Only what was appended since the last look, as tail().
-        std::string chunk;
-        if (file::readRange(path, f.offset, size_t(size - f.offset), &chunk) && !chunk.empty()) {
-            f.parser.feed(chunk);
-            f.offset += int64_t(chunk.size());
-            _counters.bytesRead += chunk.size();
-        }
-    }
+    feedAppended(path, size, f.offset, f.parser);
     if (f.counted != f.parser.revision()) {
         f.counted = f.parser.revision();
         f.zenCount =
@@ -1047,8 +1081,10 @@ void Backend::attachOutputs(
     const std::string                 &agentId
 ) {
     const TranscriptItem &item = items[i];
-    // Most answers name no file: nothing to look for, nothing to read.
-    if (item.kind != TranscriptItem::Kind::AssistantText || !mayNameFiles(item.text))
+    // Most answers name no file: nothing to look for, nothing to read. Nor
+    // are the files another machine's answers name here.
+    if (item.kind != TranscriptItem::Kind::AssistantText || !mayNameFiles(item.text) ||
+        !_host->isLocal())
         return;
     OutputContext ctx;
     ctx.convId     = convId;
@@ -1356,7 +1392,7 @@ std::vector<Backend::Visible> Backend::visibleList(Tracked &t, Ts renderFrom) {
         branched = true;
     }
     if (branched)
-        std::stable_sort(out.begin(), out.end(), [](const Visible &a, const Visible &b) {
+        prim::sort(out.begin(), out.end(), [](const Visible &a, const Visible &b) {
             return a.ts < b.ts;
         });
     applyReactions(t.convId, out);
@@ -1369,25 +1405,39 @@ Message Backend::waitingMessage(const Tracked &t, Ts ts) {
     const bool    inTerminal = terminalWaits(t);
     const UserRef assistant  = roleUser(roleOf(t));
     Message       m;
-    m.ts                         = ts;
-    m.user                       = assistant;
-    const std::string_view needs = str::startsWith(t.info.needs, "approve ")
-                                       ? std::string_view(t.info.needs).substr(8)
-                                       : std::string_view(t.info.needs);
-    m.text = inTerminal ? std::string(tr("Waiting for you in the terminal."))
-                        : i18n::arg(tr("Waiting for your approval: %1"), escapeMrkdwn(needs));
+    m.ts                           = ts;
+    m.user                         = assistant;
+    const bool             read    = t.approvalNeeds == t.info.needs && !t.approvalOptions.empty();
+    const bool             account = !inTerminal && isAccountQuestion(t.info.needs);
+    const std::string_view needs   = str::startsWith(t.info.needs, "approve ")
+                                         ? std::string_view(t.info.needs).substr(8)
+                                         : std::string_view(t.info.needs);
+    if (inTerminal)
+        m.text = tr("Waiting for you in the terminal.");
+    else if (account && read && !t.approvalText.empty())
+        m.text = escapeMrkdwn(t.approvalText); // "This session belongs to another account …"
+    else if (account)
+        m.text = tr("This session belongs to another account. Waiting for you to choose one.");
+    else
+        m.text = i18n::arg(tr("Waiting for your approval: %1"), escapeMrkdwn(needs));
     if (!inTerminal) {
         // Its options, once read off the screen (readApproval), as
         // buttons; until then a note that msga is still at it — never a
         // terminal.
-        const bool read = t.approvalNeeds == t.info.needs && !t.approvalOptions.empty();
         if (read) {
             for (const auto &o : t.approvalOptions) {
+                // The account question's ways out that need a terminal:
+                // quitting it, or signing in anew there.
+                if (account && (str::startsWith(o.label, "Exit Claude Code") ||
+                                str::startsWith(o.label, "Change login")))
+                    continue;
                 model::Button b;
                 b.id    = "option:" + str::number(int64_t(o.number));
                 b.label = o.label;
-                // Read off the screen in English; through the hook, in msga's language.
-                if (str::startsWith(o.label, "Yes") || str::startsWith(o.label, tr("Yes")))
+                // Read off the screen in English; through the hook, in msga's
+                // language. The account question's ways on are its "Yes".
+                if ((account && !str::startsWith(o.label, "Go Back")) ||
+                    str::startsWith(o.label, "Yes") || str::startsWith(o.label, tr("Yes")))
                     b.style = model::Button::Style::Primary;
                 else if (str::startsWith(o.label, "No") || str::startsWith(o.label, tr("No")))
                     b.style = model::Button::Style::Danger;
@@ -1608,7 +1658,7 @@ Backend::subagentList(Tracked &t, Ts root, const std::vector<Visible> &shown) {
             out.push_back(std::move(v));
         }
     }
-    std::stable_sort(out.begin(), out.end(), [](const Visible &a, const Visible &b) {
+    prim::sort(out.begin(), out.end(), [](const Visible &a, const Visible &b) {
         return a.ts < b.ts;
     });
     // Two transcripts, one list: a relayed reply and a subagent record in the
@@ -1670,7 +1720,9 @@ void Backend::applyReactions(const std::string &convId, std::vector<Visible> &li
 // parent, so the family is read off the transcripts: sessions whose first
 // item is the same are one family, and each younger member is a fork of the
 // older one it shares the longest start with. The thread's root is the fork's
-// first prompt after that shared start.
+// first prompt after that shared start. A /btw msga launched needs no
+// family: its parent is known (forkPinned), which a compacted parent's fork —
+// a copy from the summary on — couldn't be told by.
 
 bool Backend::asThread(const Tracked &t) const {
     return !t.forkOf.empty() && !t.standalone && t.forkOf != t.convId && find(t.forkOf);
@@ -1695,8 +1747,7 @@ int64_t Backend::bornMicros(const std::string &path) {
     const auto it = _born.find(path);
     if (it != _born.end())
         return it->second;
-    file::Stat    st;
-    const int64_t born = file::stat(path, &st) ? st.birthMicros : 0;
+    const int64_t born = _host->bornMicros(path);
     _born.emplace(path, born);
     return born;
 }
@@ -1741,8 +1792,21 @@ std::unordered_set<std::string> Backend::detectForks() {
             continue;
         keyed.emplace_back(familyKey(items.front()), &t);
     }
-    std::stable_sort(keyed.begin(), keyed.end(), byFirst);
-    std::unordered_set<std::string> changed; // parents whose threads changed
+    prim::sort(keyed.begin(), keyed.end(), byFirst);
+    std::unordered_set<std::string>     changed; // parents whose threads changed
+    std::unordered_set<const Tracked *> placed;  // forks whose parent and root are set
+    const auto                          setFork = [&](Tracked &f, const Tracked &parent, int at) {
+        const Ts root = at >= 0 ? f.parser.items()[size_t(at)].ts : 0;
+        if (f.forkOf != parent.convId || f.forkAt != at || f.forkRoot != root) {
+            if (!f.forkOf.empty())
+                changed.insert(f.forkOf);
+            changed.insert(parent.convId);
+        }
+        f.forkOf   = parent.convId;
+        f.forkAt   = at;
+        f.forkRoot = root;
+        placed.insert(&f);
+    };
     for (size_t from = 0, to = 0; from < keyed.size(); from = to) {
         const TranscriptItem &first = keyed[from].second->parser.items().front();
         for (to = from + 1; to < keyed.size() && keyed[to].first == keyed[from].first; ++to) {
@@ -1757,7 +1821,7 @@ std::unordered_set<std::string> Backend::detectForks() {
             keyed[k].second->inFamily = true;
             byAge.emplace_back(bornMicros(keyed[k].second->transcriptPath), keyed[k].second);
         }
-        std::stable_sort(byAge.begin(), byAge.end(), byFirst);
+        prim::sort(byAge.begin(), byAge.end(), byFirst);
         for (size_t i = 1; i < byAge.size(); ++i) {
             Tracked &f      = *byAge[i].second;
             Tracked *parent = nullptr;
@@ -1769,6 +1833,8 @@ std::unordered_set<std::string> Backend::detectForks() {
                     best   = n;
                 }
             }
+            if (f.forkPinned && f.forkOf != parent->convId)
+                continue; // a /btw of another: its own parent's (below)
             const auto &items = f.parser.items();
             int         at    = -1;
             for (size_t k = best; k < items.size(); ++k)
@@ -1776,16 +1842,36 @@ std::unordered_set<std::string> Backend::detectForks() {
                     at = int(k);
                     break;
                 }
-            const Ts root = at >= 0 ? items[size_t(at)].ts : 0;
-            if (f.forkOf != parent->convId || f.forkAt != at || f.forkRoot != root) {
-                if (!f.forkOf.empty())
-                    changed.insert(f.forkOf);
-                changed.insert(parent->convId);
-            }
-            f.forkOf   = parent->convId;
-            f.forkAt   = at;
-            f.forkRoot = root;
+            setFork(f, *parent, at);
         }
+    }
+    // A /btw msga launched whose family the first items don't show: its
+    // parent was compacted, and the fork's copy starts at the summary, not
+    // at the parent's first prompt. Its parent is known all the same, and its
+    // root is its first prompt the parent hasn't got (copied ones keep their
+    // times).
+    for (auto &[id, tp] : _sessions) {
+        Tracked &f = *tp;
+        if (!f.forkPinned || placed.count(&f) || f.forkOf == f.convId)
+            continue;
+        Tracked *parent = find(f.forkOf);
+        if (!parent)
+            continue;
+        f.inFamily = parent->inFamily = true; // their changes are looked at (_forkSig)
+        const auto &items             = f.parser.items();
+        if (parent->parsing || f.parsing || items.empty() || parent->parser.items().empty())
+            continue; // not read yet: it's looked at again once it is
+        std::unordered_set<Ts> asked;
+        for (const TranscriptItem &item : parent->parser.items())
+            if (item.kind == TranscriptItem::Kind::UserPrompt)
+                asked.insert(item.ts);
+        int at = -1;
+        for (size_t k = 0; k < items.size(); ++k)
+            if (items[k].kind == TranscriptItem::Kind::UserPrompt && !asked.count(items[k].ts)) {
+                at = int(k);
+                break;
+            }
+        setFork(f, *parent, at);
     }
     return changed;
 }
@@ -1840,10 +1926,15 @@ void Backend::sync(Tracked &t) {
     ++_counters.syncs;
     // A branched session's news is its thread's, in its parent's conversation.
     const bool thread = asThread(t);
-    if (thread != t.announcedAsThread) {
-        t.announcedAsThread = thread;
-        t.announcedInit     = false; // what was announced belongs to the other place
-    }
+    // Where a thread starts can be known later than that it is one (its
+    // parent's transcript away as msga started): it was taken as empty then,
+    // and what it held all along is no news, nor a prompt of ours landing. In
+    // a branch just launched everything is (launchFork).
+    const bool rooted = thread && t.forkAt >= 0;
+    if (thread != t.announcedAsThread || (rooted && !t.announcedRooted && !t.awaitingRoot))
+        t.announcedInit = false; // what was announced belongs to the other place
+    t.announcedAsThread  = thread;
+    t.announcedRooted    = rooted;
     Tracked      *parent = thread ? find(t.forkOf) : nullptr;
     // Where it shows: the conversation's own list, or its parent's thread.
     const ConvRef target = thread ? (parent ? parent->ref : kNoConv) : t.ref;
@@ -1868,14 +1959,20 @@ void Backend::sync(Tracked &t) {
     };
     take();
     // The message on its way is delivered once its prompt is in the
-    // transcript: msga's copy of it goes in the same breath.
-    if (t.flying && t.announcedInit && std::any_of(now.begin(), now.end(), [&](const auto &n) {
-            return n.second.mine && !t.announced.count(n.first) && !isOutgoingCopy(t, n.first);
+    // transcript: msga's copy of it goes in the same breath. Known by its
+    // time, not by being news: a session that turns out to be a thread (its
+    // parent found after a restart) starts its list afresh with the prompt
+    // in it. Only a prompt read after the copy was made is timed after it
+    // (enqueue reserves its ts), so no older one is taken for it.
+    bool sawOwnPrompt = false;
+    if (t.flying && std::any_of(now.begin(), now.end(), [&](const auto &n) {
+            return n.second.mine && n.first > t.flying->ts && !t.announced.count(n.first) &&
+                   !isOutgoingCopy(t, n.first);
         })) {
         t.flying.reset();
+        sawOwnPrompt = true;
         take();
     }
-    bool            sawOwnPrompt = false;
     std::vector<Ts> fresh; // news in a list the Store doesn't hold
     if (!t.announcedInit) {
         // First look at this session: its history is served by loadHistory,
@@ -2092,15 +2189,88 @@ void Backend::putUser(model::User u) {
 // ── Roster refresh ──────────────────────────────────────────────────────────
 
 void Backend::scheduleRefresh() {
+    _fullRefresh = true;
+    armRefresh();
+}
+
+void Backend::scheduleGrown(const std::string &transcript) {
+    _grown.insert(transcript);
+    armRefresh();
+}
+
+void Backend::armRefresh() {
     if (!_started || _debounce)
         return;
     // A write burst (a streamed reply) → one refresh.
     _debounce = _app.addTimer(150, false, [this, alive = _alive] {
         if (!*alive)
             return;
-        _debounce = 0;
-        refresh();
+        _debounce                                   = 0;
+        const std::unordered_set<std::string> grown = std::move(_grown);
+        _grown.clear();
+        if (std::exchange(_fullRefresh, false) || !refreshGrown(grown))
+            refresh();
     });
+}
+
+bool Backend::refreshGrown(const std::unordered_set<std::string> &transcripts) {
+    // Each one a session that is settled in: listed or on msga's own turn,
+    // its id known, its history announced, not being read, launched or
+    // resumed. Anything else (a session just starting, a /btw being forked,
+    // a copy taking over) needs the roster: the full pass.
+    std::vector<Tracked *> grown;
+    for (auto &[id, tp] : _sessions) {
+        Tracked &t = *tp;
+        if (t.transcriptPath.empty() || !transcripts.count(t.transcriptPath))
+            continue;
+        if (!t.announcedInit || !(t.listed || t.sending) || t.parsing || t.launching ||
+            t.resuming || t.info.sessionId.empty())
+            return false;
+        grown.push_back(&t);
+    }
+    if (grown.empty() || grown.size() < transcripts.size())
+        return false;
+    ++_batchUsers;
+    std::unordered_set<std::string> parents;
+    // A /btw thread's replies first, as in the full pass: its root's count
+    // (synced with the parent) must already include them.
+    std::stable_partition(grown.begin(), grown.end(), [this](Tracked *t) { return asThread(*t); });
+    for (Tracked *tp : grown) {
+        Tracked &t = *tp;
+        tail(t);
+        if (syncKey(t) != t.syncedKey) {
+            sync(t);
+            t.syncedKey = syncKey(t);
+            if (asThread(t))
+                parents.insert(t.forkOf);
+        }
+        if (t.parser.loginFailedAt() > _loginFailedSeen) {
+            _loginFailedSeen = t.parser.loginFailedAt();
+            _loginCheckedMs  = 0;
+        }
+        settleTurn(t);
+        if (t.watch)
+            watchTurn(t);
+        dispatch(t);
+        readApproval(t);
+        syncMeta(t);
+        if (!asThread(t))
+            t.lastBusy = busy(t);
+    }
+    for (const auto &id : parents)
+        if (Tracked *p = find(id)) {
+            sync(*p);
+            p->syncedKey = syncKey(*p);
+            syncMeta(*p);
+        }
+    for (Tracked *t : grown)
+        syncThreads(*t);
+    announceRoles();
+    scheduleSaveKnown();
+    pumpTyping(true);
+    if (--_batchUsers == 0 && std::exchange(_usersDirty, false))
+        _store.usersChanged();
+    return true;
 }
 
 void Backend::refresh() {
@@ -2114,12 +2284,27 @@ void Backend::refresh() {
 void Backend::refreshScan() {
     ++_scanGen; // a transcript not found is looked for again from here on
     // Only the jobs whose state.json changed are read again.
-    auto                            scanned = scanSessions(_paths, nullptr, &_jobStates);
+    auto scanned = _host->scan(&_jobStates);
+    {
+        // The host keeps what the backend follows in reach (a remote one's
+        // mirror): the sessions known, and those removed from msga, whose
+        // growth may bring them back.
+        std::vector<std::string> ids;
+        ids.reserve(_sessions.size() + _hidden.size());
+        for (const auto &[id, tp] : _sessions)
+            if (!tp->info.sessionId.empty())
+                ids.push_back(tp->info.sessionId);
+        for (const auto &[sid, h] : _hidden)
+            ids.push_back(sid);
+        _host->follow(ids);
+    }
     // A "+" session being started shows up in the roster a moment before the
-    // launcher reports its id — don't list it twice meanwhile.
+    // launcher reports its id — don't list it twice meanwhile. So does a copy
+    // Claude Code starts in place of a resume: listed on its own first, it
+    // would be a second chat (and this one its thread) until adoptCopy.
     std::unordered_set<std::string> startingIn;
     for (const auto &[id, t] : _sessions)
-        if (t->sending && t->info.sessionId.empty())
+        if (t->sending && (t->info.sessionId.empty() || t->resuming))
             startingIn.insert(file::absolute(t->info.cwd));
     for (const auto &f : _forkingIn)
         startingIn.insert(f);                  // likewise a /btw branch being launched
@@ -2203,6 +2388,10 @@ void Backend::refreshScan() {
         // Kept exactly as long as Claude Code keeps the session: a background
         // job whose state dir is gone was removed (`claude rm`); any other
         // session lives on in its transcript until Claude Code cleans that up.
+        // A host not all there yet (a remote one, connecting) tells nothing
+        // about what's gone.
+        if (!_host->settled())
+            continue;
         const bool jobGone = t.info.kind == SessionInfo::Kind::Background;
         if (jobGone || (!t.transcriptPath.empty() && !file::exists(t.transcriptPath)) ||
             (t.transcriptPath.empty() && lookForTranscript(t).empty()))
@@ -2210,7 +2399,9 @@ void Backend::refreshScan() {
     }
     for (const auto &id : dropped) {
         Tracked &t = *_sessions[id];
-        _convOf.erase(t.info.sessionId);
+        // The session may be another chat's by now (adoptCopy): that mapping stays.
+        if (convIdFor(t.info.sessionId) == id)
+            _convOf.erase(t.info.sessionId);
         if (t.ref != kNoConv)
             _store.updateConversation(t.ref, [](model::Conversation &c) { c.member = false; });
         for (auto it = _shown.begin(); it != _shown.end();)
@@ -2382,8 +2573,10 @@ void Backend::announceRoles() {
 void Backend::pumpTyping(bool looked) {
     using Key = std::tuple<ConvRef, UserRef, Ts>;
     std::map<Key, int64_t> want;
+    bool                   jobsRunning = false;
     for (auto &[id, tp] : _sessions) {
-        Tracked &t = *tp;
+        Tracked &t  = *tp;
+        jobsRunning = pumpJobs(t) || jobsRunning;
         if (!busy(t)) {
             t.busySinceMs = 0;
             continue;
@@ -2416,13 +2609,16 @@ void Backend::pumpTyping(bool looked) {
     // Always set again: a message of the typer's own clears its indicator.
     for (const auto &[key, since] : want)
         _store.setTyping(std::get<0>(key), std::get<1>(key), std::get<2>(key), true, since);
-    _typing = std::move(want);
-    if (!_typing.empty() && !_typingTimer)
+    _typing         = std::move(want);
+    // Looked at again every 3 s while anything works: the clocks, and the
+    // jobs' output (a background command's shows in no roster file).
+    const bool tick = !_typing.empty() || jobsRunning;
+    if (tick && !_typingTimer)
         _typingTimer = _app.addTimer(3000, true, [this, alive = _alive] {
             if (*alive)
                 pumpTyping();
         });
-    else if (_typing.empty() && _typingTimer) {
+    else if (!tick && _typingTimer) {
         _app.cancelTimer(_typingTimer);
         _typingTimer = 0;
     }
@@ -2431,13 +2627,280 @@ void Backend::pumpTyping(bool looked) {
     announceRoles();
 }
 
+namespace {
+// How much of a command's output is read for its last line.
+constexpr size_t  kOutputTail    = 4096;
+// An ended job nobody looked at is forgotten after this long.
+constexpr int64_t kEndedKeepMs   = 24 * 3600 * 1000;
+// A command whose output file is missing is looked for this long after it
+// started at the earliest (the file may come a moment after), then this often.
+constexpr int64_t kOrphanGraceMs = 10'000;
+constexpr int64_t kOrphanLookMs  = 30'000;
+// The jobs' files (output, reports) are read at most this often while work
+// goes on: a streamed answer pumps several times a second.
+constexpr int64_t kJobReadMs     = 1000;
+
+// The last line of a file `size` bytes long (its last kOutputTail bytes'),
+// and how far it says the work is. False when there is nothing to read.
+struct TailLine {
+    std::string line, ratio;
+    float       progress = -1;
+};
+bool readTailLine(Host &host, const std::string &path, int64_t size, TailLine *out) {
+    std::string tail;
+    if (size <= 0 || !host.readTail(path, size, kOutputTail, &tail))
+        return false;
+    out->line     = lastOutputLine(tail);
+    out->progress = progressInLine(out->line, &out->ratio);
+    return true;
+}
+} // namespace
+
+// Whether a command its worker left behind still runs: a walk over /proc
+// (every process's environment), so on a worker. One found gone ends.
+void Backend::lookForOrphan(
+    const Tracked &t, const std::string &taskId, const std::string &output
+) {
+    _host->commandGone(
+        t.info.sessionId, output, [this, alive = _alive, convId = t.convId, taskId](bool gone) {
+            if (!*alive || !gone)
+                return;
+            if (Tracked *t = find(convId)) {
+                t->orphansGone.insert(taskId);
+                pumpTyping();
+            }
+        }
+    );
+}
+
+bool Backend::pumpJobs(Tracked &t) {
+    using Job                                               = model::BackgroundJob;
+    const bool                                       isBusy = busy(t);
+    // Commands it runs in the background, while the job says some run:
+    // the transcript alone can't tell those a dead worker left behind.
+    std::vector<TranscriptParser::BackgroundCommand> commands;
+    if (t.info.running &&
+        (t.info.kind == SessionInfo::Kind::Background ? t.info.commandsRunning
+                                                      : isBusy || statusHasShell(t.info.status)))
+        commands = t.parser.runningCommands();
+    // Its work: from the turn's start or the oldest command's, whichever is
+    // first, for as long as either goes on. A report from before is old news.
+    const bool    working        = isBusy || !commands.empty();
+    const int64_t now            = nowMs();
+    // The reports are read once more as the work ends: a last one ("done,
+    // --progress 1") is often the work's very last act.
+    const bool    reportsRunning = std::any_of(t.jobs.begin(), t.jobs.end(), [](const auto &kv) {
+        return kv.second.report && kv.second.state == model::BackgroundJob::State::Running;
+    });
+    const int64_t reportsSince   = t.workSinceMs;
+    if (!working) {
+        t.workSinceMs = 0;
+        t.reportDoneAtMs.clear(); // new work reads only reports made since it began
+    } else if (t.workSinceMs == 0) {
+        int64_t since =
+            isBusy ? std::min(
+                         now, t.parser.turnStartedAt() > 0 ? t.parser.turnStartedAt() / 1000 : now
+                     )
+                   : now;
+        if (!commands.empty())
+            since = std::min(since, commands.front().startedAt / 1000);
+        if (t.sending && t.sendStartedMs > 0)
+            since = std::min(since, t.sendStartedMs);
+        t.workSinceMs = since;
+    }
+
+    // A background job's folder ($CLAUDE_JOB_DIR), where its reports and
+    // often its logs go.
+    const bool isJob = t.info.kind == SessionInfo::Kind::Background && !t.info.sessionId.empty();
+    const std::string jobDir =
+        isJob ? _paths.jobDir(jobIdOr(t.info.sessionId, t.info.jobId)) : std::string();
+    // A new command's output and the last look as the work ends are read at
+    // once, the rest once kJobReadMs went by.
+    const bool readNow = !working || now - t.jobsReadMs >= kJobReadMs;
+    if (readNow)
+        t.jobsReadMs = now;
+    std::unordered_set<std::string> seen;
+    t.jobOutputs.clear();
+    for (const auto &c : commands) {
+        // Stopped from msga: ended, whatever the transcript says.
+        if (t.userStopped.count(c.taskId))
+            continue;
+        // Its file gone: its worker went away (Claude Code deletes a worker's
+        // command files) and no notification will come. It may run on,
+        // orphaned (and can be stopped from here); one that doesn't has
+        // ended — looked for now and then, as that walks over /proc.
+        const int64_t size = _host->fileSize(c.outputPath);
+        if (size < 0 && now - c.startedAt / 1000 > kOrphanGraceMs) {
+            int64_t &looked = t.orphanLookedMs[c.taskId];
+            if (now - looked >= kOrphanLookMs) {
+                looked = now;
+                lookForOrphan(t, c.taskId, c.outputPath);
+            }
+            if (t.orphansGone.count(c.taskId))
+                continue;
+        }
+        t.jobOutputs[c.taskId] = c.outputPath;
+        Job       &j           = t.jobs[c.taskId];
+        const bool fresh       = j.id.empty();
+        if (fresh) {
+            j.id        = c.taskId;
+            j.command   = c.command;
+            j.name      = jobName(c.command);
+            j.startedMs = c.startedAt / 1000;
+            if (j.name.empty())
+                j.name = c.taskId;
+        }
+        j.state = Job::State::Running;
+        seen.insert(j.id);
+        if (!readNow && !fresh)
+            continue;
+        TailLine   own;
+        const bool read    = readTailLine(*_host, c.outputPath, size, &own);
+        const bool ownLine = read && !own.line.empty();
+        if (read) {
+            j.line     = std::move(own.line);
+            j.ratio    = std::move(own.ratio);
+            j.progress = own.progress;
+        }
+        // Nothing of its own to show: its output may go to a file it names
+        // ("make > $CLAUDE_JOB_DIR/tmp/x.log 2>&1"). Written since it began
+        // (not a last run's), the one that tells how far it is, else the
+        // latest written.
+        if (!ownLine) {
+            int64_t bestMicros = 0;
+            bool    bestTells  = false;
+            for (const std::string &path : redirectTargets(c.command, jobDir, t.info.cwd)) {
+                int64_t  size = 0, mtimeMicros = 0;
+                TailLine tl;
+                if (!_host->statFile(path, &size, &mtimeMicros) ||
+                    mtimeMicros / 1000 < j.startedMs - 2000 ||
+                    !readTailLine(*_host, path, size, &tl))
+                    continue;
+                const bool tells = tl.progress >= 0;
+                if (tl.line.empty() || (bestTells && !tells) ||
+                    (bestTells == tells && mtimeMicros < bestMicros))
+                    continue;
+                bestTells  = tells;
+                bestMicros = mtimeMicros;
+                j.line     = std::move(tl.line);
+                j.ratio    = std::move(tl.ratio);
+                j.progress = tl.progress;
+            }
+        }
+    }
+    // Its own reports, made during this work (a background job's: in its
+    // folder, $CLAUDE_JOB_DIR). A second's slack: its clock and Claude Code's.
+    if ((working || reportsRunning) && isJob && !readNow) {
+        // Not read this time: the running ones run on as last read.
+        for (const auto &[key, j] : t.jobs)
+            if (j.report && j.state == Job::State::Running)
+                seen.insert(j.id);
+    } else if ((working || reportsRunning) && isJob) {
+        const int64_t since = working ? t.workSinceMs : reportsSince;
+        for (Report &r : readReports(jobDir)) {
+            const std::string key = "report:" + r.name;
+            if (r.atMs < since - 1000 || (!working && !t.jobs.count(key)))
+                continue;
+            // A report that got there is done for good: its file, still
+            // saying so, is no news until the agent writes another.
+            const auto done = t.reportDoneAtMs.find(key);
+            if (done != t.reportDoneAtMs.end() && r.atMs <= done->second)
+                continue;
+            Job &j = t.jobs[key];
+            if (j.id.empty() || j.state != Job::State::Running) {
+                // A run of its own (the same name again: a new job, which
+                // the last one's dismissal mustn't hide).
+                j           = Job{};
+                j.report    = true;
+                j.name      = r.name.empty() ? std::string(tr("status")) : r.name;
+                j.startedMs = std::min(r.atMs, now);
+                j.id        = str::concat({key, "@", str::number(j.startedMs)});
+            }
+            j.line     = std::move(r.text);
+            j.progress = r.progress;
+            j.ratio    = std::move(r.ratio);
+            if (j.progress >= 1) {
+                // 100%: done now, not when the session's other work ends.
+                j.state               = Job::State::Done;
+                j.endedMs             = now;
+                t.reportDoneAtMs[key] = r.atMs;
+                t.jobEndSeenMs[j.id]  = now;
+                continue;
+            }
+            j.state = Job::State::Running;
+            if (working)
+                seen.insert(j.id);
+        }
+    }
+    // Those that ran and don't now: how they ended. A report ends with its
+    // work — done when it said it got there, else it just goes; a command as
+    // its notification says, or stopped (a worker gone without one).
+    bool running = false;
+    for (auto it = t.jobs.begin(); it != t.jobs.end();) {
+        Job &j = it->second;
+        if (j.state == Job::State::Running && !seen.count(j.id)) {
+            if (j.report) {
+                if (working || j.progress < 1) {
+                    it = t.jobs.erase(it);
+                    continue;
+                }
+                j.state   = Job::State::Done;
+                j.endedMs = now;
+            } else if (t.userStopped.count(j.id)) {
+                // Stopped from msga: its notification reads "failed".
+                j.state   = Job::State::Stopped;
+                j.endedMs = now;
+            } else if (const auto *e = t.parser.taskEnd(j.id)) {
+                using Kind = TranscriptParser::TaskEnd::Kind;
+                j.state    = e->kind == Kind::Done     ? Job::State::Done
+                             : e->kind == Kind::Failed ? Job::State::Failed
+                                                       : Job::State::Stopped;
+                j.exitCode = e->exitCode;
+                j.endedMs  = std::min(now, e->at / 1000);
+            } else {
+                j.state   = Job::State::Stopped;
+                j.endedMs = now;
+            }
+            if (j.state == Job::State::Done && j.progress >= 0)
+                j.progress = 1;
+            t.jobEndSeenMs[j.id] = now;
+        }
+        // An ended one stays until the user is done with it (the header's
+        // to say), or a day went by.
+        if (j.state != Job::State::Running &&
+            ((t.ref != kNoConv && _store.jobDismissed(t.ref, j.id)) ||
+             now - t.jobEndSeenMs[j.id] > kEndedKeepMs)) {
+            t.jobEndSeenMs.erase(j.id);
+            t.userStopped.erase(j.id);
+            t.orphanLookedMs.erase(j.id);
+            t.orphansGone.erase(j.id);
+            it = t.jobs.erase(it);
+            continue;
+        }
+        running = running || j.state == Job::State::Running;
+        ++it;
+    }
+    if (t.ref == kNoConv || asThread(t))
+        return running;
+    std::vector<Job> list;
+    list.reserve(t.jobs.size());
+    for (const auto &[id, j] : t.jobs)
+        list.push_back(j);
+    prim::sort(list.begin(), list.end(), [](const Job &a, const Job &b) {
+        return a.startedMs != b.startedMs ? a.startedMs < b.startedMs : a.id < b.id;
+    });
+    _store.setJobs(t.ref, std::move(list));
+    return running;
+}
+
 // File watching: the roster dirs (sessions come and go), every live
 // session's state file (status changes) and live transcripts (new messages).
-// What changed schedules a refresh. On Linux the folders holding them are
-// watched (inotify): a change wakes the loop, and the look below runs only
-// as a slow safety sweep. Elsewhere — and while a folder can't be watched
-// (one not there yet) — it is all by looking, faster while something works,
-// so a streamed answer shows as it comes.
+// What changed schedules a refresh. Where the platform watches folders
+// (plat::App::watchDirectory: inotify on Linux, a port's port_watch_dir) the
+// folders holding them are watched: a change wakes the loop, and the look
+// below runs only as a slow safety sweep. Elsewhere — and while a folder
+// can't be watched (one not there yet) — it is all by looking, faster while
+// something works, so a streamed answer shows as it comes.
 
 namespace {
 // The sweep while every folder is watched.
@@ -2446,16 +2909,14 @@ constexpr int kWatchSweepMs = 10'000;
 
 // What watchCheck looks at besides the sessions folder's own files: live
 // background sessions' state files and live transcripts.
-std::vector<std::string> Backend::watchedFiles(bool *anyBusy) const {
+std::vector<std::string> Backend::watchedFiles() const {
     std::vector<std::string> want;
     for (const auto &[id, tp] : _sessions) {
         const Tracked &t = *tp;
-        if (anyBusy)
-            *anyBusy = *anyBusy || t.sending || busy(t);
         if ((!t.listed && !t.sending) || t.info.sessionId.empty())
             continue;
         if (t.info.kind == SessionInfo::Kind::Background)
-            want.push_back(_paths.jobsDir() + "/" + t.info.sessionId.substr(0, 8) + "/state.json");
+            want.push_back(_paths.jobDir(jobIdOr(t.info.sessionId, t.info.jobId)) + "/state.json");
         if (!t.transcriptPath.empty())
             want.push_back(t.transcriptPath);
     }
@@ -2475,7 +2936,7 @@ void Backend::watchCheck() {
     syncWatches(); // first: what changes from here on wakes the loop
     std::vector<file::DirEntry> entries;
     file::listDir(sessionsDir, &entries);
-    std::vector<std::string> want = watchedFiles(nullptr);
+    std::vector<std::string> want = watchedFiles();
     for (const auto &e : entries)
         if (!e.isDir && str::endsWith(e.name, ".json"))
             want.push_back(sessionsDir + "/" + e.name);
@@ -2506,20 +2967,18 @@ void Backend::watchCheck() {
 }
 
 void Backend::watchTick() {
-    bool anyBusy = false;
-    watchedFiles(&anyBusy);
+    const bool anyBusy = std::any_of(_sessions.begin(), _sessions.end(), [this](const auto &kv) {
+        return kv.second->sending || busy(*kv.second);
+    });
     // The questions msga holds for their hooks: it is still here.
     for (const auto &[id, tp] : _sessions)
         if (!tp->hookQuestion.empty() && !tp->approvalAnswered)
-            takeHookQuestion(_approvalsDir, tp->hookQuestion);
-    // Watched, with no loop to wake (a headless app): what it says is read here.
-    if (_watchAll && !_inotifyWatch)
-        readWatchEvents();
+            _host->takeQuestion(tp->hookQuestion);
     if (!_watchAll || nowMs() - _watchCheckedMs >= kWatchSweepMs) {
         _watchCheckedMs = nowMs();
         watchCheck();
     }
-    const int next = _watchAll && _inotifyWatch ? kWatchSweepMs : anyBusy ? 400 : 1200;
+    const int next = _watchAll ? kWatchSweepMs : anyBusy ? 400 : 1200;
     _watchTimer    = _app.addTimer(next, false, [this, alive = _alive] {
         if (!*alive)
             return;
@@ -2531,22 +2990,12 @@ void Backend::watchTick() {
 // The folders of what watchCheck looks at, watched: those no longer of
 // interest dropped, new ones added (_watchAll: all of them are).
 void Backend::syncWatches() {
-#if defined(__linux__)
-    if (_inotify == -1) {
-        _inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (_inotify < 0) {
-            _inotify = -2; // never: looked at instead
-            return;
-        }
-        _inotifyWatch = _app.watchFd(_inotify, plat::FdRead, [this, alive = _alive](uint32_t) {
-            if (*alive)
-                readWatchEvents();
-        });
-    }
-    if (_inotify < 0)
+    if (_watchClosed)
         return;
-    std::vector<std::string> files = watchedFiles(nullptr);
-    std::vector<std::string> dirs{_paths.sessionsDir(), _paths.jobsDir(), _approvalsDir};
+    std::vector<std::string> files = watchedFiles();
+    std::vector<std::string> dirs{_paths.sessionsDir(), _paths.jobsDir()};
+    if (!_approvalsDir.empty())
+        dirs.push_back(_approvalsDir);
     for (const std::string &f : files)
         if (const std::string d(file::dirName(f));
             std::find(dirs.begin(), dirs.end(), d) == dirs.end())
@@ -2554,76 +3003,55 @@ void Backend::syncWatches() {
     _watchFiles = {files.begin(), files.end()};
     for (auto it = _watchDirs.begin(); it != _watchDirs.end();)
         if (std::find(dirs.begin(), dirs.end(), it->first) == dirs.end()) {
-            inotify_rm_watch(_inotify, int(it->second));
+            _app.unwatchDirectory(it->second);
             it = _watchDirs.erase(it);
         } else {
             ++it;
         }
-    constexpr uint32_t kMask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB |
-                               IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF;
-    bool               all = true, added = false;
+    bool all = true, added = false;
     for (const std::string &d : dirs) {
         if (_watchDirs.count(d))
             continue;
-        const int wd = inotify_add_watch(_inotify, d.c_str(), kMask);
-        if (wd < 0) {
-            all = false; // not there (yet): looked at instead
+        const uint64_t id =
+            _app.watchDirectory(d, [this, alive = _alive, d](const plat::DirChange &c) {
+                if (*alive)
+                    dirChanged(d, c);
+            });
+        if (!id) {
+            all = false; // not there (yet), or nothing watches: looked at instead
             continue;
         }
-        _watchDirs[d] = wd;
+        _watchDirs[d] = id;
         added         = true;
     }
     // What a new folder had written before it was watched isn't missed.
     if (added && _watchAll)
         scheduleRefresh();
     _watchAll = all;
-#endif
 }
 
-// What inotify says: a change to anything watchCheck looks at schedules a
+// What the watch says: a change to anything watchCheck looks at schedules a
 // refresh, as a look that saw it would.
-void Backend::readWatchEvents() {
-#if defined(__linux__)
-    if (_inotify < 0)
-        return;
-    alignas(inotify_event) char buf[4096];
-    bool                        changed = false;
-    for (;;) {
-        const ssize_t n = ::read(_inotify, buf, sizeof buf);
-        if (n <= 0)
-            break;
-        for (ssize_t at = 0; at < n;) {
-            const auto *e = reinterpret_cast<const inotify_event *>(buf + at);
-            at += ssize_t(sizeof(inotify_event) + e->len);
-            if (changed)
-                continue;
-            if (e->mask & (IN_Q_OVERFLOW | IN_IGNORED)) {
-                // Events lost, or a folder gone (watched again once it's
-                // back): whatever changed, a refresh finds.
-                if (e->mask & IN_IGNORED)
-                    std::erase_if(_watchDirs, [&](const auto &w) { return w.second == e->wd; });
-                changed = true;
-                continue;
-            }
-            const auto dir = std::find_if(_watchDirs.begin(), _watchDirs.end(), [&](const auto &w) {
-                return w.second == e->wd;
-            });
-            if (dir == _watchDirs.end())
-                continue;
-            const std::string_view name = e->len ? std::string_view(e->name) : std::string_view();
-            constexpr uint32_t     kCameOrWent =
-                IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF;
-            if (dir->first == _paths.sessionsDir() ||
-                (dir->first == _paths.jobsDir() && (e->mask & kCameOrWent)) ||
-                (dir->first == _approvalsDir && (e->mask & kCameOrWent) &&
-                 str::endsWith(name, ".json")) ||
-                (!name.empty() && _watchFiles.count(str::concat({dir->first, "/", name}))))
-                changed = true;
-        }
-    }
-    if (changed)
+void Backend::dirChanged(const std::string &dir, const plat::DirChange &c) {
+    if (c.gone) // watched again once it's back
+        _watchDirs.erase(dir);
+    // Events lost, a folder gone, or a platform that doesn't say what
+    // changed: whatever it was, a refresh finds.
+    if (c.gone || c.name.empty() || dir == _paths.sessionsDir() ||
+        (dir == _paths.jobsDir() && c.cameOrWent) ||
+        (dir == _approvalsDir && c.cameOrWent && str::endsWith(c.name, ".json"))) {
         scheduleRefresh();
-#endif
+        return;
+    }
+    std::string path = str::concat({dir, "/", c.name});
+    if (!_watchFiles.count(path))
+        return;
+    // A transcript grew: that session alone (refreshGrown); a job's
+    // state.json or anything else watched: the full pass.
+    if (!c.cameOrWent && str::endsWith(path, ".jsonl"))
+        scheduleGrown(path);
+    else
+        scheduleRefresh();
 }
 
 // ── Lifecycle ───────────────────────────────────────────────────────────────
@@ -2633,7 +3061,7 @@ void Backend::connect(Done done) {
     _store.workspaceName      = "Claude Code";
     _store.workspaceIcon      = agentAvatarPath();
     _store.answersAreMentions = true;
-    _store.setSections(_sections);
+    _store.setSections(_sections, true); // its own file keeps them all
     syncUsers();
     if (!_started) {
         firstScan(std::move(done));
@@ -2665,8 +3093,8 @@ void Backend::firstScan(Done done) {
             job->want.push_back({tp->info.sessionId, tp->transcriptPath});
     model::runInBackground(
         _app,
-        [job, paths = _paths] {
-            for (const SessionInfo &s : scanSessions(paths))
+        [job, paths = _paths, scan = _host->scanner()] {
+            for (const SessionInfo &s : scan())
                 job->want.push_back({s.sessionId, s.transcriptPath});
             std::unordered_set<std::string> read;
             for (const Want &w : job->want) {
@@ -2695,7 +3123,7 @@ void Backend::firstScan(Done done) {
             _connecting = false;
             _started    = true;
             refresh();
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(MSGA_PORT) // a port build reaches no libc extension
             // Parsing the whole transcripts peaks at well over 100 MB on the
             // worker, nearly all of it freed by now but kept by that thread's
             // malloc arena; hand the pages back to the system.

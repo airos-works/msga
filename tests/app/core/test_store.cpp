@@ -3,6 +3,7 @@
 #include "app/model/store_slot.h"
 #include "support/test.h"
 
+#include <algorithm>
 #include <utility>
 
 using namespace model;
@@ -69,6 +70,29 @@ TEST("store: a composer draft is kept per conversation and thread") {
     CHECK(f.s.localRevision() == same); // the same draft again: nothing moved
     f.s.setDraft(f.c, 0, {}, {});
     CHECK_FALSE(f.s.draft(f.c, 0));
+}
+
+TEST("store: a whole sections list stays whole; telling it alone is a change") {
+    Store s;
+    int   metas = 0;
+    s.observe(Store::kAnyConv, [&](const Change &ch) { metas += ch.kind == ChangeKind::Meta; });
+    const Store::Section work = {"S1", "Work", "", {}};
+    CHECK_FALSE(s.sectionsComplete());
+    s.setSections({work}); // made here before the list came
+    CHECK_FALSE(s.sectionsComplete());
+    CHECK(metas == 1);
+    const uint64_t rev = s.sectionsRevision();
+    s.setSections({work}, true); // the same list, now known whole
+    CHECK(s.sectionsComplete());
+    CHECK(s.sectionsRevision() > rev);
+    CHECK(metas == 2);
+    s.setSections({work}, true); // nothing new
+    CHECK(metas == 2);
+    s.setSections({}); // an edit of the whole list keeps it whole
+    CHECK(s.sectionsComplete());
+    CHECK(s.sections().empty());
+    s.clear();
+    CHECK_FALSE(s.sectionsComplete());
 }
 
 TEST("store: ts strings round-trip as micros") {
@@ -172,6 +196,62 @@ TEST("store: user revisions tell profile changes from presence flips") {
     s.setCustomEmoji("party", "https://e/p.png");
     s.setChannelName("C9", "nine");
     CHECK(s.textRevision() != t0);
+}
+
+TEST("store: messagesRevision moves with every change to a conversation's messages") {
+    Fixture        f;
+    const uint64_t r0 = f.s.messagesRevision(f.c);
+    f.s.addMessage(f.c, msg(100, f.mira, "hello"));
+    const uint64_t r1 = f.s.messagesRevision(f.c);
+    CHECK(r1 != r0);
+    f.s.setReaction(f.c, 100, "wave", f.me, true);
+    const uint64_t r2 = f.s.messagesRevision(f.c);
+    CHECK(r2 != r1);
+    f.s.addMessage(f.c, msg(200, f.mira, "a reply", 100)); // a thread's reply
+    const uint64_t r3 = f.s.messagesRevision(f.c);
+    CHECK(r3 != r2);
+    f.s.removeMessage(f.c, 100);
+    const uint64_t r4 = f.s.messagesRevision(f.c);
+    CHECK(r4 != r3);
+    // Meta alone (unread, topic) isn't a message change.
+    f.s.updateConversation(f.c, [](Conversation &x) { x.topic = "t"; });
+    CHECK(f.s.messagesRevision(f.c) == r4);
+    // After a clear no earlier value comes back for the same ConvRef.
+    f.s.clear();
+    Conversation again;
+    again.id         = "C1";
+    const ConvRef c2 = f.s.addConversation(std::move(again));
+    f.s.addMessage(c2, msg(100, f.s.internUser("U2"), "hello"));
+    const uint64_t r5 = f.s.messagesRevision(c2);
+    for (uint64_t old : {r0, r1, r2, r3, r4})
+        CHECK(r5 != old);
+}
+
+TEST("store: usersTouched re-hashes only the users addUser touched") {
+    Store s;
+    User  a, b, c;
+    a.id = "UA";
+    b.id = "UB";
+    c.id = "UC";
+    s.addUser(a);
+    const UserRef rb = s.addUser(b);
+    s.addUser(c);
+    s.usersChanged();
+    const uint64_t p0      = s.profileRevision();
+    // b changed in place without saying so; a users page brings a again.
+    s.user(rb).displayName = "Bee";
+    a.displayName          = "Ay";
+    const UserRef ra       = s.addUser(a);
+    int           emits    = 0;
+    const auto    id       = s.observe(Store::kAnyConv, [&](const Change &ch) {
+        emits += ch.kind == ChangeKind::Users;
+    });
+    s.usersTouched();
+    s.unobserve(id);
+    CHECK(emits == 1);
+    CHECK(s.profileRevision() > p0);
+    CHECK(s.userRevision(ra) == s.profileRevision());
+    CHECK(s.userRevision(rb) == p0); // not looked at: only touched users are
 }
 
 TEST("store: pages prepend, append and insert with the right change kinds") {
@@ -317,6 +397,35 @@ TEST("store: usersChanged(u) re-hashes only that user") {
     CHECK(s.userRevision(ra) == p1);
 }
 
+TEST("store: ended statuses are cleared, lasting and future ones stay") {
+    Store s;
+    User  ended, later, forever;
+    ended.id = "UA", later.id = "UB", forever.id = "UC";
+    for (User *u : {&ended, &later, &forever}) {
+        u->statusEmoji = "calendar";
+        u->statusText  = "In a meeting";
+    }
+    ended.statusExpiry = 1000;
+    later.statusExpiry = 2000;
+    const UserRef ra = s.addUser(ended), rb = s.addUser(later), rc = s.addUser(forever);
+    s.usersChanged();
+    int users = 0;
+    s.observe(Store::kAnyConv, [&](const Change &ch) { users += ch.kind == ChangeKind::Users; });
+    const uint64_t p0 = s.profileRevision();
+    CHECK(!s.clearEndedStatuses(999));
+    CHECK(users == 0);
+    CHECK(s.clearEndedStatuses(1000));
+    CHECK(users == 1);
+    CHECK(s.user(ra).statusText.empty() && s.user(ra).statusEmoji.empty());
+    CHECK(s.user(ra).statusExpiry == 0);
+    CHECK(s.userRevision(ra) > p0);
+    CHECK(s.user(rb).statusText == "In a meeting" && s.userRevision(rb) == p0);
+    CHECK(!s.clearEndedStatuses(1999));
+    CHECK(s.clearEndedStatuses(5000));
+    CHECK(s.user(rb).statusText.empty());
+    CHECK(s.user(rc).statusText == "In a meeting"); // 0: never ends
+}
+
 TEST("store: textChangesSince lists changed channels, emoji and groups") {
     Store                          s;
     const uint64_t                 t0 = s.textRevision();
@@ -404,6 +513,45 @@ TEST("store: mentionsMe matches Slack's rule") {
     CHECK_FALSE(f.s.mentionsMe("plain"));
 }
 
+TEST("store: mention keywords are whole words, in any case or as written") {
+    Fixture f;
+    CHECK_FALSE(f.s.mentionsMe("lead them back to bed"));
+    // Mattermost's: my username (any case), my first name (as written).
+    f.s.setMentionKeywords({"bed", " ", "Bed"}, {"Andrew"});
+    CHECK(f.s.mentionsMe("lead them back to bed"));
+    CHECK(f.s.mentionsMe("BED time"));
+    CHECK(f.s.mentionsMe("bed."));
+    CHECK(f.s.mentionsMe("(bed)"));
+    CHECK_FALSE(f.s.mentionsMe("bedroom")); // inside a longer word
+    CHECK_FALSE(f.s.mentionsMe("abed"));
+    CHECK_FALSE(f.s.mentionsMe("bed_time")); // '_' joins a word
+    CHECK_FALSE(f.s.mentionsMe(
+        "b\xC3\xA9"
+        "d bed\xC3\xA9"
+    )); // nor a non-ASCII letter
+    CHECK(f.s.mentionsMe("hi Andrew"));
+    CHECK_FALSE(f.s.mentionsMe("hi andrew")); // first name: as written
+    // Not inside links or code, as the services leave them out.
+    CHECK_FALSE(f.s.mentionsMe("https://bed.wtf/g/2mam.gif"));
+    CHECK_FALSE(f.s.mentionsMe("see www.bed.example and http://x.y/bed"));
+    CHECK_FALSE(f.s.mentionsMe("<https://bed.wtf/x|the bed link>"));
+    CHECK_FALSE(f.s.mentionsMe("run `bed` or ```\nbed\n```"));
+    CHECK(f.s.mentionsMe("https://bed.wtf/x for bed")); // the word after the URL
+    CHECK(f.s.mentionsMe("`code` then bed"));
+    CHECK(f.s.mentionsMe("it`s bed time")); // an unclosed backtick isn't code
+    // Where they stand: the longest at each place, in order.
+    f.s.setMentionKeywords({"bed", "bed time"}, {});
+    std::vector<std::pair<size_t, size_t>> spans;
+    f.s.mentionKeywordSpans("bed time and bed", spans);
+    REQUIRE(spans.size() == 2);
+    CHECK((spans[0] == std::pair<size_t, size_t>{0, 8}));
+    CHECK((spans[1] == std::pair<size_t, size_t>{13, 16}));
+    // None: back to Slack's rule alone.
+    f.s.setMentionKeywords({}, {});
+    CHECK_FALSE(f.s.hasMentionKeywords());
+    CHECK_FALSE(f.s.mentionsMe("bed"));
+}
+
 TEST("store: thread replies update their root") {
     Fixture f;
     f.s.addPage(f.c, page({100}, f.mira));
@@ -430,6 +578,123 @@ TEST("store: thread replies update their root") {
     CHECK(f.s.findMessage(f.c, 100)->replyCount == 0);
     CHECK((r.log[0].kind == ChangeKind::Remove && r.log[0].thread == 100 && r.log[0].ts == 150));
     CHECK((r.log[1].kind == ChangeKind::Update && r.log[1].ts == 100));
+}
+
+TEST("store: a hidden thread stays hidden until a newer reply, mine too") {
+    Fixture f;
+    f.s.addPage(f.c, page({100, 200}, f.mira));
+    f.s.addMessage(f.c, msg(150, f.mira, "reply", 100));
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    const uint64_t rev = f.s.localRevision();
+    f.s.setThreadHidden(f.c, 100, true);
+    CHECK(f.s.threadHidden(f.c, 100));
+    CHECK_FALSE(f.s.threadHidden(f.c, 200));
+    CHECK(f.s.localRevision() > rev);
+    REQUIRE(r.log.size() == 1);
+    CHECK(r.log[0].kind == ChangeKind::Meta);
+    CHECK((f.s.hiddenThreads(f.c) == std::vector<Ts>{100}));
+    f.s.setThreadHidden(f.c, 100, true); // already: nothing
+    CHECK(r.log.size() == 1);
+    // A reaction or an edit doesn't bring it back; a reply of mine does.
+    f.s.updateMessage(f.c, 100, [](Message &m) { m.edited = true; });
+    CHECK(f.s.threadHidden(f.c, 100));
+    f.s.addMessage(f.c, msg(300, f.me, "back to it", 100));
+    CHECK_FALSE(f.s.threadHidden(f.c, 100));
+    CHECK(f.s.hiddenThreads(f.c).empty());
+    // Hidden again: up to the newest reply now.
+    f.s.setThreadHidden(f.c, 100, true);
+    CHECK(f.s.threadHidden(f.c, 100));
+    REQUIRE(f.s.hiddenThreadMarks().size() == 1);
+    CHECK(f.s.hiddenThreadMarks()[0].value == 300);
+    f.s.setThreadHidden(f.c, 100, false);
+    CHECK_FALSE(f.s.threadHidden(f.c, 100));
+    CHECK(f.s.hiddenThreadMarks().empty());
+    // A root that isn't loaded stays hidden (the cache's marks at a start).
+    f.s.setThreadHidden(f.c, 900, true, 950);
+    CHECK(f.s.threadHidden(f.c, 900));
+    CHECK(f.s.hiddenThreadMarks()[0].value == 950);
+    // At most kMaxHiddenThreads: the oldest goes.
+    for (Ts t = 1; t <= Ts(Store::kMaxHiddenThreads); ++t)
+        f.s.setThreadHidden(f.c, 10000 + t, true, 0);
+    CHECK(f.s.hiddenThreadMarks().size() == Store::kMaxHiddenThreads);
+    CHECK_FALSE(f.s.threadHidden(f.c, 900));
+    f.s.clear();
+    CHECK(f.s.hiddenThreadMarks().empty());
+}
+
+TEST("store: a thread root older than the loaded history is kept beside its replies") {
+    Fixture f;
+    f.s.addPage(f.c, page({500, 600}, f.mira)); // the latest page only
+    std::vector<Message> replies;
+    replies.push_back(msg(150, f.me, "reply", 100));
+    f.s.addPage(f.c, std::move(replies));
+    CHECK_FALSE(f.s.findMessage(f.c, 100));
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    Message root    = msg(100, f.mira, "old root");
+    root.replyCount = 1;
+    f.s.setThreadRoot(f.c, std::move(root));
+    const Message *held = f.s.findMessage(f.c, 100);
+    REQUIRE(held);
+    CHECK_STR(held->text, "old root");
+    CHECK_FALSE(held->isReply());
+    CHECK(f.s.conversation(f.c).messages.size() == 2); // no gap in the history
+    REQUIRE(r.log.size() == 1);
+    CHECK((r.log[0].kind == ChangeKind::Update && r.log[0].thread == 0 && r.log[0].ts == 100));
+    // Live changes reach it: a reaction, a new reply.
+    CHECK(f.s.setReaction(f.c, 100, "tada", f.me, true));
+    f.s.addMessage(f.c, msg(160, f.mira, "another", 100));
+    CHECK(f.s.findMessage(f.c, 100)->replyCount == 2);
+    // The same root again: no news.
+    r.log.clear();
+    f.s.setThreadRoot(f.c, f.s.findMessage(f.c, 100)->clone());
+    CHECK(r.log.empty());
+    // Older history reaching it: the list's copy takes over.
+    f.s.addPage(f.c, page({100}, f.mira));
+    CHECK(f.s.conversation(f.c).messages.size() == 3);
+    CHECK(f.s.findMessage(f.c, 100) == &f.s.conversation(f.c).messages.front());
+    CHECK(f.s.replies(f.c, 100)->size() == 2);
+}
+
+TEST("store: a saved message kept beside the history has its saved mark") {
+    Fixture f;
+    f.s.addPage(f.c, page({500, 600}, f.mira));
+    f.s.setSaved(f.c, 100, true, 0, 5); // before the message is loaded
+    f.s.setThreadRoot(f.c, msg(100, f.mira, "old"));
+    f.s.setThreadRoot(f.c, msg(200, f.mira, "not saved"));
+    CHECK(f.s.findMessage(f.c, 100)->saved);
+    CHECK_FALSE(f.s.findMessage(f.c, 200)->saved);
+}
+
+TEST("store: removing a detached thread root takes its replies, not a history message") {
+    Fixture f;
+    f.s.addPage(f.c, page({500, 600}, f.mira));
+    f.s.addMessage(f.c, msg(150, f.me, "reply", 100));
+    f.s.setThreadRoot(f.c, msg(100, f.mira, "old root"));
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    CHECK(f.s.removeMessage(f.c, 100));
+    CHECK_FALSE(f.s.findMessage(f.c, 100));
+    CHECK_FALSE(f.s.replies(f.c, 100));
+    CHECK(f.s.conversation(f.c).messages.size() == 2);
+    REQUIRE(r.log.size() == 1);
+    CHECK((r.log[0].kind == ChangeKind::Remove && r.log[0].thread == 0 && r.log[0].ts == 100));
+}
+
+TEST("store: a thread root in the history gets only its thread fields refreshed") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    Message root     = msg(100, f.mira, "server text");
+    root.replyCount  = 3;
+    root.latestReply = 180;
+    f.s.setThreadRoot(f.c, std::move(root));
+    const Message *held = f.s.findMessage(f.c, 100);
+    CHECK(held == &f.s.conversation(f.c).messages.front());
+    CHECK(held->replyCount == 3);
+    CHECK(held->latestReply == 180);
+    CHECK_STR(held->text, "hi");
+    CHECK_FALSE(f.s.replies(f.c, 100)); // no thread entry made for it
 }
 
 TEST("store: reactions, updates and removal notify with the ts") {
@@ -669,7 +934,7 @@ TEST("store slot: observers move to the new Store and hear Roster then Users") {
     const Store::ObserverId id = slot.observe(Store::kAnyConv, views.fn());
     b.observe(Store::kAnyConv, pinned.fn()); // b's own (a background workspace's)
     CHECK(&slot() == &a);
-    a.updateConversation(0, [](Conversation &) {});
+    a.updateConversation(0, [](Conversation &c) { c.topic += "!"; });
     REQUIRE(views.log.size() == 1);
     CHECK(views.log[0].kind == ChangeKind::Meta);
 
@@ -683,16 +948,16 @@ TEST("store slot: observers move to the new Store and hear Roster then Users") {
 
     // a's changes no longer reach the views; b's do, and b's own observer too.
     views.log.clear();
-    a.updateConversation(0, [](Conversation &) {});
+    a.updateConversation(0, [](Conversation &c) { c.topic += "!"; });
     CHECK(views.log.empty());
-    b.updateConversation(0, [](Conversation &) {});
+    b.updateConversation(0, [](Conversation &c) { c.topic += "!"; });
     CHECK(views.log.size() == 1);
     CHECK(pinned.log.size() == 1);
 
     // The slot's id unobserves wherever the observer lives now.
     slot.unobserve(id);
     views.log.clear();
-    b.updateConversation(0, [](Conversation &) {});
+    b.updateConversation(0, [](Conversation &c) { c.topic += "!"; });
     CHECK(views.log.empty());
     slot.setTarget(a); // nobody left to tell
     CHECK(views.log.empty());
@@ -720,7 +985,7 @@ TEST("store slot: an observer may unobserve itself while hearing the switch") {
     });
     slot.setTarget(b);
     CHECK(heard == 1); // Roster, then gone before Users
-    b.updateConversation(0, [](Conversation &) {});
+    b.updateConversation(0, [](Conversation &c) { c.topic += "!"; });
     CHECK(heard == 1);
 }
 
@@ -737,4 +1002,175 @@ TEST("backend: calls a service lacks default to nothing") {
     b.setPinned(0, 1, true);
     b.userTyping(0, 0);
     CHECK(s.conversationCount() == 0);
+}
+
+TEST("store: an edit or a read that changed nothing emits no Meta") {
+    Fixture f;
+    f.s.addMessage(f.c, msg(100, f.mira));
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    f.s.updateConversation(f.c, [](Conversation &c) { c.starred = false; }); // already
+    f.s.markRead(f.c, 100);
+    REQUIRE(r.log.size() == 1); // the read moved the cursor
+    f.s.markRead(f.c, 100);     // again: nothing new
+    f.s.markRead(f.c, 50);      // never backwards
+    CHECK(r.log.size() == 1);
+    f.s.updateConversation(f.c, [](Conversation &c) { c.starred = true; });
+    CHECK(r.log.size() == 2);
+    CHECK(r.log.back().kind == ChangeKind::Meta);
+}
+
+TEST("store: setSaved sets the flag, the reminder and the item with one Update") {
+    Fixture f;
+    f.s.addMessage(f.c, msg(100, f.mira));
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    f.s.setSaved(f.c, 100, true, 1900000000);
+    CHECK(f.s.findMessage(f.c, 100)->saved);
+    CHECK(f.s.reminderAt(f.c, 100) == 1900000000);
+    REQUIRE(f.s.findSaved(f.c, 100));
+    CHECK(f.s.findSaved(f.c, 100)->due == 1900000000);
+    CHECK(r.log.size() == 1);
+    f.s.setSaved(f.c, 100, true, 1900000000); // the same again: no news
+    CHECK(r.log.size() == 1);
+    f.s.setSaved(f.c, 100, false, 1900000000); // unsaved: the reminder goes too
+    CHECK_FALSE(f.s.findMessage(f.c, 100)->saved);
+    CHECK(f.s.reminderAt(f.c, 100) == 0);
+    CHECK_FALSE(f.s.findSaved(f.c, 100));
+    CHECK(r.log.size() == 2);
+}
+
+TEST("store: a reply also sent to the channel is one message in two lists") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    f.s.addBroadcast(f.c, msg(200, f.me, "both", 100));
+    const auto inThread  = [&] { return &f.s.replies(f.c, 100)->front(); };
+    const auto inChannel = [&] { return &f.s.conversation(f.c).messages.back(); };
+    REQUIRE(f.s.indexOf(f.c, 200, 100) == 0 && f.s.indexOf(f.c, 200) == 1);
+    CHECK(inThread()->threadTs == 100);
+    CHECK((!inChannel()->threadTs && inChannel()->extra->broadcastRoot == 100));
+    CHECK(f.s.findMessage(f.c, 100)->replyCount == 1);
+    // What changes on it shows in the thread as well.
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    CHECK(f.s.setReaction(f.c, 200, "tada", f.me, true));
+    CHECK((inThread()->reactions.size() == 1 && inChannel()->reactions.size() == 1));
+    r.log.clear();
+    f.s.setSaved(f.c, 200, true);
+    CHECK((inThread()->saved && inChannel()->saved));
+    REQUIRE(r.log.size() == 2); // each list's row
+    CHECK((r.log[0].thread == 100 && r.log[1].thread == 0));
+    CHECK((inThread()->threadTs == 100 && !inThread()->extra->broadcastRoot));
+    // The thread's again: the channel's copy stays the channel's.
+    f.s.addMessage(f.c, msg(200, f.me, "again", 100));
+    CHECK_STR(inThread()->text, "again");
+    CHECK((!inChannel()->threadTs && inChannel()->extra->broadcastRoot == 100));
+    // Off the channel's page only: the thread keeps its own, and the count.
+    CHECK(f.s.removeMessage(f.c, 200, false));
+    CHECK(f.s.indexOf(f.c, 200) == SIZE_MAX);
+    CHECK(f.s.indexOf(f.c, 200, 100) == 0);
+    CHECK(f.s.findMessage(f.c, 100)->replyCount == 1);
+}
+
+TEST("store: a broadcast reply whose channel copy came first still counts on its root") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    Message copy                = msg(200, f.me, "both");
+    copy.extras().broadcastRoot = 100;
+    std::vector<Message> polled;
+    polled.push_back(std::move(copy));
+    f.s.addPage(f.c, std::move(polled));
+    f.s.addBroadcast(f.c, msg(200, f.me, "both", 100));
+    CHECK(f.s.conversation(f.c).messages.size() == 2);
+    REQUIRE(f.s.replies(f.c, 100));
+    CHECK(f.s.replies(f.c, 100)->size() == 1);
+    CHECK(f.s.findMessage(f.c, 100)->replyCount == 1);
+    CHECK(f.s.findMessage(f.c, 100)->latestReply == 200);
+}
+
+TEST("store: trimHistory keeps the newest and every unread, drops quiet old threads") {
+    Fixture              f;
+    std::vector<Message> msgs;
+    for (Ts t = 1; t <= 300; ++t)
+        msgs.push_back(msg(t * 10, f.mira));
+    f.s.addPage(f.c, std::move(msgs));
+    f.s.markRead(f.c, 2900); // 10 unread: 2910..3000
+    REQUIRE(f.s.conversation(f.c).unread == 10);
+    // A quiet thread on an old root, a moving one on another old root, one
+    // on a root that stays.
+    f.s.addMessage(f.c, msg(15, f.mira, "quiet reply", 10));
+    f.s.addMessage(f.c, msg(5000, f.mira, "recent reply", 20));
+    f.s.addMessage(f.c, msg(2995, f.mira, "kept root's reply", 2990));
+    Recorder r;
+    f.s.observe(Store::kAnyConv, r.fn());
+    std::vector<Ts>     dropped;
+    // keep 5: but the 10 unread stay.
+    const size_t        gone = f.s.trimHistory(f.c, 5, 1000, &dropped);
+    const Conversation &c    = f.s.conversation(f.c);
+    CHECK(c.messages.size() == 10);
+    CHECK(c.messages.front().ts == 2910);
+    CHECK(c.unread == 10);
+    CHECK(c.hasMoreBefore);
+    CHECK(gone == 289 + 1); // 290 older ones but root 20 (kept beside its thread), reply 15
+    CHECK(f.s.replies(f.c, 10) == nullptr);     // quiet: gone
+    REQUIRE(f.s.replies(f.c, 20) != nullptr);   // still moving: stays
+    CHECK(f.s.findMessage(f.c, 20) != nullptr); // its root beside it
+    CHECK(f.s.replies(f.c, 2990) != nullptr);   // its root stays
+    CHECK(std::find(dropped.begin(), dropped.end(), 15) != dropped.end());
+    CHECK(std::find(dropped.begin(), dropped.end(), 10) != dropped.end());
+    CHECK(std::find(dropped.begin(), dropped.end(), 20) == dropped.end());
+    CHECK(dropped.size() == gone);
+    bool reset = false;
+    for (const Change &ch : r.log)
+        reset |= ch.kind == ChangeKind::Reset && ch.conv == f.c;
+    CHECK(reset);
+    // Nothing more to drop: no emit.
+    r.log.clear();
+    CHECK(f.s.trimHistory(f.c, 5, 1000) == 0);
+    CHECK(r.log.empty());
+}
+
+TEST("store: trimHistory leaves a pending send's conversation alone") {
+    Fixture              f;
+    std::vector<Message> msgs;
+    for (Ts t = 1; t <= 100; ++t)
+        msgs.push_back(msg(t * 10, f.mira));
+    f.s.addPage(f.c, std::move(msgs));
+    f.s.markRead(f.c, 1000);
+    Message mine = msg(2000, f.me, "sending");
+    mine.pending = true;
+    f.s.addMessage(f.c, std::move(mine));
+    CHECK(f.s.trimHistory(f.c, 5, 0) == 0);
+    CHECK(f.s.conversation(f.c).messages.size() == 101);
+}
+
+TEST("store: the idle sweep skips a watched conversation and a short one") {
+    Fixture      f;
+    Conversation other;
+    other.id         = "C2";
+    const ConvRef c2 = f.s.addConversation(std::move(other));
+    Conversation  small;
+    small.id         = "C3";
+    const ConvRef c3 = f.s.addConversation(std::move(small));
+    for (ConvRef ref : {f.c, c2}) {
+        std::vector<Message> msgs;
+        for (Ts t = 1; t <= Ts(Store::kTrimOver) + 10; ++t)
+            msgs.push_back(msg(t * 10, f.mira));
+        f.s.addPage(ref, std::move(msgs));
+        f.s.markRead(ref, 1'000'000);
+    }
+    f.s.addPage(c3, page({10, 20, 30}, f.mira));
+    f.s.markRead(c3, 1'000'000);
+    const Store::ObserverId shown = f.s.observe(f.c, [](const Change &) {});
+    CHECK(f.s.watched(f.c));
+    CHECK(!f.s.watched(c2));
+    std::vector<std::pair<ConvRef, Ts>> dropped;
+    f.s.trimIdleHistory(0, &dropped);
+    CHECK(f.s.conversation(f.c).messages.size() == Store::kTrimOver + 10);
+    CHECK(f.s.conversation(c2).messages.size() == Store::kTrimKeep);
+    CHECK(f.s.conversation(c3).messages.size() == 3);
+    CHECK(dropped.size() == Store::kTrimOver + 10 - Store::kTrimKeep);
+    CHECK(!dropped.empty() && dropped.front().first == c2);
+    f.s.unobserve(shown);
+    CHECK(!f.s.watched(f.c));
 }

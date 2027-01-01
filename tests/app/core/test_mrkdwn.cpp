@@ -1,6 +1,7 @@
 // The mrkdwn parser (offsets are bytes; they equal UTF-16 offsets for these
 // inputs except where noted), plus the layout view and bare URLs.
 #include "app/mrkdwn/link_labels.h"
+#include "app/mrkdwn/list_mark.h"
 #include "app/mrkdwn/mrkdwn.h"
 #include "support/test.h"
 #include "base/time.h"
@@ -106,6 +107,25 @@ TEST("mrkdwn: code fence keeps prose on the opening line") {
     CHECK(r.entities[0].kind == Kind::Pre);
     CHECK(r.entities[0].start == 2);
     CHECK(r.entities[0].length == 24);
+}
+
+TEST("mrkdwn: keepFenceHints keeps a Slack fence's one-word first line") {
+    const auto kept = [](std::string s) {
+        mrkdwn::keepFenceHints(s);
+        return s;
+    };
+    // Issue #287: a one-word opening line is code in Slack, not a hint.
+    CHECK_STR(kept("```SELECT\n  day\nFROM t```"), "```\nSELECT\n  day\nFROM t```");
+    CHECK_STR(mrkdwn::parse(kept("```SELECT\nFROM t```")).text, "\nSELECT\nFROM t");
+    // Every fence, and only openers: a closer followed by a word stays.
+    CHECK_STR(kept("```a\nb``` x ```c\nd```word\n"), "```\na\nb``` x ```\nc\nd```word\n");
+    // Nothing to keep: prose or nothing on the opening line, one-liners,
+    // an opener without a closer.
+    CHECK_STR(kept("```two words\nx```"), "```two words\nx```");
+    CHECK_STR(kept("```\nx```"), "```\nx```");
+    CHECK_STR(kept("```x```"), "```x```");
+    CHECK_STR(kept("```js\nno closer"), "```js\nno closer");
+    CHECK_STR(kept("plain"), "plain");
 }
 
 TEST("mrkdwn: code fence closed on the opening line") {
@@ -367,7 +387,9 @@ TEST("mrkdwn: date token long and time formats") {
     CHECK_STR(r.text, "Sunday, March 15, 2020 2:34 PM");
     const int64_t now = base::nowSecs();
     r = mrkdwn::parse("<!date^" + std::to_string(now - 120) + "^{date_pretty}, {ago}|fb>");
-    CHECK_STR(r.text, "Today, 2 minutes ago");
+    // Yesterday in the first two minutes after midnight.
+    const bool today = base::localDay(now - 120) == base::localDay(now);
+    CHECK_STR(r.text, today ? "Today, 2 minutes ago" : "Yesterday, 2 minutes ago");
 }
 
 TEST("mrkdwn: resolveTokens expands a date token") {
@@ -548,6 +570,26 @@ TEST("mrkdwn: bare URLs become links, trimmed of sentence punctuation") {
     CHECK(r.entities[1].kind == Kind::Link);
 }
 
+TEST("mrkdwn: bareUrls finds the URLs a parser would link, for the composer") {
+    const std::string text = "a https://x.test/p?q=1, then http://y.test/(b) and mailto: no";
+    const auto        r    = mrkdwn::bareUrls(text);
+    REQUIRE(r.size() == 2); // http(s) only: a mailto: is no bare link
+    CHECK_STR(text.substr(r[0].from, r[0].to - r[0].from), "https://x.test/p?q=1");
+    CHECK_STR(text.substr(r[1].from, r[1].to - r[1].from), "http://y.test/(b)");
+    // The same ranges the parser links: one source of truth for both.
+    const Rich parsed = mrkdwn::parse(text);
+    REQUIRE(parsed.entities.size() == 2);
+    for (size_t i = 0; i < r.size(); ++i) {
+        CHECK(parsed.entities[i].start == r[i].from);
+        CHECK(parsed.entities[i].start + parsed.entities[i].length == r[i].to);
+    }
+    // A trailing period, a closing parenthesis without one, and a bare scheme.
+    CHECK(mrkdwn::bareUrls("see https://x.test.").front().to == 4 + 14);
+    CHECK(mrkdwn::bareUrls("https://x.test)").front().to == 14);
+    CHECK(mrkdwn::bareUrls("just https:// here").empty());
+    CHECK(mrkdwn::bareUrls("nothing").empty());
+}
+
 TEST("mrkdwn: crafted input stays bounded") {
     std::string s;
     for (int i = 0; i < 200; ++i)
@@ -589,6 +631,110 @@ TEST("mrkdwn: blocks split paragraphs, code, quotes and list items") {
     CHECK(bl[6].kind == mrkdwn::BlockKind::Paragraph);
     CHECK_FALSE(bl[6].quoted);
     CHECK_STR(text(bl[6]), "after");
+}
+
+TEST("mrkdwn: nested list levels and markers (issue #213)") {
+    auto marks = [](std::string_view text) {
+        const auto  r  = mrkdwn::parse(text);
+        const auto  bl = mrkdwn::blocks(r);
+        std::string s;
+        for (const auto &b : bl) {
+            if (b.kind != mrkdwn::BlockKind::ListItem) {
+                s += "|P";
+                continue;
+            }
+            s += "|" + std::to_string(b.indent) + mrkdwn::listMarkerText(b) +
+                 r.text.substr(b.markerEnd, b.end - b.markerEnd);
+        }
+        return s;
+    };
+    // The official client's fallback, as stored for a real 5-level message.
+    CHECK_STR(
+        marks(
+            "\xE2\x80\xA2 level A\n    \xE2\x97\xA6 level B\n        \xE2\x96\xAA\xEF\xB8\x8E "
+            "level "
+            "C\n            \xE2\x80\xA2 level D\n                \xE2\x97\xA6 level F"
+        ),
+        "|0\xE2\x80\xA2level A|1\xE2\x97\xA6level B|2\xE2\x96\xAAlevel C|3\xE2\x80\xA2level "
+        "D|4\xE2\x97\xA6level F"
+    );
+    // The official client's fallback: 4 spaces a level, ▪ with VS15.
+    CHECK_STR(
+        marks("\xE2\x80\xA2 a\n    \xE2\x97\xA6 b\n        \xE2\x96\xAA\xEF\xB8\x8E c"),
+        "|0\xE2\x80\xA2"
+        "a|1\xE2\x97\xA6"
+        "b|2\xE2\x96\xAA"
+        "c"
+    );
+    // msga's own fallback ("•" at every level) and 2-space Markdown nesting.
+    CHECK_STR(
+        marks("\xE2\x80\xA2 a\n    \xE2\x80\xA2 b\n        \xE2\x80\xA2 c\n\xE2\x80\xA2 d"),
+        "|0\xE2\x80\xA2"
+        "a|1\xE2\x97\xA6"
+        "b|2\xE2\x96\xAA"
+        "c|0\xE2\x80\xA2"
+        "d"
+    );
+    CHECK_STR(
+        marks("- a\n  - b\n    - c\n      - d"),
+        "|0\xE2\x80\xA2"
+        "a|1\xE2\x97\xA6"
+        "b|2\xE2\x96\xAA"
+        "c|3\xE2\x80\xA2"
+        "d"
+    );
+    // Numbers by level: 1. / a. / i., whether the text says digits or letters.
+    CHECK_STR(marks("1. a\n    1. b\n    2. c\n        3. d"), "|01.a|1a.b|1b.c|2iii.d");
+    CHECK_STR(marks("1. a\n    b. b\n        iv. c"), "|01.a|1b.b|2iv.c");
+    // Indented words ending in "." are not markers; a paragraph ends the run.
+    CHECK_STR(marks("1. a\n    note. x"), "|01.a|P");
+    CHECK_STR(
+        marks("    \xE2\x80\xA2 a\ntext\n\xE2\x80\xA2 b"),
+        "|0\xE2\x80\xA2"
+        "a|P|0\xE2\x80\xA2"
+        "b"
+    );
+}
+
+TEST("mrkdwn: listMark finds an item's marker, of those the caller takes") {
+    const auto is =
+        [](std::string_view line, unsigned marks, uint32_t indent, uint32_t end, int n) {
+            const mrkdwn::ListMark m = mrkdwn::listMark(line, marks);
+            return m.indent == indent && m.end == end && m.number == n;
+        };
+    CHECK(is("- a", 0, 0, 2, -1));
+    CHECK(is("  12. a", 0, 2, 6, 12));
+    CHECK(is("1. ", 0, 0, 3, 1)); // nothing in it yet
+    CHECK(is("123456789. a", 0, 0, 11, 123456789));
+    for (const char *line : {"", "-", "-a", "1.", "1.5", "2026", ". a", "1234567890. a", "a - b"})
+        CHECK(!mrkdwn::listMark(line, ~0u));
+    const struct {
+        const char *line;
+        unsigned    mark;
+    } kAsked[] = {
+        {"* a", mrkdwn::kStarMark},
+        {"+ a", mrkdwn::kPlusMark},
+        {"\xE2\x80\xA2 a", mrkdwn::kDotMark},
+        {"\xE2\x97\xA6 a", mrkdwn::kNestedMark},
+        {"\xE2\x96\xAA a", mrkdwn::kNestedMark},
+        {"\xE2\x96\xAA\xEF\xB8\x8E a", mrkdwn::kNestedMark},
+        {"1) a", mrkdwn::kParenMark},
+        {"  ii. a", mrkdwn::kLetterMark},
+        {"\t- a", mrkdwn::kTabBlanks},
+        {"-\ta", mrkdwn::kTabBlanks},
+    };
+    for (const auto &k : kAsked) {
+        CHECK(mrkdwn::listMark(k.line, k.mark));
+        CHECK(!mrkdwn::listMark(k.line, ~k.mark));
+    }
+    CHECK_STR(mrkdwn::listMark("  ii. a", mrkdwn::kLetterMark).letters, "ii");
+    CHECK(!mrkdwn::listMark("ii. a", ~0u)); // not indented: a word
+    // The box is the marker's only for a caller that draws one.
+    CHECK(is("  - [ ] a", mrkdwn::kCheckMark, 2, 8, -1));
+    CHECK(mrkdwn::listMark("- [ ] a", mrkdwn::kCheckMark).check == ' ');
+    CHECK(mrkdwn::listMark("- [x] a", mrkdwn::kCheckMark).check == 'x');
+    CHECK(is("- [x] a", 0, 0, 2, -1));
+    CHECK(is("- [y] a", mrkdwn::kCheckMark, 0, 2, -1));
 }
 
 TEST("mrkdwn: the fixture's quote-in-the-middle message") {

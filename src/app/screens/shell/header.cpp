@@ -1,9 +1,11 @@
 #include "screens/shell/header.h"
+#include "screens/shell/header_jobs.h"
 
 #include "base/i18n.h"
 #include "base/str.h"
 #include "base/utf8.h"
 #include "gfx/icons_generated.h"
+#include "prim/sort.h"
 #include "screens/common/user_search.h"
 #include "screens/shell/nav_chrome.h"
 #include "screens/shell/session_dialogs.h"
@@ -20,6 +22,12 @@ using model::ConvRef;
 using model::kNoConv;
 
 namespace shell {
+
+#ifdef __APPLE__
+// The macOS unified header's side columns: room for the members button
+// beside the three icons (and the jobs, when there are any).
+constexpr float kActionsW = 200;
+#endif
 
 // ── Header parts ────────────────────────────────────────────────────────────
 
@@ -182,7 +190,7 @@ public:
         byName.reserve(ids.size());
         for (model::UserRef u : ids)
             byName.emplace_back(utf8::foldCase(st.user(u).label()), u);
-        std::sort(byName.begin(), byName.end(), [](const auto &a, const auto &b) {
+        prim::sort(byName.begin(), byName.end(), [](const auto &a, const auto &b) {
             return a.first < b.first;
         });
         // A member: the name ("(you)" for me) over the handle and title.
@@ -191,12 +199,9 @@ public:
         for (const auto &[name, u] : byName) {
             const model::User &user = st.user(u);
             const std::string  label(user.label());
-            BrowseList::Item   it;
-            it.id     = user.id;
-            it.avatar = user.avatar;
-            it.title  = u == st.me ? i18n::arg(tr("%1 (you)"), label) : label;
-            if (!user.name.empty() && user.name != label)
-                it.subtitle = "@" + user.name;
+            BrowseList::Item   it = userItem(user, label);
+            if (u == st.me)
+                it.title = i18n::arg(tr("%1 (you)"), label);
             if (!user.title.empty())
                 it.subtitle += (it.subtitle.empty() ? "" : " \xC2\xB7 ") + user.title;
             it.searchKey = screens::userSearchKey(user, true);
@@ -292,10 +297,10 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     // The macOS unified header, which Shell puts in the title bar: the name centred in the window
     // between a blank column and the actions, both 200 px wide (room for the members button beside
     // the three icons), over the title bar's bottom rule.
-    constexpr float kActionsW = 200;
     style().row().margins(0, 0, 0, 1);
     setBackground(C::Surface);
-    add<View>()->style().width(kActionsW).noShrink();
+    _blank = add<View>();
+    _blank->style().width(kActionsW).noShrink();
     View *heading = add<View>();
     heading->style().row().flex(1).items(Align::Center);
     heading->add<View>()->style().flex(1);
@@ -303,6 +308,7 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     actions->style().row().width(kActionsW).padding(0, 0, 8, 0).spacing(2).noShrink();
     actions->style().items(Align::Center);
     actions->add<View>()->style().flex(1);
+    _actions = actions;
 #else
     style().row().height(48).padding(16, 0, 8, 0).spacing(8).items(Align::Center).noShrink();
     View *heading = this, *actions = this;
@@ -311,7 +317,7 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     _avatar = heading->add<HeaderAvatar>();
     _avatar->setVisible(false);
     _avatar->onClick = [this] {
-        if (_avatar->isGroup() && _ctx.backend.capabilities().memberList)
+        if (_avatar->isGroup() && _ctx.backend().capabilities().memberList)
             openMembers(_avatar->windowRect());
     };
 #ifdef __APPLE__
@@ -327,6 +333,10 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     _title->setMaxLines(1);
     _title->style().flex(1).shrink = 1;
 #endif
+    // The jobs: after the name (its flex pushes them to the actions); on
+    // macOS first among the actions.
+    _jobs = actions->add<JobsButton>(ctx);
+    _jobs->style().margins(0, 0, 4, 0);
     auto *members = actions->add<MembersButton>();
     members->style().margins(0, 0, 2, 0);
     members->onClick = [this, members] { openMembers(members->windowRect()); };
@@ -345,7 +355,7 @@ ConvHeader::ConvHeader(screens::Context &ctx, Avatars &avatars) : _ctx(ctx), _av
     _star->style().margins(0, 0, 2, 0);
     _star->onClick = [this] {
         if (_conv != kNoConv)
-            _ctx.backend.setStarred(_conv, !_ctx.store().conversation(_conv).starred);
+            _ctx.backend().setStarred(_conv, !_ctx.store().conversation(_conv).starred);
     };
     auto *search =
         actions->add<GlyphButton>(Icon::Search, 32, 16, C::FormIcon, tr("Search messages"));
@@ -375,7 +385,47 @@ int ConvHeader::avatarPresence() const {
 
 void ConvHeader::show(ConvRef conv) {
     _conv = conv;
+    _jobs->setConv(conv);
     refresh();
+}
+
+void ConvHeader::layout() {
+    // The jobs' form for the room there is: the name gives way first, down
+    // to 120 px (or its own width), then the jobs fold.
+    if (_jobs->visible()) {
+        const float titleMin = std::min(std::ceil(_title->measure(kInf, kInf).w), 120.f);
+#ifdef __APPLE__
+        // The name stays centred: both side columns grow by the jobs' width.
+        const float room = (width() - 2 * kActionsW - titleMin) / 2 - 4;
+        _jobs->setForm(_jobs->fit(room));
+        const float w = kActionsW + _jobs->widthOf(_jobs->form()) + 4;
+        if (_blank->currentStyle().w != w) {
+            _blank->style().width(w);
+            _actions->style().width(w);
+        }
+#else
+        const Style &st   = currentStyle();
+        float        used = st.pad.l + st.pad.r + titleMin + 4; // the jobs' margin
+        int          n    = 0;
+        for (size_t i = 0; i < childCount(); ++i) {
+            View *c = child(i);
+            if (c == _title || c == _jobs || !c->visible())
+                continue;
+            used +=
+                c->measure(kInf, kInf).w + c->currentStyle().margin.l + c->currentStyle().margin.r;
+            ++n;
+        }
+        used += float(n + 1) * st.gap; // between them, the name and the jobs
+        _jobs->setForm(_jobs->fit(width() - used));
+#endif
+    }
+#ifdef __APPLE__
+    else if (_blank->currentStyle().w != kActionsW) {
+        _blank->style().width(kActionsW);
+        _actions->style().width(kActionsW);
+    }
+#endif
+    View::layout();
 }
 
 void ConvHeader::refresh() {
@@ -383,7 +433,7 @@ void ConvHeader::refresh() {
         return;
     const auto &st   = _ctx.store();
     const auto &c    = st.conversation(_conv);
-    const auto  caps = _ctx.backend.capabilities();
+    const auto  caps = _ctx.backend().capabilities();
     _title->setText(convTitle(st, _conv));
     _star->setVisible(true);
     _star->setStarred(c.starred);
@@ -410,7 +460,7 @@ void ConvHeader::refresh() {
         // connected, and for any peer that can't be reached (an agent
         // session that is gone: presenceOf).
         const bool self = c.dmUser == st.me;
-        const auto sp   = _ctx.backend.selfPresence();
+        const auto sp   = _ctx.backend().selfPresence();
         a->setPresence(
             Avatar::presenceOf(&u, caps.presence, self && sp.phantomAway()),
             C::BadgeText // the header dot's ring is white
@@ -429,7 +479,7 @@ void ConvHeader::refresh() {
         // conversations.list leaves a renamed group DM's members out: ask once
         // (the backend files them into the conversation, which repaints this).
         if (caps.memberList && c.members.empty() && _membersAsked.insert(c.id).second)
-            _ctx.backend.loadMembers(_conv, [](std::vector<model::UserRef>, std::string) {});
+            _ctx.backend().loadMembers(_conv, [](std::vector<model::UserRef>, std::string) {});
         std::vector<std::shared_ptr<const gfx::Bitmap>> pics;
         std::vector<std::string_view>                   names;
         for (model::UserRef u : c.members)
@@ -462,7 +512,7 @@ void ConvHeader::openMembers(RectF anchor) {
     // token, so the token dies with it.
     auto token    = std::make_shared<int>(0);
     raw->onClosed = [token] {};
-    _ctx.backend.loadMembers(
+    _ctx.backend().loadMembers(
         _conv,
         [raw, weak = std::weak_ptr<int>(token)](std::vector<model::UserRef> ids, std::string err) {
             if (weak.expired())
@@ -499,15 +549,29 @@ public:
         label->setText(std::move(t));
         fit();
     }
+    // The text size changed: the width was measured at the old one.
+    void styleChanged() override {
+        fit();
+        Clickable::styleChanged();
+    }
     // Sized with the bold face, so a tab never shifts when it activates; the
     // title elides past 240 px.
     void fit() {
         Label       probe(label->text(), Font::TabBold);
         const float w = std::min(240.f, std::ceil(probe.measure(kInf, kInf).w));
         label->style().width(w);
-        style().padding(lead(), 0, 10, 0).width(lead() + w + 10);
+        full = lead() + w + 10;
+        applyWidth();
     }
-    void setActive(bool on) {
+    // Compact: the icon alone, its text as the tooltip (a narrow strip).
+    void setCompact(bool on) {
+        if (on == compact || !hasIcon)
+            return;
+        compact = on;
+        applyWidth();
+    }
+    float width() const { return compact ? 10 + 15 + 10 : full; }
+    void  setActive(bool on) {
         active = on;
         label->setFont(on ? Font::TabBold : Font::Control);
         label->setColor(on ? C::Text : C::TextMuted);
@@ -529,7 +593,15 @@ public:
     Icon   icon;
     bool   hasIcon;
     Label *label;
-    bool   active = false;
+    bool   active = false, compact = false;
+    float  full = 0; // the width with its text
+
+private:
+    void applyWidth() {
+        label->setVisible(!compact);
+        setTooltip(compact ? label->text() : std::string());
+        style().padding(lead(), 0, 10, 0).width(width());
+    }
 };
 
 } // namespace
@@ -611,6 +683,51 @@ void TabStrip::paintOver(gfx::Painter &p) {
 ConvTabs::ConvTabs() {
     addTab(Icon::MessageCircle, tr("Messages"));
     addTab(Icon::StickyNotePlus, tr("Add canvas"));
+    addTab(Icon::Paperclip, tr("Files"));
+    addTab(Icon::Bookmark, tr("Bookmarks"));
+    addTab(Icon::Zap, tr("Workflows"));
+    _tabs[kFiles]->setVisible(false);
+    _tabs[kBookmarks]->setVisible(false);
+    _tabs[kWorkflows]->setVisible(false);
+    _tabs[kBookmarks]->onClick = [this] {
+        if (onBookmarks)
+            onBookmarks();
+    };
+    _tabs[kWorkflows]->onClick = [this] {
+        if (onWorkflows)
+            onWorkflows();
+    };
+}
+
+void ConvTabs::setWorkflows(bool visible) {
+    _tabs[kWorkflows]->setVisible(visible);
+}
+
+void ConvTabs::setFiles(bool visible) {
+    _tabs[kFiles]->setVisible(visible);
+    if (!visible && _active == kFiles)
+        setActive(kMessages);
+}
+
+void ConvTabs::setBookmarks(bool visible) {
+    _tabs[kBookmarks]->setVisible(visible);
+}
+
+void ConvTabs::layout() {
+    // Too narrow for every tab with its text: Files, Bookmarks and Workflows
+    // show their icons alone.
+    float need = 16;
+    for (View *v : _tabs)
+        if (v->visible())
+            need += static_cast<Tab *>(v)->full + 4;
+    const bool compact = need > width();
+    for (int i : {kFiles, kBookmarks, kWorkflows})
+        static_cast<Tab *>(_tabs[size_t(i)])->setCompact(compact);
+    TabStrip::layout();
+}
+
+bool ConvTabs::compact() const {
+    return static_cast<Tab *>(_tabs[kFiles])->compact;
 }
 
 void ConvTabs::setCanvas(bool visible, bool hasCanvas, std::string title) {
@@ -621,8 +738,8 @@ void ConvTabs::setCanvas(bool visible, bool hasCanvas, std::string title) {
         hasCanvas ? (title.empty() ? std::string(tr("Untitled")) : std::move(title))
                   : std::string(tr("Add canvas"))
     );
-    if (!visible && _active == 1)
-        setActive(0); // can't stay on a hidden tab
+    if (!visible && _active == kCanvas)
+        setActive(kMessages); // can't stay on a hidden tab
 }
 
 } // namespace shell

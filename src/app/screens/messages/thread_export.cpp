@@ -14,6 +14,8 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 using i18n::arg;
 using i18n::tr;
@@ -34,17 +36,17 @@ struct Raw { // what a transcript entry needs, copied out of the Store
 };
 
 struct Export {
-    Context                  &ctx;
-    ConvRef                   conv;
-    Ts                        root;
-    std::string               convId, title, path;
-    std::function<void(bool)> done;
-    int                       job      = 0;
-    model::Store::ObserverId  observer = 0;
-    bool                      over     = false; // failed, or handed to the worker
-    std::vector<Raw>          raw;
-    std::vector<std::string>  entries; // resolved transcript blocks, oldest first
-    size_t                    next = 0;
+    Context                 &ctx;
+    ConvRef                  conv;
+    Ts                       root;
+    std::string              convId, title, path;
+    prim::Fn<void(bool)>     done;
+    int                      job      = 0;
+    model::Store::ObserverId observer = 0;
+    bool                     over     = false; // failed, or handed to the worker
+    std::vector<Raw>         raw;
+    std::vector<std::string> entries; // resolved transcript blocks, oldest first
+    size_t                   next = 0;
 
     Export(Context &c, ConvRef cv, Ts r) : ctx(c), conv(cv), root(r) {}
     // The backend dropped its callback (its workspace closed, or the app is
@@ -90,7 +92,7 @@ void collect(Export &x) {
                 msgs.push_back(&m);
     // Bulletproof against pagination quirks: the root, repeated on every
     // page, is deduplicated, and all is re-sorted by time.
-    std::stable_sort(msgs.begin(), msgs.end(), [](auto *a, auto *b) { return a->ts < b->ts; });
+    prim::sort(msgs.begin(), msgs.end(), [](auto *a, auto *b) { return a->ts < b->ts; });
     msgs.erase(
         std::unique(msgs.begin(), msgs.end(), [](auto *a, auto *b) { return a->ts == b->ts; }),
         msgs.end()
@@ -195,12 +197,12 @@ std::string threadExportTitle(const Store &st, ConvRef conv) {
 }
 
 void exportThread(
-    Context                  &ctx,
-    ConvRef                   conv,
-    Ts                        root,
-    std::string               title,
-    std::string               path,
-    std::function<void(bool)> done
+    Context             &ctx,
+    ConvRef              conv,
+    Ts                   root,
+    std::string          title,
+    std::string          path,
+    prim::Fn<void(bool)> done
 ) {
     if (conv >= ctx.store().conversationCount() || !root || path.empty()) {
         if (done)
@@ -228,7 +230,7 @@ void exportThread(
         if (ch.kind == model::ChangeKind::Roster && !s->valid())
             s->fail("the workspace changed");
     });
-    ctx.backend.loadThread(conv, root, [x](bool ok, const std::string &err) {
+    ctx.backend().loadThread(conv, root, [x](bool ok, const std::string &err) {
         if (x->over)
             return;
         if (!ok) {

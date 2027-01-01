@@ -39,6 +39,13 @@ ThreadPanel::ThreadPanel(Context &ctx) : _ctx(ctx) {
     auto *header = add<View>();
     header->style().row().height(48).padding(16, 0, 8, 0).spacing(8).items(Align::Center);
     header->style().noShrink();
+    // Over the messages (a narrow window, or dragged full): back to them.
+    _back = header->add<RoundButton>(gfx::Icon::ChevronLeft, tr("Close thread"));
+    _back->setVisible(false);
+    _back->onClick = [this] {
+        if (_ctx.closeThread)
+            _ctx.closeThread();
+    };
     // The title keeps its width; a narrow header shortens the link chip
     // ("…") instead of squeezing "Thread".
     header->add<Label>(tr("Thread"), Font::BodyBold)->style().noShrink();
@@ -53,7 +60,7 @@ ThreadPanel::ThreadPanel(Context &ctx) : _ctx(ctx) {
     _linkChip->setVisible(false);
     _linkChip->onClick = [this] {
         if (_ctx.agentLinkAction && root())
-            _ctx.agentLinkAction(conversation(), root(), Context::AgentLinkAction::OpenSource);
+            _ctx.agentLinkAction(conversation(), root(), Context::AgentLinkAction::OpenSource, {});
     };
     _mute          = header->add<RoundButton>(gfx::Icon::Bell, tr("Mute thread"));
     _mute->onClick = [this] { toggleMuted(); };
@@ -66,8 +73,8 @@ ThreadPanel::ThreadPanel(Context &ctx) : _ctx(ctx) {
         if (onOpenAsSession && root())
             onOpenAsSession(conversation(), root());
     };
-    auto *close    = header->add<RoundButton>(gfx::Icon::X, tr("Close thread"));
-    close->onClick = [this] {
+    _close          = header->add<RoundButton>(gfx::Icon::X, tr("Close thread"));
+    _close->onClick = [this] {
         if (_ctx.closeThread)
             _ctx.closeThread();
     };
@@ -97,9 +104,9 @@ void ThreadPanel::show(ConvRef conv, Ts root) {
     // (relayed by the session), or a side conversation branched off it
     // (/btw), which is also a session of its own. A subagent that hasn't
     // started yet takes nothing: no composer.
-    const bool agent    = conv != model::kNoConv && _ctx.backend.capabilities().agentSessions;
-    const bool readOnly = agent && !_ctx.backend.threadAcceptsReplies(conv, root);
-    _openSession->setVisible(agent && _ctx.backend.threadOpensAsSession(conv, root));
+    const bool agent    = conv != model::kNoConv && _ctx.backend().capabilities().agentSessions;
+    const bool readOnly = agent && !_ctx.backend().threadAcceptsReplies(conv, root);
+    _openSession->setVisible(agent && _ctx.backend().threadOpensAsSession(conv, root));
     if (_composer) {
         _composer->setVisible(!readOnly);
         _composer->setEnabled(!readOnly);
@@ -130,6 +137,11 @@ ui::View *ThreadPanel::setComposer(std::unique_ptr<ui::View> composer) {
 ui::View *ThreadPanel::setTyping(std::unique_ptr<ui::View> typing) {
     _typingSlot->clearChildren();
     return typing ? _typingSlot->adopt(std::move(typing)) : nullptr;
+}
+
+void ThreadPanel::setBackShown(bool on) {
+    _back->setVisible(on);
+    _close->setVisible(!on);
 }
 
 void ThreadPanel::toggleMuted() {
@@ -169,7 +181,7 @@ void ThreadPanel::setBroadcastBlocked(bool blocked) {
 void ThreadPanel::refreshBroadcast() {
     // Only a channel thread has a channel to also send the reply to.
     const ConvRef c    = conversation();
-    const bool    show = c != model::kNoConv && _ctx.backend.capabilities().replyBroadcast &&
+    const bool    show = c != model::kNoConv && _ctx.backend().capabilities().replyBroadcast &&
                          !_ctx.store().conversation(c).isDirect();
     _broadcastRow->setVisible(show);
     _broadcast->setEnabled(show && !_blocked);
@@ -184,20 +196,16 @@ void ThreadPanel::downloadThread() {
     if (conv == model::kNoConv || !rt)
         return;
     // Taken now: the export may outlive this panel and its thread.
-    std::string          title = threadExportTitle(_ctx.store, conv);
-    plat::FileDialogDesc d;
-    d.mode          = plat::FileDialogDesc::Mode::Save;
-    d.title         = tr("Save thread");
-    d.initialDir    = _ctx.app.platform().standardDir(plat::StandardDir::Home);
-    d.suggestedName = str::concat({"thread-", base::isoDate(model::tsSecs(rt)), ".txt"});
-    Context &ctx    = _ctx; // owned by main: outlives the panel
-    fileDialog(
+    std::string title = threadExportTitle(_ctx.store, conv);
+    Context    &ctx   = _ctx; // owned by main: outlives the panel
+    saveFile(
         ctx,
-        std::move(d),
-        [&ctx, conv, rt, title = std::move(title)](std::vector<std::string> paths) mutable {
-            if (!paths.empty() && !paths[0].empty())
-                exportThread(ctx, conv, rt, std::move(title), std::move(paths[0]));
-        }
+        str::concat({"thread-", base::isoDate(model::tsSecs(rt)), ".txt"}),
+        [&ctx, conv, rt, title = std::move(title)](std::string path) mutable {
+            if (!path.empty())
+                exportThread(ctx, conv, rt, std::move(title), std::move(path));
+        },
+        tr("Save thread")
     );
 }
 

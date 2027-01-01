@@ -4,16 +4,21 @@
 #include "app/llm/voice_input.h"
 #include "app/model/jobs.h"
 #include "app/mrkdwn/emoji.h"
+#include "app/mrkdwn/list_mark.h"
 #include "app/spell/spell.h"
 #include "app/mrkdwn/mrkdwn.h"
+#include "app/mrkdwn/smileys.h"
 #include "base/file.h"
 #include "base/i18n.h"
 #include "base/mime.h"
+#include "base/process.h"
 #include "base/str.h"
 #include "base/time.h"
 #include "base/utf8.h"
 #include "gfx/icons_generated.h"
+#include "app/screens/messages/message_list_model.h"
 #include "screens/common/file_dialogs.h"
+#include "screens/common/mention_rank.h"
 #include "screens/shell/composer_popups.h"
 #include "screens/shell/nav_chrome.h"
 #include "screens/shell/shell_text.h"
@@ -25,11 +30,16 @@
 #include "app/screens/messages/image_cache.h"
 #endif
 
+#include <cctype>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include "prim/fn.h"
+#include "prim/sort.h"
+#include "ui/form_factor.h"
 
 using namespace ui;
+namespace mention = screens::mention;
 using gfx::Icon;
 using i18n::tr;
 
@@ -207,7 +217,7 @@ std::string toMrkdwn(std::string_view text, const std::vector<TextEdit::Run> &ru
 
 // ── Drafts ──────────────────────────────────────────────────────────────────
 
-void DraftStash::setStoreOf(std::function<model::Store *(const std::string &)> fn) {
+void DraftStash::setStoreOf(prim::Fn<model::Store *(const std::string &)> fn) {
     _storeOf = std::move(fn);
 }
 
@@ -316,7 +326,7 @@ void DraftStash::appendText(const std::string &scope, Key k, std::string_view ad
 
 class UndoPill final : public Popup {
 public:
-    explicit UndoPill(std::function<void()> undo) : _undo(std::move(undo)) {
+    explicit UndoPill(prim::Fn<void()> undo) : _undo(std::move(undo)) {
         setModal(false);
         setCard(false);
         setPaintOutset(8);
@@ -374,19 +384,20 @@ private:
         };
         const text::Style base = ui::pxFont(12, text::Weight::Regular, ui::color(C::TooltipText));
         text::Style       dim = base, bold = base;
-        dim.color              = ui::color(C::OnDarkDim);
-        bold.weight            = text::Weight::Bold;
-        bold.underline         = hovered();
+        dim.color      = ui::color(C::OnDarkDim);
+        bold.weight    = text::Weight::Bold;
+        bold.underline = hovered();
         // The native key hint for Shortcut::UndoSend ("Ctrl+Z", "⌘Z").
-        const std::string hint = " " + shortcuts::nativeKeys(shortcuts::Id::UndoSend);
-        _a                     = line(tr("Message sent"), base);
-        _dot                   = line("\xC2\xB7", dim);
-        _u                     = line(tr("Undo"), bold);
-        _k                     = line(hint, dim);
-        _w = 12 + _a->width() + 8 + _dot->width() + 8 + _u->width() + _k->width() + 12;
-        _h = 7 + std::max(_a->height(), _u->height()) + 7;
+        const std::string hint =
+            ui::kMobile ? std::string() : " " + shortcuts::nativeKeys(shortcuts::Id::UndoSend);
+        _a   = line(tr("Message sent"), base);
+        _dot = line("\xC2\xB7", dim);
+        _u   = line(tr("Undo"), bold);
+        _k   = line(hint, dim);
+        _w   = 12 + _a->width() + 8 + _dot->width() + 8 + _u->width() + _k->width() + 12;
+        _h   = 7 + std::max(_a->height(), _u->height()) + 7;
     }
-    std::function<void()>         _undo;
+    prim::Fn<void()>              _undo;
     std::unique_ptr<text::Layout> _a, _dot, _u, _k;
     float                         _w = 0, _h = 0, _scale = 0;
 };
@@ -516,6 +527,39 @@ Composer::Composer(screens::Context &ctx, DraftStash &drafts) : _ctx(ctx), _draf
     box->style().padding(1); // the contents sit inside the 1-px border
     _box = box;
 
+    // ── Featured workflows ──────────────────────────────────────────────────
+    // The bar, in the box's place: [▶ name] … then "Send a message" at the
+    // end, in a box of the editor's look.
+    _wfBar = add<View>();
+    _wfBar->setBackground(C::FormBg, 8);
+    _wfBar->setBorder(C::FieldBorder);
+    _wfBar->style().row().padding(12, 10, 12, 10).spacing(8).items(Align::Center);
+    _wfBarButtons = _wfBar->add<View>();
+    _wfBarButtons->style().row().spacing(8).items(Align::Center).flex(1);
+    _wfBarButtons->setClipChildren(true); // more than fit: the rest stays in the Workflows tab
+    auto *write = _wfBar->add<Button>(tr("Send a message"), Button::Kind::Ghost);
+    write->setIcon(Icon::MessageCircle);
+    write->setIconSize(16);
+    write->style().noShrink();
+    _wfWrite       = write;
+    write->onClick = [this] {
+        showEditor(true);
+        _edit->focus();
+    };
+    _wfBar->setVisible(false);
+    // The strip, atop the editor once "Send a message" was chosen: the same
+    // buttons (outlined), and × back to the bar.
+    _wfStrip = box->add<View>();
+    _wfStrip->style().row().padding(10, 6, 8, 6).spacing(8).items(Align::Center);
+    _wfStripButtons = _wfStrip->add<View>();
+    _wfStripButtons->style().row().spacing(8).items(Align::Center).flex(1);
+    _wfStripButtons->setClipChildren(true);
+    auto *back = _wfStrip->add<GlyphButton>(Icon::X, 24, 14, C::ComposerIcon, tr("Close"));
+    back->setLook({C::None, C::FormHighlightStrong, C::FormHighlightStrong, C::None, 3});
+    back->setFocusable(false);
+    back->onClick = [this] { showEditor(false); };
+    _wfStrip->setVisible(false);
+
     // ── Formatting toolbar ──────────────────────────────────────────────────
     auto *toolbar = box->add<View>();
     toolbar->style().row().height(32).padding(8, 2, 8, 2).spacing(4).items(Align::Center);
@@ -573,6 +617,13 @@ Composer::Composer(screens::Context &ctx, DraftStash &drafts) : _ctx(ctx), _draf
     _edit->setPlainPaste(true);                // pasted rich text arrives as plain
     _edit->setLinkBackground(C::AccentSubtle); // mention / channel / GIF pills
     _edit->onChange = [this] {
+        // A link change of ours (linkify, a link placed or taken away) is no
+        // edit: nothing below cares, and linkify() must not see itself.
+        if (_linkifying)
+            return;
+        closeLinkChip(); // the text moved under it
+        linkify();       // a typed or pasted URL is a link here too
+        finishSmiley();
         typing();
         refreshLook();
         updatePickList();
@@ -580,13 +631,28 @@ Composer::Composer(screens::Context &ctx, DraftStash &drafts) : _ctx(ctx), _draf
     };
     _edit->onContextMenu     = [this](uint32_t offset, PointF at) { return spellMenu(offset, at); };
     _spellObserver           = spell::Checker::instance().observe([this] { respell(); });
-    _edit->onSelectionChange = [this] { updatePickList(); };
-    _edit->onPasteMedia      = [this](const std::vector<std::string> &m, plat::Selection sel) {
+    _edit->onSelectionChange = [this] {
+        if (_linkifying) // linkify() walks the text: not the user's caret
+            return;
+        closeLinkChip(); // the caret went elsewhere
+        linkify();       // and left the URL it was in: the word ended
+        updatePickList();
+    };
+    _edit->onPasteMedia = [this](const std::vector<std::string> &m, plat::Selection sel) {
         return pasteMedia(m, sel);
     };
-    _edit->onFocusChange = [this](bool) { refreshLook(); };
+    _edit->onFocusChange = [this](bool on) {
+        // The chip's buttons take the focus off the editor for the click that
+        // is coming: that is no reason to close it.
+        Window *w       = window();
+        View   *focused = w ? w->focusView() : nullptr;
+        if (!on && !(_linkChip && focused && _linkChip->isAncestorOf(focused)))
+            closeLinkChip();
+        refreshLook();
+    };
+    _edit->onLinkHover = [this](const TextEdit::LinkHover &h) { linkHovered(h); };
     // Enter is the table's (SendMessage/NewLine), not TextEdit's onSubmit.
-    _edit->onKey         = [this](const Event &e) {
+    _edit->onKey       = [this](const Event &e) {
         // Push-to-talk: letting go of the voice shortcut's key after holding
         // it stops the recording; a quick tap leaves it running (toggle).
         // Auto-repeat releases are the key still being held.
@@ -682,6 +748,7 @@ Composer::~Composer() {
     }
     stashNow();
     withdrawUndo();
+    closeLinkChip();
     spell::Checker::instance().unobserve(_spellObserver);
     _ctx.app.cancelTimer(_spellTimer);
 }
@@ -719,7 +786,7 @@ void Composer::refreshTips() {
     // GIPHY key is set.
     _sendBtn->setTooltip(shortcuts::tip(tr("Send message"), shortcuts::Id::SendMessage));
     // Configured: a GIPHY key, or the service's own search (the demo's).
-    const bool gif = _ctx.backend.gifSearchAvailable() || (gifKey && !gifKey().empty());
+    const bool gif = _ctx.backend().gifSearchAvailable() || (gifKey && !gifKey().empty());
     _gifBtn->setTooltip(
         gif ? tr("Search GIFs") : tr("Search GIFs \xE2\x80\x94 needs a GIPHY API key")
     );
@@ -731,6 +798,10 @@ void Composer::setScheduleVisible(bool on) {
 
 bool Composer::scheduleVisible() const {
     return _dropBtn->visible();
+}
+
+void Composer::paintOver(gfx::Painter &p) {
+    ui::paintFocusRing(*_edit, p, _box->frame(), 8);
 }
 
 bool Composer::editBannerShown() const {
@@ -798,6 +869,21 @@ bool Composer::keyDown(const Event &e) {
     // The pick list takes its navigation keys first.
     if (_pick && _pick->handleKey(e))
         return true;
+    // The editor has no use for PageUp/PageDown: they scroll the messages. So
+    // do Home/End while it is empty, and the messages take the focus with them
+    // (not from a file or an edit, which Enter and Escape are still for). The
+    // wheel over another pane picks that one, as it does for PageUp/PageDown.
+    const bool jump = (e.key == plat::Key::Home || e.key == plat::Key::End) && _edit->empty();
+    if ((e.key == plat::Key::PageUp || e.key == plat::Key::PageDown || jump) && !mods &&
+        pageTarget && pageTarget->visible()) {
+        ui::Event       page   = e;
+        ui::ScrollArea *wheel  = jump ? window()->scrollKeys() : nullptr;
+        ui::ScrollArea *target = wheel ? wheel : pageTarget;
+        const bool      taken  = target->onEvent(page);
+        if (jump && taken && target == pageTarget && _files.empty() && !_editTs)
+            window()->setFocus(pageTarget, true); // by a key: with its ring
+        return taken;
+    }
     // A suggested reply is taken with → or Tab from the empty editor.
     if ((e.key == plat::Key::Right || e.key == plat::Key::Tab) && !mods && acceptSuggestion())
         return true;
@@ -823,6 +909,9 @@ bool Composer::keyDown(const Event &e) {
         send();
         return true;
     }
+    // Any Enter that doesn't send is a new line: in a list, its next item.
+    if ((e.key == plat::Key::Enter || e.key == plat::Key::KpEnter) && continueList())
+        return true;
     if (matches(Id::UndoSend, e) && _edit->empty() && undoSend())
         return true;
     if (matches(Id::SearchPromptHistory, e) && openPromptSearch())
@@ -897,12 +986,10 @@ void Composer::formatAction(shortcuts::Id id) {
 // Up in an empty editor: edit my newest message here (the newest
 // that is mine and not a system line). Agent sessions have no edit.
 void Composer::editLast() {
-    if (_key.conv == model::kNoConv || _ctx.backend.isAgentSession(_key.conv))
+    if (_key.conv == model::kNoConv || _ctx.backend().isAgentSession(_key.conv))
         return;
-    const model::Store &st   = _ctx.store;
-    const auto          mine = [&](const model::Message &m) {
-        return m.user == st.me && st.me != model::kNoUser && m.subtype().empty() && !m.pending;
-    };
+    const model::Store &st = _ctx.store;
+    const auto mine = [&](const model::Message &m) { return screens::isMyEditableMessage(st, m); };
     if (_key.thread) {
         if (const auto *r = st.replies(_key.conv, _key.thread))
             for (auto it = r->rbegin(); it != r->rend(); ++it)
@@ -963,7 +1050,7 @@ bool Composer::toggleVoiceInput() {
         return vi.stateOf(p.get()) == llm::VoiceInput::State::Idle;
     });
     _voiceJobs.push_back(std::make_unique<VoiceJob>(VoiceJob{_drafts.scope(), _key}));
-    vi.start(_voiceJobs.back().get(), buildVoiceContext(_ctx, _key.conv, _key.thread));
+    vi.start(_voiceJobs.back().get(), buildVoiceContext(_ctx.store(), _key.conv, _key.thread));
     // Keeps Escape (cancel) and the shortcut (stop) within reach.
     _edit->focus();
     return true;
@@ -1199,8 +1286,10 @@ void Composer::setSuggestion(std::string text) {
 
 void Composer::setLockReason(std::string reason) {
     // Unlocked, "Message <name>" follows a rename of the session.
-    if (reason == _lock && !_lock.empty())
+    if (reason == _lock && !_lock.empty()) {
+        setEnabled(false); // shown again, it was enabled for the same conversation
         return;
+    }
     const bool changed = reason != _lock;
     _lock              = std::move(reason);
     if (changed)
@@ -1226,6 +1315,88 @@ void Composer::refreshPlaceholder() {
         refreshLook();
 }
 
+// ── Featured workflows ──────────────────────────────────────────────────────
+
+std::string Composer::writingKey() const {
+    if (_key.conv == model::kNoConv || _key.conv >= _ctx.store().conversationCount())
+        return {};
+    return str::concat({_drafts.scope(), "/", _ctx.store().conversation(_key.conv).id});
+}
+
+void Composer::setFeaturedWorkflows(std::vector<model::WorkflowLink> list) {
+    if (_key.thread || !_ctx.backend().capabilities().workflows)
+        list.clear(); // threads and services without workflows: the editor only
+    if (list == _featured)
+        return;
+    _featured = std::move(list);
+    rebuildWorkflowButtons();
+    applyWorkflowMode();
+}
+
+bool Composer::workflowBarShown() const {
+    return _wfBar->visible();
+}
+
+void Composer::showEditor(bool on) {
+    const std::string key = writingKey();
+    if (key.empty())
+        return;
+    const auto it = std::find(_writingIn.begin(), _writingIn.end(), key);
+    if (on && it == _writingIn.end())
+        _writingIn.push_back(key);
+    else if (!on && it != _writingIn.end())
+        _writingIn.erase(it);
+    applyWorkflowMode();
+}
+
+void Composer::setWorkflowBusy(bool busy) {
+    if (busy == _wfBusy)
+        return;
+    _wfBusy = busy;
+    for (View *row : {_wfBarButtons, _wfStripButtons})
+        for (size_t i = 0; i < row->childCount(); ++i)
+            row->child(i)->setEnabled(!busy);
+}
+
+void Composer::rebuildWorkflowButtons() {
+    for (View *row : {_wfBarButtons, _wfStripButtons}) {
+        row->clearChildren();
+        const bool bar = row == _wfBarButtons;
+        for (const model::WorkflowLink &w : _featured) {
+            auto *b = row->add<Button>(
+                w.title.empty() ? std::string(tr("Workflow")) : w.title,
+                bar ? Button::Kind::Primary : Button::Kind::Secondary
+            );
+            b->setIcon(Icon::Play);
+            b->setIconSize(14);
+            b->setEnabled(!_wfBusy);
+            b->onClick = [this, trigger = w.trigger] {
+                if (!_wfBusy && onStartWorkflow)
+                    onStartWorkflow(trigger);
+            };
+        }
+    }
+}
+
+// The bar while the conversation has featured workflows and "Send a message"
+// wasn't chosen there (nor is anything typed: a draft opens on the editor).
+void Composer::applyWorkflowMode() {
+    const std::string key     = writingKey();
+    const bool        hasText = !_edit->empty() || !_files.empty();
+    if (hasText && !key.empty() &&
+        std::find(_writingIn.begin(), _writingIn.end(), key) == _writingIn.end())
+        _writingIn.push_back(key);
+    const bool writing =
+        !key.empty() && std::find(_writingIn.begin(), _writingIn.end(), key) != _writingIn.end();
+    const bool bar = !_featured.empty() && !writing;
+    _wfBar->setVisible(bar);
+    _box->setVisible(!bar);
+    // The hidden editor can't take the focus (nor typing) while the bar shows.
+    _box->setEnabled(!bar);
+    _wfStrip->setVisible(!_featured.empty() && writing);
+    update();
+}
+
 bool Composer::acceptSuggestion() {
     if (_suggestion.empty() || _editTs || !_edit->empty())
         return false;
@@ -1245,8 +1416,10 @@ void Composer::stashNow() {
 }
 
 void Composer::beginEdit(model::Ts ts) {
+    if (!_lock.empty())
+        return;
     const model::Message *m = _ctx.store().findMessage(_key.conv, ts);
-    if (!m || m->user != _ctx.store().me || m->user == model::kNoUser)
+    if (!m || !screens::isMyEditableMessage(_ctx.store(), *m))
         return;
     if (!_editTs)
         _editStash = _edit->empty() ? std::string() : _edit->html();
@@ -1291,6 +1464,7 @@ void Composer::setTarget(model::ConvRef conv, model::Ts thread) {
     stashNow();
     if (_pick)
         _pick->close();
+    closeLinkChip();
     resetPromptHistory();
     if (_historySearch)
         _historySearch->dismiss();
@@ -1302,6 +1476,10 @@ void Composer::setTarget(model::ConvRef conv, model::Ts thread) {
         _edit->insertHtml(html);
     _files = _drafts.files(next);
     rebuildChips();
+    // The new conversation's workflows come from the shell (applyComposerAccess).
+    _featured.clear();
+    _wfBusy = false;
+    applyWorkflowMode();
     // Back where a dictation is still finishing (the strip shows it), or one
     // failed after we left (the strip says why).
     for (auto it = _voiceErrors.begin(); it != _voiceErrors.end(); ++it)
@@ -1315,8 +1493,12 @@ void Composer::setTarget(model::ConvRef conv, model::Ts thread) {
                    : thread                   ? std::string(tr("Reply in thread\xE2\x80\xA6"))
                                               : std::string();
     refreshPlaceholder(); // "Message #name"
-    if (conv != model::kNoConv)
-        setSuggestion(_ctx.backend.promptSuggestion(conv)); // simplified
+    if (conv != model::kNoConv) {
+        setSuggestion(_ctx.backend().promptSuggestion(conv)); // simplified
+        // Asked for now, so the "/" list is there by the time "/" is typed.
+        if (_ctx.backend().capabilities().slashCommands)
+            _ctx.backend().commandsRevision(conv);
+    }
     refreshLook();
     compositionChanged();
 }
@@ -1348,6 +1530,9 @@ void Composer::redialect(bool toMarkdown) {
 }
 
 bool Composer::send() {
+    // A smiley the end of the message closes ("thanks :)" with no space
+    // after it) becomes its emoji in the box first; typing did the rest.
+    finishSmileyAt(uint32_t(_edit->text().size()));
     if (onSendRequest) // an embedded composer (the forward dialog's)
         return onSendRequest();
     // CommonMark habits become mrkdwn, and
@@ -1358,14 +1543,14 @@ bool Composer::send() {
         // Files attached while editing post on their own (chat.update takes
         // none).
         if (!_files.empty()) {
-            _ctx.backend.sendWithFiles(_key.conv, {}, _key.thread, std::move(_files), nullptr);
+            _ctx.backend().sendWithFiles(_key.conv, {}, _key.thread, std::move(_files), nullptr);
             _files.clear();
             rebuildChips();
         }
         if (!text.empty() && !composed.blocks.empty())
-            _ctx.backend.editBlocks(_key.conv, _editTs, text, std::move(composed.blocks));
+            _ctx.backend().editBlocks(_key.conv, _editTs, text, std::move(composed.blocks));
         else if (!text.empty())
-            _ctx.backend.edit(_key.conv, _editTs, text);
+            _ctx.backend().edit(_key.conv, _editTs, text);
         endEdit();
         return true;
     }
@@ -1376,12 +1561,12 @@ bool Composer::send() {
     // posting — only a known one, so a message that merely starts with "/"
     // still goes out; the rest are messages to the agent.
     if (_files.empty() && text.size() > 1 && text[0] == '/' && onCommand &&
-        _ctx.backend.capabilities().slashCommands) {
+        _ctx.backend().capabilities().slashCommands) {
         const size_t      sp   = text.find(' ');
         const std::string name = utf8::foldCase(
             text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1)
         ); // folded once, not per command
-        for (const auto &c : _ctx.backend.commands(_key.conv)) {
+        for (const auto &c : _ctx.backend().commands(_key.conv)) {
             if (!c.local || utf8::foldCase(c.name) != name)
                 continue;
             const std::string args(
@@ -1395,19 +1580,21 @@ bool Composer::send() {
         }
     }
     withdrawUndo(); // a new send supersedes the offer
-    const std::string              html  = _edit->empty() ? std::string() : _edit->html();
-    const std::vector<std::string> files = _files;
-    const bool broadcast = _files.empty() && _key.thread && broadcastWanted && broadcastWanted();
-    if (!_files.empty())
-        _ctx.backend.sendWithFiles(_key.conv, text, _key.thread, std::move(_files), nullptr);
+    const std::string              html      = _edit->empty() ? std::string() : _edit->html();
+    const std::vector<std::string> files     = _files;
+    const bool                     broadcast = _key.thread && broadcastWanted && broadcastWanted();
+    if (!_files.empty() && broadcast)
+        _ctx.backend().sendFilesBroadcast(_key.conv, text, _key.thread, std::move(_files), nullptr);
+    else if (!_files.empty())
+        _ctx.backend().sendWithFiles(_key.conv, text, _key.thread, std::move(_files), nullptr);
     else if (!composed.blocks.empty())
-        _ctx.backend.sendBlocks(
+        _ctx.backend().sendBlocks(
             _key.conv, text, std::move(composed.blocks), _key.thread, broadcast, nullptr
         );
     else if (broadcast)
-        _ctx.backend.sendBroadcast(_key.conv, text, _key.thread, nullptr);
+        _ctx.backend().sendBroadcast(_key.conv, text, _key.thread, nullptr);
     else
-        _ctx.backend.send(_key.conv, text, _key.thread, nullptr);
+        _ctx.backend().send(_key.conv, text, _key.thread, nullptr);
     offerUndo(html, files); // the pending copy is in the Store: what an undo deletes
     _files.clear();
     rebuildChips();
@@ -1424,8 +1611,12 @@ bool Composer::send() {
 // ── Undo send ───────────────────────────────────────────────────────────────
 
 void Composer::offerUndo(const std::string &html, const std::vector<std::string> &files) {
+#ifdef __EMSCRIPTEN__             // the read-only trial sends nothing: no "Message sent" there
+    if (!base::isolatedStorage()) // (the demo does "send")
+        return;
+#endif
     // Only where messages can be deleted, never in agent sessions.
-    if (_ctx.backend.isAgentSession(_key.conv) || !window())
+    if (_ctx.backend().isAgentSession(_key.conv) || !window())
         return;
     // The ghost: my newest pending message in this list.
     const auto *list = _key.thread ? _ctx.store().replies(_key.conv, _key.thread)
@@ -1482,7 +1673,7 @@ bool Composer::undoSend() {
     const std::string              html  = std::move(_undoHtml);
     const std::vector<std::string> files = std::move(_undoFiles);
     withdrawUndo();
-    _ctx.backend.remove(_key.conv, ts); // in flight or confirmed: the server copy goes
+    _ctx.backend().remove(_key.conv, ts); // in flight or confirmed: the server copy goes
     endEdit();
     // The text comes back; whatever was typed since follows it on a new line.
     const std::string typed = _edit->empty() ? std::string() : _edit->html();
@@ -1538,6 +1729,11 @@ size_t Composer::addAttachments(const std::vector<std::string> &paths) {
         compositionChanged();
     }
     return added;
+}
+
+void Composer::attachFiles(const std::vector<std::string> &paths) {
+    addAttachments(paths);
+    _edit->focus();
 }
 
 void Composer::removeAttachment(size_t i) {
@@ -1640,8 +1836,7 @@ bool Composer::pasteMedia(const std::vector<std::string> &mimes, plat::Selection
                     [this, alive, path, ok] {
                         if (alive.expired() || !*ok)
                             return;
-                        addAttachments({path});
-                        _edit->focus();
+                        attachFiles({path});
                     }
                 );
             },
@@ -1660,8 +1855,7 @@ bool Composer::pasteMedia(const std::vector<std::string> &mimes, plat::Selection
             const std::vector<std::string> paths =
                 list ? screens::uriListPaths(*list) : std::vector<std::string>();
             if (!paths.empty()) {
-                addAttachments(paths);
-                _edit->focus();
+                attachFiles(paths);
             } else if (imgMime) {
                 pasteImage();
             } else {
@@ -1764,8 +1958,7 @@ bool Composer::onEvent(Event &e) {
         const auto paths = screens::droppedFiles(e.raw);
         if (paths.empty())
             return false;
-        addAttachments(paths);
-        _edit->focus();
+        attachFiles(paths);
         return true;
     }
     default:
@@ -1782,13 +1975,57 @@ void Composer::layout() {
     View::layout();
 }
 
+// A smiley finished — "it works :)" has just had its space — becomes its emoji
+// where it stands, as Slack's own client does, so the box shows what is sent. A
+// smiley is only finished by a space or punctuation typed after it, which is
+// what keeps ":D" from eating the start of ":Date:". Only one character typed
+// at the end counts: a paste, an undo or a caret moved back is not typing.
+void Composer::finishSmiley() {
+    if (_finishingSmiley)
+        return;
+    const std::string &text   = _edit->text();
+    const size_t       before = _smileyTextLen;
+    _smileyTextLen            = text.size();
+    if (text.size() != before + 1 || _edit->caret() != text.size())
+        return;
+    const auto typed = static_cast<unsigned char>(text.back());
+    if (typed >= 0x80 || std::isalnum(typed) || typed == '_') // not a word's end
+        return;
+    finishSmileyAt(uint32_t(text.size() - 1));
+}
+
+void Composer::finishSmileyAt(uint32_t stop) {
+    // Claude Code prompts are code and paths as often as words: left as typed.
+    if (!_ctx.smileyToEmoji || _ctx.backend().capabilities().agentSessions || _edit->hasSelection())
+        return;
+    if (!_smileysParsed || _smileyMapParsed != _ctx.smileyMap) { // parsed once per map
+        _smileys         = mrkdwn::parseSmileys(_ctx.smileyMap);
+        _smileyMapParsed = _ctx.smileyMap;
+        _smileysParsed   = true;
+    }
+    const std::string      &text = _edit->text();
+    const mrkdwn::SmileyHit hit  = mrkdwn::smileyEndingAt(text, stop, _smileys);
+    // A pair that maps a smiley onto itself would keep going round.
+    if (!hit || std::string_view(text).substr(hit.at, hit.len) == hit.glyph)
+        return;
+    // Inside a pill (its label is the token's) or text formatted as code: as is.
+    for (const TextEdit::Run &r : _edit->runs())
+        if (r.start < hit.at + hit.len && hit.at < r.end &&
+            (!r.link.empty() || (r.format & TextEdit::Code)))
+            return;
+    _finishingSmiley = true;
+    _edit->replaceTyped(hit.at, hit.at + hit.len, hit.glyph);
+    _finishingSmiley = false;
+    _smileyTextLen   = _edit->text().size();
+}
+
 void Composer::typing() {
     // Slack wants a typing event at most every few seconds while typing.
     const double now = _ctx.app.nowMs();
     if (_edit->empty() || now - _lastTyping < 3000 || _key.conv == model::kNoConv)
         return;
     _lastTyping = now;
-    _ctx.backend.userTyping(_key.conv, _key.thread);
+    _ctx.backend().userTyping(_key.conv, _key.thread);
 }
 
 // Each line the selection touches gets the
@@ -1819,6 +2056,71 @@ void Composer::prefixLines(std::string_view prefix, bool numbered) {
         ++end;
     _edit->setSelection(end, end);
     _edit->focus();
+}
+
+// A new line in a list item starts the next one ("4. ", "- "), the numbers
+// after it moving up; in an item with nothing in it yet, the list ends.
+bool Composer::continueList() {
+    if (_edit->hasSelection())
+        return false;
+    // What is sent as a list, and the "•" of one pasted in.
+    constexpr unsigned kMarks = mrkdwn::kTypedMarks | mrkdwn::kDotMark;
+    const std::string  text   = _edit->text();
+    const size_t       at     = _edit->caret();
+    size_t             from   = at;
+    while (from > 0 && text[from - 1] != '\n')
+        --from;
+    const size_t           to   = std::min(text.find('\n', at), text.size());
+    const std::string_view line = std::string_view(text).substr(from, to - from);
+    const mrkdwn::ListMark mark = mrkdwn::listMark(line, kMarks);
+    if (!mark || at < from + mark.end)
+        return false;
+    // Code keeps its lines as typed.
+    size_t fences = 0;
+    for (size_t i = text.find("```"); i < from; i = text.find("```", i + 3))
+        ++fences;
+    if (fences % 2)
+        return false;
+    if (str::trim(line.substr(mark.end)).empty()) {
+        _edit->setSelection(uint32_t(from), uint32_t(to));
+        _edit->insertText("");
+        return true;
+    }
+    // The new line ends a smiley's word, as a plain one does (finishSmiley).
+    if (at == text.size())
+        finishSmileyAt(uint32_t(at));
+    if (mark.number < 0) {
+        _edit->insertText(str::concat({"\n", line.substr(0, mark.end)}));
+        return true;
+    }
+    const int                   cols  = mrkdwn::indentCols(line);
+    int64_t                     n     = mark.number + 1;
+    const uint32_t              caret = _edit->caret();
+    std::vector<TextEdit::Part> parts;
+    parts.push_back(
+        {caret,
+         caret,
+         str::concat(
+             {"\n", line.substr(0, mark.indent), str::number(n), line.substr(mark.end - 2, 2)}
+         )}
+    );
+    // The items that follow, past those nested in them, up to the first line
+    // that isn't one.
+    const std::string_view now = _edit->text();
+    for (size_t nl = now.find('\n', caret); nl != now.npos; nl = now.find('\n', nl + 1)) {
+        const size_t           start = nl + 1;
+        const std::string_view item  = now.substr(start, now.find('\n', start) - start);
+        const mrkdwn::ListMark m     = mrkdwn::listMark(item, kMarks);
+        const int              in    = mrkdwn::indentCols(item);
+        if (!m || in < cols || (in == cols && m.number < 0))
+            break;
+        if (in == cols && m.number != ++n)
+            parts.push_back(
+                {uint32_t(start + m.indent), uint32_t(start + m.end - 2), str::number(n)}
+            );
+    }
+    _edit->replaceParts(parts);
+    return true;
 }
 
 // A selection is fenced (trimmed) with the caret
@@ -1978,26 +2280,232 @@ void Composer::openLinkPopup() {
     Window *w = window();
     if (!w)
         return;
-    const uint32_t     a     = std::min(_edit->anchor(), _edit->caret());
-    const uint32_t     c     = std::max(_edit->anchor(), _edit->caret());
+    const uint32_t     a        = std::min(_edit->anchor(), _edit->caret());
+    const uint32_t     c        = std::max(_edit->anchor(), _edit->caret());
     // Below the Link button (the key opens it a quarter along the toolbar).
-    const RectF        lb    = _tools[4]->windowRect();
-    std::weak_ptr<int> alive = _alive;
+    const RectF        lb       = _tools[4]->windowRect();
+    std::weak_ptr<int> alive    = _alive;
+    // A selection that is already a URL is the URL, not the text.
+    const std::string  selected = _edit->selectedText();
+    const bool         isUrl    = !selected.empty() && mrkdwn::looksLikeUrl(selected);
     showLinkPopup(
         *w,
         lb,
-        _edit->selectedText(),
-        [this, alive, a, c](const std::string &url, const std::string &label) {
+        isUrl ? std::string() : selected,
+        [this, alive, a, c, isUrl, selected](const std::string &url, const std::string &label) {
             if (alive.expired())
                 return;
-            _edit->setSelection(a, c);
-            _edit->insertText(
-                label.empty() || label == url ? str::concat({"<", url, ">"})
-                                              : str::concat({"<", url, "|", label, ">"})
-            );
+            // A selected URL whose text was left alone shows the new one.
+            placeLink(a, c, url, isUrl && label == selected ? std::string() : label);
             _edit->focus();
+        },
+        isUrl ? selected : std::string()
+    );
+}
+
+// ── Links ───────────────────────────────────────────────────────────────────
+
+void Composer::placeLink(
+    uint32_t from, uint32_t to, const std::string &url, const std::string &label
+) {
+    const std::string display = label.empty() || label == url ? url : label;
+    _edit->setSelection(from, to);
+    _edit->insertText(display);
+    // Where the insert left the caret: a smiley label came in as its emoji.
+    const uint32_t end = std::max(from, _edit->caret());
+    // The link itself, not the text of it: the editor shows the label in blue
+    // and mrkdwn() writes "<url>" / "<url|label>" on the way out.
+    _linkifying        = true; // the text under it is a URL: linkify() would redo it
+    _edit->setSelection(from, end);
+    _edit->setLink(url);
+    _linkifying = false;
+    _edit->setSelection(end, end);
+}
+
+void Composer::linkify() {
+    if (_linkifying)
+        return;
+    if (_edit->text().find("://") == std::string::npos) {
+        _unlinked.clear(); // no URL left to keep plain
+        return;
+    }
+    // A copy: the loop moves the selection and the formats under it.
+    const std::string                  text = _edit->text();
+    const std::vector<mrkdwn::BareUrl> urls = mrkdwn::bareUrls(text);
+    if (urls.empty())
+        return;
+    const std::vector<TextEdit::Run> runs    = _edit->runs();
+    // A word still being typed is not a URL yet: it ends when the caret leaves
+    // it (a space, a click elsewhere). A pasted one is linked at once.
+    const bool                       pasted  = _edit->inPaste();
+    const uint32_t                   caret   = _edit->caret();
+    const uint32_t                   anchor  = _edit->anchor();
+    bool                             changed = false;
+    _linkifying                              = true;
+    for (const mrkdwn::BareUrl &u : urls) {
+        // The word, not the URL: a URL leaves out trailing punctuation, so
+        // "https://x." typed so far is "https://x" for now, not a URL whose
+        // word has ended.
+        size_t wordEnd = u.to;
+        while (wordEnd < text.size() && text[wordEnd] != ' ' && text[wordEnd] != '\n' &&
+               text[wordEnd] != '\t')
+            ++wordEnd;
+        if (!pasted && caret > u.from && caret <= wordEnd)
+            continue; // the URL is the word the caret is in
+        const std::string url = text.substr(u.from, u.to - u.from);
+        // A '|' would split "<url>" into a URL and a label on the way out;
+        // and a URL the chip unlinked stays plain.
+        if (url.find('|') != std::string::npos ||
+            std::find(_unlinked.begin(), _unlinked.end(), url) != _unlinked.end())
+            continue;
+        bool skip = false;
+        for (const TextEdit::Run &r : runs) {
+            if (u.from >= r.end || u.to <= r.start)
+                continue;
+            // Code is no link and a pill no URL. A link over all of it is one
+            // already, unless it is over just the URL and to another one: the
+            // URL was edited, and a link over part of it was typed into.
+            if (r.format & TextEdit::Code || TextEdit::pillLink(r.link) ||
+                (!r.link.empty() && r.start <= u.from && r.end >= u.to &&
+                 (r.link == url || r.start < u.from || r.end > u.to)))
+                skip = true;
+        }
+        if (skip)
+            continue;
+        _edit->setSelection(u.from, u.to);
+        _edit->setLink(url);
+        changed = true;
+    }
+    if (changed)
+        _edit->setSelection(anchor, caret);
+    _linkifying = false;
+}
+
+void Composer::linkHovered(const TextEdit::LinkHover &h) {
+    if (h.url.empty()) { // off the link: the chip's own leave decides
+        if (_linkChip)
+            armLinkChipClose();
+        return;
+    }
+    _ctx.app.cancelTimer(_linkChipTimer); // the pointer is back on it
+    _linkChipTimer = 0;
+    if (_linkChip && _linkChipUrl == h.url && _linkChipFrom == h.from && _linkChipTo == h.to) {
+        _linkChip->setAnchor(h.rect, Popup::Place::Below);
+        return;
+    }
+    openLinkChip(h);
+}
+
+void Composer::openLinkChip(const TextEdit::LinkHover &h) {
+    Window *w = window();
+    if (!w)
+        return;
+    closeLinkChip();
+    _linkChipUrl            = h.url;
+    _linkChipFrom           = h.from;
+    _linkChipTo             = h.to;
+    const uint32_t     from = h.from, to = h.to;
+    std::weak_ptr<int> alive = _alive;
+    _linkChip                = showLinkChip(
+        *w,
+        h.rect,
+        h.url,
+        [this, alive, from, to] { // Edit
+            if (alive.expired())
+                return;
+            editLink(from, to);
+        },
+        [this, alive, from, to] { // Unlink
+            if (alive.expired())
+                return;
+            unlinkLink(from, to);
+        },
+        [this] { // the pointer came back: the close was too eager
+            _ctx.app.cancelTimer(_linkChipTimer);
+            _linkChipTimer = 0;
+        },
+        [this] { // off the chip; the link's own leave may have said so already
+            armLinkChipClose();
         }
     );
+    _linkChip->onClosed = [this] {
+        _linkChip = nullptr;
+        _ctx.app.cancelTimer(_linkChipTimer);
+        _linkChipTimer = 0;
+    };
+}
+
+void Composer::closeLinkChip() {
+    _ctx.app.cancelTimer(_linkChipTimer);
+    _linkChipTimer = 0;
+    if (_linkChip) {
+        LinkChip *c = _linkChip;
+        _linkChip   = nullptr;
+        c->onClosed = nullptr;
+        c->close();
+    }
+    _linkChipUrl.clear();
+    _linkChipFrom = _linkChipTo = 0;
+}
+
+void Composer::armLinkChipClose() {
+    _ctx.app.cancelTimer(_linkChipTimer);
+    _linkChipTimer = _ctx.app.addTimer(200, false, [this] {
+        _linkChipTimer = 0;
+        // Over the chip itself it stays; the chip says when the pointer leaves.
+        Window *w      = window();
+        if (_linkChip && w && _linkChip->windowRect().contains(w->pointerPos()))
+            return;
+        closeLinkChip();
+    });
+}
+
+void Composer::editLink(uint32_t from, uint32_t to) {
+    Window *w = window();
+    if (!w)
+        return;
+    std::string_view url;
+    uint32_t         a = from, b = to;
+    if (!_edit->linkAt(from, &url, &a, &b))
+        return;
+    const std::string target(url);
+    // The label is the text over the link; the URL its own when they match.
+    const std::string label = _edit->text().substr(a, b - a);
+    closeLinkChip();
+    std::weak_ptr<int> alive = _alive;
+    showLinkPopup(
+        *w,
+        _edit->rangeRect(a, b),
+        label == target ? std::string() : label,
+        [this, alive, a, b, target, bare = label == target](
+            const std::string &u, const std::string &l
+        ) {
+            if (alive.expired())
+                return;
+            // A bare link whose text was left alone shows its new URL.
+            placeLink(a, b, u, bare && l == target ? std::string() : l);
+            _edit->focus();
+        },
+        target
+    );
+}
+
+void Composer::unlinkLink(uint32_t from, uint32_t to) {
+    std::string_view url;
+    uint32_t         a = from, b = to;
+    if (!_edit->linkAt(from, &url, &a, &b))
+        return;
+    closeLinkChip();
+    _unlinked.push_back(_edit->text().substr(a, b - a));
+    const uint32_t caret = _edit->caret(), anchor = _edit->anchor();
+    _edit->setSelection(a, b);
+    // The link goes; the text, a bare URL again, stays as it is (linkify()
+    // would tie it right back).
+    _linkifying = true;
+    _edit->setLink({});
+    _linkifying = false;
+    _edit->setSelection(anchor, caret);
+    _edit->focus();
 }
 
 void Composer::openSchedule() {
@@ -2038,11 +2546,11 @@ void Composer::openSchedule() {
         refreshLook();
         compositionChanged();
         if (!composed.blocks.empty())
-            _ctx.backend.scheduleBlocks(
+            _ctx.backend().scheduleBlocks(
                 key.conv, text, std::move(composed.blocks), key.thread, at, std::move(done)
             );
         else
-            _ctx.backend.scheduleMessage(key.conv, text, key.thread, at, std::move(done));
+            _ctx.backend().scheduleMessage(key.conv, text, key.thread, at, std::move(done));
     });
 }
 
@@ -2051,14 +2559,18 @@ void Composer::openEmoji() {
     if (!w)
         return;
 #ifdef MSGA_HAVE_MESSAGES
-    // The messages screens' searchable picker (shared with reactions); it
-    // inserts the shortcode, which Slack renders.
+    // The messages screens' searchable picker (shared with reactions). A pick
+    // is the emoji itself, as the ":" completion inserts it; a custom emoji
+    // has only its picture, so it goes as the :code: Slack renders.
     std::weak_ptr<int> alive = _alive;
     screens::EmojiPicker::show(
         *w, _emojiBtn->windowRect(), _ctx, [this, alive](const std::string &name) {
             if (alive.expired())
                 return;
-            _edit->insertText(str::concat({":", name, ":"}));
+            std::string glyph = _ctx.store().emojiFor(name).unicode;
+            if (glyph.empty())
+                glyph = str::concat({":", name, ":"});
+            _edit->insertText(glyph);
             _edit->focus();
         }
     );
@@ -2129,6 +2641,11 @@ void Composer::updatePickList() {
     _pickShown = _pick != nullptr;
 }
 
+void Composer::commandsChanged() {
+    _pickInValid = false; // same text and caret, a different answer
+    updatePickList();
+}
+
 void Composer::computePickList() {
     ++_pickRecomputes;
     Window            *w       = window();
@@ -2152,6 +2669,15 @@ void Composer::computePickList() {
     if (start >= cur) { // right after a blank: no word
         dismiss();
         return;
+    }
+    // "@first last": a second word after an @ word still asks for people
+    // (the list closes when nobody's names hold both).
+    if (t[start] != '@' && start >= 3 && t[start - 1] == ' ' && t.find('@', start) >= cur) {
+        uint32_t prev = start - 1;
+        while (prev > 0 && t[prev - 1] != ' ' && t[prev - 1] != '\n')
+            --prev;
+        if (t[prev] == '@' && start - 1 - prev >= 2)
+            start = prev;
     }
     const char trig = t[start];
     if (trig != '@' && trig != '/' && trig != '#' && trig != ':') { // nothing asks for a list
@@ -2193,42 +2719,75 @@ void Composer::computePickList() {
                         it.status = tr("Disabled in threads");
                     items.push_back(std::move(it));
                 }
-        wide      = _threadMode && !dm;
-        int added = 0;
-        if (_foldedStore != &st) { // another workspace: its revisions are its own
-            _folded.clear();
-            _foldedStore = &st;
+        // User groups, mentioned like a person: one whose handle starts with
+        // what was typed comes before people, the rest after them, so a bare
+        // "@" keeps people first. They work in DMs and threads alike: a group
+        // mention notifies its members, it isn't a broadcast of this channel.
+        const std::vector<model::Store::Usergroup> &groups = st.usergroups();
+        _foldedGroups.resize(groups.size());
+        std::vector<PickList::Item> laterGroups;
+        int                         addedGroups = 0;
+        for (size_t i = 0; i < groups.size() && addedGroups < 50; ++i) { // a workspace
+            const model::Store::Usergroup &g = groups[i];                // can have hundreds
+            FoldedGroup                   &f = _foldedGroups[i];
+            if (f.handle != g.handle || f.name != g.name) { // new, renamed, another workspace
+                f.handle    = g.handle;
+                f.name      = g.name;
+                f.folded    = utf8::foldCase(g.handle);
+                f.handleEnd = uint32_t(f.folded.size());
+                f.folded += '\n';
+                f.folded += utf8::foldCase(g.name);
+            }
+            if (g.handle.empty())
+                continue;
+            // One search over both: a newline parts them, so no query spans them.
+            if (!query.empty() && !utf8::containsPrefolded(f.folded, fq))
+                continue;
+            PickList::Item it;
+            it.kind    = PickList::Item::Kind::Group;
+            it.display = str::concat({"@", g.handle});
+            it.title   = it.display;
+            // Slack's own form: <!subteam^S…|@handle>.
+            it.insert  = str::concat({"<!subteam^", g.id, "|", it.display, ">"});
+            if (!g.name.empty() && g.name != g.handle)
+                it.subtitle = g.name;
+            const bool first =
+                !query.empty() &&
+                str::startsWith(std::string_view(f.folded).substr(0, f.handleEnd), fq);
+            (first ? items : laterGroups).push_back(std::move(it));
+            ++addedGroups;
         }
-        if (_folded.size() < st.userCount())
-            _folded.resize(st.userCount());
-        for (model::UserRef u = 0; u < st.userCount() && added < 50; ++u) {
+        wide = _threadMode && !dm;
+        // Every match first, then the best 50 by how the name matches and
+        // how much the viewer works with them (screens::mention).
+        mention::Where where;
+        where.conv    = _key.conv;
+        where.thread  = _threadMode ? _key.thread : 0;
+        where.members = mentionMembers();
+        where.now     = _ctx.backend().nowSecs();
+
+        const std::vector<int>          scores = mention::scores(st, where);
+        std::vector<mention::Candidate> cands;
+        for (model::UserRef u = 0; u < st.userCount(); ++u) {
             const model::User &user = st.user(u);
             if (user.placeholder || user.deleted)
                 continue;
-            const std::string_view label = user.label();
-            FoldedUser            &f     = _folded[u];
-            // Both names match whichever one shows (Settings → Names).
-            if (const uint64_t rev = st.userRevision(u); f.rev != rev || f.id != user.id) {
-                f.rev      = rev; // new or changed
-                f.id       = user.id;
-                f.folded   = utf8::foldCase(label);
-                f.labelEnd = uint32_t(f.folded.size());
-                f.folded += '\n';
-                f.folded += utf8::foldCase(user.name);
-                f.nameEnd = uint32_t(f.folded.size());
-                f.folded += '\n';
-                f.folded += utf8::foldCase(str::concat({user.realName, "\n", user.profileName}));
-                ++_mentionFolds;
-            }
-            // One search over all four: the query is a word (no line break),
-            // so a match never spans two of them.
-            if (!query.empty() && !utf8::containsPrefolded(f.folded, fq))
+            const screens::FoldedUser &f    = _ctx.people.folded(st, u);
+            const mention::Tier        tier = mention::matchTier(f.folded, fq);
+            if (tier == mention::Tier::None)
                 continue;
-            const std::string_view flabel(f.folded.data(), f.labelEnd);
-            const std::string_view fname(
-                f.folded.data() + f.labelEnd + 1, f.nameEnd - f.labelEnd - 1
-            );
-            PickList::Item it;
+            // A whole name typed ("@mira") lifts it among its tier.
+            const int exact = mention::wholeWord(f.folded, fq) ? 10 : 0;
+            cands.push_back({u, tier, scores[u] + exact, f.label()});
+        }
+        mention::rank(cands, 50);
+        for (const mention::Candidate &cand : cands) {
+            const model::UserRef       u      = cand.user;
+            const model::User         &user   = st.user(u);
+            const std::string_view     label  = user.label();
+            const screens::FoldedUser &f      = _ctx.people.folded(st, u);
+            const std::string_view     flabel = f.label(), fname = f.name();
+            PickList::Item             it;
             it.kind    = PickList::Item::Kind::Mention;
             // The chip reads as names show elsewhere (Settings → Names).
             it.display = str::concat({"@", label});
@@ -2242,12 +2801,13 @@ void Composer::computePickList() {
             it.avatar   = user.avatar;
             it.presence = user.dnd ? 3 : (user.active || user.bot) ? 1 : 2;
             items.push_back(std::move(it));
-            ++added;
         }
+        for (PickList::Item &it : laterGroups)
+            items.push_back(std::move(it));
     } else if (trig == '/' && start == 0) {
         // Slash commands only at the very start of the message; a bare
         // "/" lists them all, by name.
-        if (!_ctx.backend.capabilities().slashCommands || _key.conv == model::kNoConv) {
+        if (!_ctx.backend().capabilities().slashCommands || _key.conv == model::kNoConv) {
             dismiss();
             return;
         }
@@ -2305,13 +2865,23 @@ void Composer::computePickList() {
             for (const EmojiCompletion &e : emojiCompletions(_ctx.store(), query)) {
                 PickList::Item it;
                 it.kind = PickList::Item::Kind::Plain;
-                if (e.custom) { // no Unicode form: the :code: Slack renders
+                // A workspace alias of a standard emoji is its character, as
+                // a pick from the picker inserts it; a custom picture has no
+                // Unicode form, so it goes as the :code: Slack renders.
+                // One lookup: the character, else the picture shown beside
+                // the name.
+                model::Store::EmojiGlyph custom;
+                if (e.custom)
+                    custom = _ctx.store().emojiFor(e.name);
+                const std::string g =
+                    e.custom ? std::move(custom.unicode) : emoji::toUnicode(e.name);
+                if (g.empty()) {
                     it.display = str::concat({":", e.name, ":"});
                     it.insert  = it.display;
+                    it.emoji   = std::move(custom.image);
                 } else {
-                    const std::string g = emoji::toUnicode(e.name);
-                    it.display          = str::concat({g, "  :", e.name, ":"});
-                    it.insert           = g;
+                    it.display = str::concat({g, "  :", e.name, ":"});
+                    it.insert  = g;
                 }
                 items.push_back(std::move(it));
             }
@@ -2339,7 +2909,13 @@ void Composer::computePickList() {
     }
     std::weak_ptr<int> alive = _alive;
     _pick                    = PickList::show(
-        *w, _avatars, anchor, std::move(items), wide, [this, alive](const PickList::Item &it) {
+        *w,
+        _avatars,
+        &_ctx.images,
+        anchor,
+        std::move(items),
+        wide,
+        [this, alive](const PickList::Item &it) {
             if (alive.expired())
                 return;
             _pick = nullptr;
@@ -2354,14 +2930,64 @@ void Composer::computePickList() {
     };
 }
 
+// The open channel's members for the @ ranking, as last loaded; the first
+// @ in a channel (and one after kMembersMaxAgeSecs) asks the backend, and
+// the open list re-ranks when they come. Not for DMs (a group DM's are in
+// the Store) nor channels too big for one page of them.
+const std::vector<model::UserRef> *Composer::mentionMembers() {
+    const model::Store &st = _ctx.store;
+    if (_membersStore != &st) { // another workspace: its refs are its own
+        _channelMembers.clear();
+        _membersStore = &st;
+    }
+    if (_key.conv == model::kNoConv || _key.conv >= st.conversationCount())
+        return nullptr;
+    const model::Conversation &cv = st.conversation(_key.conv);
+    if (cv.isDirect() || !_ctx.backend().capabilities().memberList)
+        return nullptr;
+    ChannelMembers &m   = _channelMembers[cv.id];
+    const int64_t   now = _ctx.backend().nowSecs();
+    if (!m.pending && cv.memberCount && cv.memberCount <= kMembersMax &&
+        (m.at == 0 || now - m.at >= kMembersMaxAgeSecs)) {
+        m.pending                = true;
+        m.at                     = now;
+        std::weak_ptr<int> alive = _alive;
+        auto               sync  = std::make_shared<bool>(true); // answered in the call
+        _ctx.backend().loadMembers(
+            _key.conv,
+            [this, alive, sync, id = cv.id, store = &st](
+                std::vector<model::UserRef> users, std::string
+            ) {
+                if (alive.expired() || _membersStore != store)
+                    return;
+                auto it = _channelMembers.find(id);
+                if (it == _channelMembers.end())
+                    return;
+                it->second.pending = false;
+                if (users.empty())
+                    return; // an error: the old list, if any, stays
+                it->second.users = std::move(users);
+                // The open list re-ranks, unless a row was chosen meanwhile
+                // (rows moving under the arrow keys).
+                if (_pick && !*sync && _pick->selected() == 0) {
+                    _pickInValid = false;
+                    updatePickList();
+                }
+            }
+        );
+        *sync = false;
+    }
+    return m.users.empty() ? nullptr : &m.users;
+}
+
 // The "/" list's commands for the open conversation: fetched when the
 // backend's revision moved (a session's commands come and go; without one,
 // each time), sorted and folded only when they changed.
 void Composer::refreshCommands() {
-    const uint64_t rev = _ctx.backend.commandsRevision(_key.conv);
+    const uint64_t rev = _ctx.backend().commandsRevision(_key.conv);
     if (rev && rev == _cmdRev && _cmdConv == _key.conv)
         return;
-    std::vector<model::Backend::Command> cmds = _ctx.backend.commands(_key.conv);
+    std::vector<model::Backend::Command> cmds = _ctx.backend().commands(_key.conv);
     bool same = _cmdConv == _key.conv && _cmdRev == rev && cmds.size() == _cmdNames.size();
     _cmdRev   = rev;
     for (size_t i = 0; same && i < cmds.size(); ++i)
@@ -2372,7 +2998,7 @@ void Composer::refreshCommands() {
     _cmdNames.clear();
     for (const auto &c : cmds)
         _cmdNames.push_back(c.name);
-    std::sort(cmds.begin(), cmds.end(), [](const auto &a, const auto &b) {
+    prim::sort(cmds.begin(), cmds.end(), [](const auto &a, const auto &b) {
         return a.name < b.name;
     });
     _cmdFolded.clear();
@@ -2387,6 +3013,9 @@ void Composer::pick(const PickList::Item &it) {
     const uint32_t from = _pickFrom, to = _edit->caret();
     if (to < from)
         return;
+    // A person picked ranks higher in the @ list from now on.
+    if (it.kind == PickList::Item::Kind::Mention && it.insert.size() > 3)
+        mention::notePick(std::string_view(it.insert).substr(2, it.insert.size() - 3));
     if (!it.insert.empty() && it.insert[0] == '<') {
         insertPill(from, to, it.display, it.insert);
     } else {
@@ -2456,6 +3085,20 @@ void loadMrkdwnAs(TextEdit &edit, const model::Store &store, std::string_view te
                  : c != model::kNoConv ? store.conversation(c).name
                                        : std::string(head.substr(1))}
             );
+        } else if (str::startsWith(head, "!subteam^")) {
+            // <!subteam^S…|@handle>: a user group mention, shown by the group's
+            // live handle as the messages show it. One the Store doesn't know
+            // keeps Slack's label, or its id when it came without one (as
+            // rich_text sends it): a pill all the same, so the token goes
+            // back unchanged rather than as escaped text.
+            const std::string_view         id = head.substr(9);
+            const model::Store::Usergroup *g  = store.findUsergroup(id);
+            std::string_view word = g && !g->handle.empty() ? std::string_view(g->handle)
+                                    : g && !g->name.empty() ? std::string_view(g->name)
+                                    : !lab.empty()          ? lab
+                                                            : id;
+            if (!word.empty())
+                display = str::concat({word[0] == '@' ? "" : "@", word});
         } else if (head == "!here" || head == "!channel" || head == "!everyone") {
             display = str::concat({"@", head.substr(1)});
         } else if (giphy(head)) {

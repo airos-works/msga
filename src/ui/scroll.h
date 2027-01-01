@@ -5,11 +5,14 @@
 
 #include "ui/view.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <vector>
 
 namespace ui {
+
+// Pixels one wheel notch scrolls (a ScrollArea, a TextEdit's own scroll).
+inline constexpr float kWheelStep = 50;
 
 // ── ScrollArea ──────────────────────────────────────────────────────────────
 // Vertical scrolling input and chrome, shared by ScrollView and VirtualList:
@@ -36,10 +39,11 @@ public:
     // Relative / absolute scrolling; animated honours reduced motion.
     void         scrollBy(float dy, bool animated = false);
     virtual void scrollTo(float y, bool animated = false);
+    virtual void scrollToBottom(bool animated = false);
     void         stopScrolling(); // cancels glide/fling
 
     // After every offset change (load older history near the top, etc.).
-    std::function<void()> onScroll;
+    prim::Fn<void()> onScroll;
 
     // An overlay thumb for lists instead of the default bar: a fixed
     // 4 px pill in one colour (no hover widening or darkening), full height,
@@ -63,6 +67,9 @@ protected:
     // Call after the content moved from oldOffset to newOffset by scrolling
     // alone: blits (when `blit`) and notifies.
     void          moved(float oldOffset, float newOffset, bool blit = true);
+    // What shows through a transparent area, or the focus ring, does not
+    // move with the content: such an area is repainted instead.
+    bool          canBlit() const;
     RectF         barZone() const; // the strip the scrollbar lives in (local)
     // Custom animation hook for subclasses (VirtualList's jump-to-item).
     virtual bool  tickCustom(double dtMs) { return false; }
@@ -107,6 +114,43 @@ protected:
 private:
     View *_content = nullptr;
     float _offset = 0, _contentH = 0;
+};
+
+// ── HScroll ─────────────────────────────────────────────────────────────────
+// One line of content (a row by default) that scrolls sideways when it is
+// wider than the view: a sideways swipe with the usual fling, a tilted wheel,
+// Shift+wheel, and Tab, which brings the focused item into view. Up/down
+// scrolling goes on to the page around it. Content that fits is left alone.
+class HScroll : public View {
+public:
+    HScroll();
+    View *content() const { return _content; }
+    float scrollOffset() const { return _offset; }
+    bool  canScroll() const { return _contentW > width() + 0.5f; }
+    void  scrollTo(float x);
+    // Scrolls the least amount that shows `item` with the edge of the next
+    // one; before the first layout, at that layout.
+    void  reveal(const View *item);
+    void  revealFocus(const View *descendant) override { reveal(descendant); }
+
+    SizeF measureContent(float availW, float availH) override;
+    void  layout() override;
+    bool  onEvent(Event &e) override;
+    bool  tick(double nowMs) override;
+    void  interruptAnimation() override { _anim = Anim::None; }
+
+private:
+    void startAnim(bool glide);
+
+    enum class Anim : uint8_t { None, Glide, Fling };
+    enum class Axis : uint8_t { Undecided, X, Y };
+    View       *_content  = nullptr;
+    View       *_outer    = nullptr; // takes the rest of an up/down gesture begun here
+    const View *_reveal   = nullptr; // until the first layout
+    double      _lastTick = 0, _lastMove = 0;
+    float       _offset = 0, _contentW = 0, _velocity = 0, _glideLeft = 0;
+    Anim        _anim = Anim::None;
+    Axis        _axis = Axis::Undecided;
 };
 
 // ── VirtualList ─────────────────────────────────────────────────────────────
@@ -175,7 +219,7 @@ public:
     // Animated jumps glide the last ~viewport of distance even from far away
     // (a far jump lands near the target first), honouring reduced motion.
     void scrollToItem(int index, ItemAlign a = ItemAlign::Start, bool animated = true);
-    void scrollToBottom(bool animated = false);
+    void scrollToBottom(bool animated = false) override;
     bool pinned() const { return _pinned; } // stuck to the bottom
 
     int   firstVisible() const; // -1 when empty

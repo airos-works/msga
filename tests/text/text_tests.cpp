@@ -7,11 +7,12 @@
 
 #include <hb.h>
 
-#include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -170,6 +171,46 @@ void rtl() {
     // Hit testing inside the Hebrew word maps back to it.
     const HitResult h = l->hitTest({(xShin + xMem) / 2, l->baseline(0) - 3});
     CHECK(h.offset >= 4 && h.offset <= 12);
+}
+
+std::string lower(std::string s) {
+    for (char &c : s)
+        c = c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
+    return s;
+}
+
+// The UI family setting: any installed family by name in any case; empty or
+// unknown means the default; monospace text keeps its own family.
+void uiFamily() {
+    const std::vector<std::string> fams = text::uiFamilies();
+    const std::string              def  = text::defaultUiFamily();
+    const std::string              mono = fonts::familyName(fonts::primary(Style{.mono = true}));
+    std::printf("  %zu ui families, default %s\n", fams.size(), def.c_str());
+    CHECK(!fams.empty());
+    CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
+    for (size_t i = 1; i < fams.size(); ++i) // sorted, one entry per family
+        CHECK(lower(fams[i - 1]) < lower(fams[i]));
+    CHECK(std::find(fams.begin(), fams.end(), def) != fams.end());
+    std::string other;
+    for (const std::string &f : fams)
+        if (lower(f) != lower(def) && lower(f) != mono) {
+            other = f;
+            break;
+        }
+    if (other.empty()) {
+        std::printf("  (one family installed; switching skipped)\n");
+    } else {
+        CHECK(text::setUiFamily(lower(other))); // any case
+        CHECK(fonts::familyName(fonts::primary(Style{})) == lower(other));
+        CHECK(fonts::familyName(fonts::primary(Style{.weight = Weight::Bold})) == lower(other));
+        CHECK(fonts::familyName(fonts::primary(Style{.mono = true})) == mono);
+        CHECK(!text::setUiFamily(other)); // already set
+        CHECK(text::setUiFamily({}));
+    }
+    CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
+    CHECK(!text::setUiFamily("No Such Font 259")); // uninstalled: stays the default
+    CHECK(!text::setUiFamily(mono));               // not a UI candidate
+    CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
 }
 
 void cjkFallback() {
@@ -520,28 +561,43 @@ void perf() {
     gfx::Painter p(bmp.view(), 2);
     for (int i = 0; i < 50; ++i) // warm caches (fonts, fallback, glyphs)
         Layout::build(t, o, 2)->paint(p, {0, 0});
-    double best = 1e9;
-    for (int round = 0; round < 5; ++round) {
-        const int  n  = 2000;
-        const auto t0 = std::chrono::steady_clock::now();
+    // Against shaping the same text once with bare HarfBuzz, in turns: a busy
+    // machine slows both, so the ratio holds where microseconds don't.
+    hb_font_t   *font   = fonts::hbFont(fonts::primary(Style{}), 0);
+    hb_buffer_t *buf    = hb_buffer_create();
+    const auto   timeUs = [](int n, auto &&fn) {
+        const std::clock_t t0 = std::clock();
         for (int i = 0; i < n; ++i)
-            Layout::build(t, o, 2);
-        const double us =
-            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
-                .count() /
-            n;
-        best = std::min(best, us);
+            fn();
+        return double(std::clock() - t0) * 1e6 / CLOCKS_PER_SEC / n;
+    };
+    std::vector<double> layouts, ratios;
+    for (int round = 0; round < 41; ++round) {
+        const double layoutUs = timeUs(100, [&] { Layout::build(t, o, 2); });
+        const double shapeUs  = timeUs(400, [&] {
+            hb_buffer_reset(buf);
+            hb_buffer_add_utf8(buf, t.text.data(), int(t.text.size()), 0, int(t.text.size()));
+            hb_buffer_guess_segment_properties(buf);
+            hb_shape(font, buf, nullptr, 0);
+        });
+        layouts.push_back(layoutUs);
+        ratios.push_back(layoutUs / std::max(shapeUs, 1e-3));
     }
-    auto       l  = Layout::build(t, o, 2);
-    const int  np = 2000;
-    const auto t1 = std::chrono::steady_clock::now();
-    for (int i = 0; i < np; ++i)
-        l->paint(p, {0, 0});
-    const double paintUs =
-        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() /
-        np;
-    std::printf("  layout %.1f us, paint %.1f us (scale 2)\n", best, paintUs);
-    CHECK(best < 200);
+    hb_buffer_destroy(buf);
+    std::sort(layouts.begin(), layouts.end());
+    std::sort(ratios.begin(), ratios.end());
+    const double ratio   = ratios[ratios.size() / 2];
+    const auto   l       = Layout::build(t, o, 2);
+    const double paintUs = timeUs(2000, [&] { l->paint(p, {0, 0}); });
+    std::printf(
+        "  layout %.1f us, %.2fx its shaping (%.2f-%.2f); paint %.1f us (scale 2)\n",
+        layouts[layouts.size() / 2],
+        ratio,
+        ratios.front(),
+        ratios.back(),
+        paintUs
+    );
+    CHECK(ratio < 12); // 7-8 in a debug build, less in an optimized one
 }
 
 // The colour emoji font renders in colour: CBDT (Noto Color Emoji, Linux),
@@ -555,7 +611,7 @@ void emojiColor() {
     }
     std::printf("  emoji font: %s\n", fonts::familyName(k).c_str());
     hb_codepoint_t gid = 0;
-    CHECK(hb_font_get_nominal_glyph(fonts::hbFont(k), 0x1F600, &gid)); // 😀
+    CHECK(hb_font_get_nominal_glyph(fonts::hbFont(k, 0), 0x1F600, &gid)); // 😀
     // 30 and 36 fall between Apple Color Emoji's strikes (20 26 32 40 …).
     for (uint32_t px : {20u, 30u, 36u, 64u}) {
         fonts::Raster r;
@@ -699,7 +755,7 @@ void colrV1() {
     };
     for (const Probe &pr : probes) {
         hb_codepoint_t gid = 0;
-        CHECK(hb_font_get_nominal_glyph(fonts::hbFont(k), pr.cp, &gid));
+        CHECK(hb_font_get_nominal_glyph(fonts::hbFont(k, 0), pr.cp, &gid));
         fonts::Raster r;
         CHECK(fonts::rasterize(k, gid, uint32_t(kPpem * 64), 0, &r));
         CHECK(r.color && r.argb);
@@ -946,6 +1002,226 @@ void caretLongLine() {
     CHECK(w->wordStart(1000) == 2);
 }
 
+// Optical size and tracking (macOS): San Francisco's opsz follows the point
+// size, clamped to its axis (17..96, default 28), and HarfBuzz gets one font
+// per point size for trak instead of a shared font changed while shaping.
+// Elsewhere keys and fonts don't depend on the size.
+// Two layouts of the same text that must be the same in everything a
+// caller can see: size, lines, boxes, hits, carets, selections, words.
+bool sameLayout(const Layout &a, const Layout &b, const std::string &text, const char *what) {
+    int        bad  = 0;
+    const auto near = [](float x, float y) { return std::fabs(x - y) < 0.001f; };
+    const auto rect = [&](const gfx::RectF &x, const gfx::RectF &y) {
+        return near(x.x, y.x) && near(x.y, y.y) && near(x.w, y.w) && near(x.h, y.h);
+    };
+    if (!near(a.width(), b.width()) || !near(a.height(), b.height()) ||
+        a.lineCount() != b.lineCount() || a.truncated() != b.truncated())
+        ++bad;
+    for (int i = 0; !bad && i < a.lineCount(); ++i)
+        if (!near(a.baseline(i), b.baseline(i)) || !rect(a.lineRect(i), b.lineRect(i)))
+            ++bad;
+    if (a.boxes().size() != b.boxes().size())
+        ++bad;
+    for (size_t i = 0; !bad && i < a.boxes().size(); ++i)
+        if (a.boxes()[i].id != b.boxes()[i].id || !rect(a.boxes()[i].rect, b.boxes()[i].rect))
+            ++bad;
+    for (float y = -2; !bad && y < a.height() + 4; y += 3.5f)
+        for (float x = -3; !bad && x < a.width() + 6; x += 4.25f) {
+            const HitResult h = a.hitTest({x, y}), k = b.hitTest({x, y});
+            if (h.offset != k.offset || h.linkId != k.linkId || h.inside != k.inside)
+                ++bad;
+        }
+    for (uint32_t off = 0; !bad && off <= text.size(); ++off) {
+        if (!rect(a.caretRect(off), b.caretRect(off)))
+            ++bad;
+        for (int dy : {-1, 1})
+            if (a.moveCaret(off, 0, dy) != b.moveCaret(off, 0, dy))
+                ++bad;
+        if (a.wordStart(off) != b.wordStart(off) || a.wordEnd(off) != b.wordEnd(off))
+            ++bad;
+    }
+    for (uint32_t from = 0; !bad && from < text.size(); from += 5) {
+        const auto x = a.selectionRects(from, uint32_t(text.size()) - from / 2);
+        const auto y = b.selectionRects(from, uint32_t(text.size()) - from / 2);
+        if (x.size() != y.size())
+            ++bad;
+        for (size_t i = 0; !bad && i < x.size(); ++i)
+            if (!rect(x[i], y[i]))
+                ++bad;
+    }
+    if (bad)
+        std::printf("  differs: %s\n", what);
+    return !bad;
+}
+
+void rewrap() {
+    // A width change keeps the shaping and redoes only the lines: whatever it
+    // gives must be what a fresh build at that width gives.
+    struct Case {
+        const char    *name;
+        AttributedText text;
+        LayoutOptions  opts;
+    };
+    std::vector<Case> cases;
+    const auto        plain = [&](const char *name, std::string s, LayoutOptions o = {}) {
+        AttributedText t;
+        t.append(s, Style{});
+        cases.push_back({name, std::move(t), o});
+    };
+    plain(
+        "latin",
+        "The quick brown fox jumps over the lazy dog and keeps running far away, "
+        "past the river and the hills, until the evening comes."
+    );
+    plain(
+        "newlines",
+        "first line\nsecond line that is a good deal longer than the first\n\n"
+        "after an empty one\r\nand a CRLF\n"
+    );
+    plain(
+        "bidi",
+        "English then \xD7\xA2\xD7\x91\xD7\xA8\xD7\x99\xD7\xAA \xD7\x9B\xD7\x90\xD7\x9F "
+        "and \xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A then back to English words here"
+    );
+    plain(
+        "emoji",
+        "Party \xF0\x9F\x8E\x89 time \xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD with "
+        "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7 "
+        "family and flags \xF0\x9F\x87\xB8\xF0\x9F\x87\xAA everywhere"
+    );
+    plain(
+        "cjk",
+        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE6\x96\x87\xE7\xAB\xA0"
+        "\xE3\x81\xAF\xE5\x8D\x98\xE8\xAA\x9E\xE3\x81\xAE\xE9\x96\x93\xE3\x81\xA7"
+        "\xE6\x8A\x98\xE3\x82\x8A\xE8\xBF\x94\xE3\x81\x99 mixed with English"
+    );
+    plain("long word", "a supercalifragilisticexpialidocious-and-then-some-more word breaks");
+    {
+        LayoutOptions o;
+        o.align = LayoutOptions::Align::Center;
+        plain("centred", "Centred text that wraps over a few lines at narrow widths", o);
+        o.align = LayoutOptions::Align::Right;
+        plain("right", "Right-aligned text that wraps over a few lines at narrow widths", o);
+        o          = {};
+        o.maxLines = 2;
+        o.ellipsis = true;
+        plain("ellipsis", "Two lines at most, then an ellipsis cuts the rest of this long text", o);
+        o.ellipsis = false;
+        plain("max lines", "Two lines at most, then the rest of this long text is just cut off", o);
+        o            = {};
+        o.lineHeight = 1.8f;
+        plain(
+            "line height", "Taller lines with some words to wrap across them at narrow widths", o
+        );
+    }
+    {
+        AttributedText t;
+        Style          bold, mono, link, box;
+        bold.weight     = Weight::Bold;
+        mono.mono       = true;
+        mono.background = gfx::rgb(0xEEEEEE);
+        link.linkId     = 3;
+        link.underline  = true;
+        box.inlineBoxId = 9;
+        box.boxWidth    = 20;
+        box.boxHeight   = 20;
+        t.append("Some ", Style{});
+        t.append("bold words", bold);
+        t.append(" and ", Style{});
+        t.append("inline code", mono);
+        t.append(" with a ", Style{});
+        t.append("link here", link);
+        t.append(" and a box ", Style{});
+        t.append(":e:", box);
+        t.append(" at the end of the rich text", Style{});
+        cases.push_back({"rich", std::move(t), LayoutOptions{}});
+    }
+    for (Case &c : cases)
+        for (float scale : {1.0f, 1.5f}) {
+            LayoutOptions o = c.opts;
+            o.maxWidth      = 1e9f;
+            auto l          = Layout::build(c.text, o, scale);
+            for (float w : {400.f, 37.f, 90.f, 150.f, 1e9f, 61.f, 250.f, 12.f, 400.f}) {
+                l->rewrap(w);
+                o.maxWidth = w;
+                auto fresh = Layout::build(c.text, o, scale);
+                char what[96];
+                std::snprintf(what, sizeof what, "%s at %.0f (scale %.1f)", c.name, w, scale);
+                CHECK(sameLayout(*l, *fresh, c.text.text, what));
+            }
+        }
+    // The comparison can tell: a rewrap to one width is not a build at another.
+    {
+        auto l = lay("The quick brown fox jumps over the lazy dog and keeps running", 1e9f);
+        l->rewrap(90);
+        auto other = lay("The quick brown fox jumps over the lazy dog and keeps running", 150);
+        std::printf("  (the next line is the control, expected)\n");
+        CHECK(!sameLayout(*l, *other, "The quick brown fox", "control"));
+    }
+    // Paint-time state stays: a recolour and an underlined link survive.
+    {
+        AttributedText t;
+        Style          link;
+        link.linkId = 4;
+        t.append("a link that wraps over lines ", link);
+        auto l = Layout::build(t, LayoutOptions{}, 1);
+        l->setUnderlinedLink(4);
+        l->rewrap(60);
+        CHECK(l->lineCount() > 1);
+    }
+    // No reshaping: a rewrap is not a build.
+    {
+        auto         l      = lay("words to wrap at several widths, again and again", 1e9f);
+        const size_t builds = layoutBuilds();
+        for (float w : {50.f, 80.f, 120.f})
+            l->rewrap(w);
+        CHECK(layoutBuilds() == builds);
+    }
+}
+
+void opticalSize() {
+    auto key = [](float size) {
+        Style st;
+        st.size = size;
+        return fonts::primary(st);
+    };
+    const FontKey k13 = key(13), k15 = key(15), k20 = key(20), k28 = key(28);
+    const bool    sf = fonts::familyName(k13) == "system font";
+    std::printf("  ui font: %s\n", fonts::familyName(k13).c_str());
+    CHECK(fonts::faceOf(k13) == fonts::faceOf(k28));
+    CHECK(k13 == k15); // both at or below the axis minimum, or not sized
+#ifdef __APPLE__
+    if (sf) {
+        CHECK(fonts::opszOf(k13) != 0);
+        CHECK(fonts::opszOf(k20) != 0 && k20 != k13);
+        CHECK(fonts::opszOf(k28) == 0); // the axis default: no variation
+    }
+#else
+    CHECK(fonts::opszOf(k13) == 0 && k13 == k20 && k13 == k28);
+#endif
+    hb_font_t *f13 = fonts::hbFont(k13, 13);
+    CHECK(f13 && fonts::hbFont(k13, 13) == f13);
+    hb_font_t *f15 = fonts::hbFont(k13, 15);
+    auto       w   = [](float size) {
+        Style st;
+        st.size = size;
+        return lay("Hamburgefonstiv 0123456789", 1e9f, 1, st)->width() / size;
+    };
+    const float em12 = w(12), em24 = w(24);
+    std::printf("  width per em: 12 px %.4f, 24 px %.4f\n", em12, em24);
+#ifdef __APPLE__
+    if (sf) {
+        CHECK(f15 != f13);
+        CHECK(hb_font_get_ptem(f13) == 13 && hb_font_get_ptem(f15) == 15);
+        CHECK(std::fabs(em12 - em24) > 0.01f); // trak and opsz depend on the size
+    }
+#else
+    CHECK(f15 == f13);
+    CHECK(std::fabs(em12 - em24) < 0.01f);
+#endif
+    (void)sf;
+}
+
 struct Case {
     const char *name;
     void (*fn)();
@@ -960,6 +1236,7 @@ constexpr Case kCases[] = {
     {"colrv1", colrV1},
     {"rtl", rtl},
     {"cjk_fallback", cjkFallback},
+    {"ui_family", uiFamily},
     {"hit_roundtrip", hitRoundtrip},
     {"inline_box", inlineBox},
     {"style_boundary", styleBoundary},
@@ -976,6 +1253,8 @@ constexpr Case kCases[] = {
     {"caret_long_line", caretLongLine},
     {"underline_link", underlineLink},
     {"selection_order", selectionOrder},
+    {"optical_size", opticalSize},
+    {"rewrap", rewrap},
 };
 
 } // namespace

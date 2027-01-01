@@ -1,6 +1,12 @@
 #include "app/model/image_size.h"
 
+#include "base/exif.h"
+#include "base/file.h"
+#include "base/mime.h"
+#include "base/str.h"
 #include "prim/bytes.h"
+
+#include <algorithm>
 
 #include <cstdio>
 #include <cstring>
@@ -53,12 +59,15 @@ bool imageSize(const std::string &path, int32_t *w, int32_t *h) {
     if (!f)
         return false;
     Window               win(f);
-    size_t               n = 0;
-    const unsigned char *p = win.head(&n);
+    size_t               n           = 0;
+    const unsigned char *p           = win.head(&n);
+    int                  orientation = 1;
     if (n >= 24 && std::memcmp(p, "\x89PNG\r\n\x1a\n", 8) == 0 &&
         std::memcmp(p + 12, "IHDR", 4) == 0) {
-        *w = int32_t(be32(p + 16));
-        *h = int32_t(be32(p + 20));
+        *w          = int32_t(be32(p + 16));
+        *h          = int32_t(be32(p + 20));
+        // eXIf comes before the image data, so in the first bytes as a rule.
+        orientation = exif::orientation(std::string_view(reinterpret_cast<const char *>(p), n));
     } else if (n >= 10 && std::memcmp(p, "GIF8", 4) == 0) {
         *w = int32_t(le16(p + 6));
         *h = int32_t(le16(p + 8));
@@ -93,6 +102,16 @@ bool imageSize(const std::string &path, int32_t *w, int32_t *h) {
                 continue;
             }
             const uint32_t len = be16(q + 2);
+            // EXIF (before the frame header): its orientation is read from
+            // the segment's first bytes, where the first IFD sits.
+            if (marker == 0xE1 && len > 8) {
+                const size_t take = std::min<size_t>(len - 2, 4096);
+                if (const unsigned char *e = win.at(i + 4, take))
+                    if (std::memcmp(e, "Exif\0\0", 6) == 0)
+                        orientation = exif::orientationOfExif(
+                            std::string_view(reinterpret_cast<const char *>(e), take)
+                        );
+            }
             if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 &&
                 marker != 0xCC) {
                 *h = int32_t(be16(q + 5));
@@ -103,7 +122,25 @@ bool imageSize(const std::string &path, int32_t *w, int32_t *h) {
         }
     }
     std::fclose(f);
+    // A photo that is to be turned a quarter shows with its sides swapped
+    // (as decodeImage turns it).
+    if (exif::swapsSides(orientation))
+        std::swap(*w, *h);
     return *w > 0 && *h > 0;
+}
+
+File fileFromPath(const std::string &path) {
+    File f;
+    f.id                  = "pending:" + path;
+    f.name                = std::string(file::baseName(path));
+    f.path                = path;
+    f.size                = std::max<int64_t>(0, file::size(path));
+    const std::string ext = str::asciiLower(file::extension(f.name));
+    f.prettyType          = str::asciiUpper(ext);
+    f.mime                = std::string(mime::fromNameOr(f.name));
+    if (imageSize(path, &f.width, &f.height) && !str::startsWith(f.mime, "image/"))
+        f.mime = "image/" + ext;
+    return f;
 }
 
 } // namespace model

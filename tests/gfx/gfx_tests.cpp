@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 
 using namespace gfx;
@@ -42,6 +43,15 @@ void operator delete(void *q) noexcept {
     std::free(p);
 }
 void operator delete(void *q, size_t) noexcept {
+    operator delete(q);
+}
+// The nothrow pair too (std::stable_sort's buffer): left alone, it keeps the
+// runtime's allocator while its memory comes back through ours, which would
+// read a header that isn't there.
+void *operator new(size_t n, const std::nothrow_t &) noexcept {
+    return operator new(n);
+}
+void operator delete(void *q, const std::nothrow_t &) noexcept {
     operator delete(q);
 }
 
@@ -719,6 +729,32 @@ const unsigned char kJpeg[] = {
     0x12, 0x1a, 0xaa, 0x13, 0x5e, 0x03, 0xff, 0xd9,
 };
 
+// A 3×2 RGBA PNG, every pixel its own colour (red 40·(x + 3y) + 20), with
+// an eXIf chunk asking for orientation `o` (stb checks neither CRC nor
+// Adler: they're left zero). The deflate is one stored block.
+std::string orientedPng(int o) {
+    const auto be32 = [](size_t v) {
+        return std::string{char(v >> 24), char(v >> 16), char(v >> 8), char(v)};
+    };
+    const auto chunk = [&](const char *type, const std::string &data) {
+        return be32(data.size()) + type + data + std::string(4, '\0');
+    };
+    std::string raw;
+    for (int y = 0; y < 2; ++y) {
+        raw += '\0'; // filter: none
+        for (int x = 0; x < 3; ++x)
+            raw += std::string{char(40 * (x + 3 * y) + 20), '\0', '\0', char(255)};
+    }
+    const size_t      n    = raw.size();
+    const std::string zlib = std::string("\x78\x01\x01", 3) + char(n & 255) + char(n >> 8) +
+                             char(~n & 255) + char((~n >> 8) & 255) + raw + std::string(4, '\0');
+    const std::string ihdr = be32(3) + be32(2) + std::string("\x08\x06\0\0\0", 5);
+    const std::string exif = std::string("MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0", 19) +
+                             char(o) + std::string(6, '\0');
+    return std::string("\x89PNG\r\n\x1a\n", 8) + chunk("IHDR", ihdr) + chunk("eXIf", exif) +
+           chunk("IDAT", zlib) + chunk("IEND", "");
+}
+
 void testDecode() {
     const std::string dir = MSGA_TEST_ASSETS;
     for (const char *name : {"alex", "mira", "deploybot"}) {
@@ -752,6 +788,83 @@ void testDecode() {
             CHECK((l >> 24) == 255 && ((l >> 16) & 255) > 240 && (l & 255) < 16);
             CHECK(((r >> 16) & 255) < 16 && (r & 255) > 240);
         }
+    }
+    {
+        // The same JPEG with an EXIF orientation (a phone's photo): turned
+        // upright, so where the red half ends up says which way.
+        const std::string jpeg(reinterpret_cast<const char *>(kJpeg), sizeof kJpeg);
+        struct Case {
+            int  o;
+            bool tall;  // 8×32 once turned
+            char redAt; // the red half: l(eft) r(ight) t(op) b(ottom)
+        };
+        for (const Case k :
+             {Case{1, false, 'l'},
+              Case{2, false, 'r'},
+              Case{3, false, 'r'},
+              Case{4, false, 'l'},
+              Case{5, true, 't'},
+              Case{6, true, 't'},
+              Case{7, true, 'b'},
+              Case{8, true, 'b'}}) {
+            // APP1: "Exif\0\0", a big-endian byte-order header, one entry.
+            const std::string exif =
+                std::string("Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0", 25) +
+                char(k.o) + std::string("\0\0\0\0\0\0", 6);
+            const size_t      len = exif.size() + 2;
+            const std::string app1 =
+                std::string("\xff\xe1") + char(len >> 8) + char(len & 255) + exif;
+            const std::string bytes = jpeg.substr(0, 2) + app1 + jpeg.substr(2);
+            Bitmap            b;
+            CHECK(decodeImage(bytes, &b));
+            CHECK(b.width() == (k.tall ? 8 : 32) && b.height() == (k.tall ? 32 : 8));
+            if (b.width() != (k.tall ? 8 : 32))
+                continue;
+            const uint32_t first = px(b, 4, 4), last = k.tall ? px(b, 4, 28) : px(b, 28, 4);
+            const auto red  = [](uint32_t c) { return ((c >> 16) & 255) > 240 && (c & 255) < 16; };
+            const auto blue = [](uint32_t c) { return ((c >> 16) & 255) < 16 && (c & 255) > 240; };
+            const bool redFirst = k.redAt == 'l' || k.redAt == 't';
+            CHECK(red(redFirst ? first : last));
+            CHECK(blue(redFirst ? last : first));
+        }
+    }
+    for (int o = 1; o <= 8; ++o) {
+        // Every pixel where the orientation puts it, read back the other
+        // way: the stored pixel (sx, sy) each upright (x, y) shows.
+        Bitmap b;
+        CHECK(decodeImage(orientedPng(o), &b));
+        const bool tall = o >= 5;
+        CHECK(b.width() == (tall ? 2 : 3) && b.height() == (tall ? 3 : 2));
+        if (b.width() != (tall ? 2 : 3))
+            continue;
+        for (int y = 0; y < b.height(); ++y)
+            for (int x = 0; x < b.width(); ++x) {
+                int sx = x, sy = y; // 1
+                switch (o) {
+                case 2:
+                    sx = 2 - x;
+                    break;
+                case 3:
+                    sx = 2 - x, sy = 1 - y;
+                    break;
+                case 4:
+                    sy = 1 - y;
+                    break;
+                case 5:
+                    sx = y, sy = x;
+                    break;
+                case 6:
+                    sx = y, sy = 1 - x;
+                    break;
+                case 7:
+                    sx = 2 - y, sy = 1 - x;
+                    break;
+                case 8:
+                    sx = 2 - y, sy = x;
+                    break;
+                }
+                CHECK(((px(b, x, y) >> 16) & 255) == uint32_t(40 * (sx + 3 * sy) + 20));
+            }
     }
     Bitmap junk;
     CHECK(!decodeImage("not an image at all", &junk));
@@ -818,6 +931,34 @@ void testAnim() {
     CHECK(decodeAnimation(png, &one) && one.size() == 1);
 }
 
+// Disposal method 3 ("restore to previous") twice in a row: the canvas goes
+// back to how it was before each frame, so the first one's pixels never come
+// back. A 2x1 GIF: red, red (kept); green at x=0 (restore); blue at x=0
+// (restore); black at x=1 (kept), over a canvas red at x=0 again, as giflib
+// and browsers play it.
+void testGifRestorePrevious() {
+    const std::string_view gif(
+        "\x47\x49\x46\x38\x39\x61\x02\x00\x01\x00\xf1\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff"
+        "\x00\x00\x00\x21\xff\x0b\x4e\x45\x54\x53\x43\x41\x50\x45\x32\x2e\x30\x03\x01\x00\x00\x00"
+        "\x21\xf9\x04\x04\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x02\x00\x01\x00\x00\x02\x02\x04\x51"
+        "\x00\x21\xf9\x04\x0c\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c"
+        "\x01\x00\x21\xf9\x04\x0c\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02"
+        "\x54\x01\x00\x21\xf9\x04\x04\x0a\x00\x00\x00\x2c\x01\x00\x00\x00\x01\x00\x01\x00\x00\x02"
+        "\x02\x5c\x01\x00\x3b",
+        137
+    );
+    std::vector<AnimFrame> f;
+    CHECK(decodeAnimation(gif, &f));
+    CHECK(f.size() == 4);
+    if (f.size() != 4)
+        return;
+    const uint32_t red = 0xffff0000u, green = 0xff00ff00u, blue = 0xff0000ffu, black = 0xff000000u;
+    CHECK(px(f[0].frame, 0, 0) == red && px(f[0].frame, 1, 0) == red);
+    CHECK(px(f[1].frame, 0, 0) == green && px(f[1].frame, 1, 0) == red);
+    CHECK(px(f[2].frame, 0, 0) == blue && px(f[2].frame, 1, 0) == red);
+    CHECK(px(f[3].frame, 0, 0) == red && px(f[3].frame, 1, 0) == black);
+}
+
 // The frame budget and the decode-time fit (P11): frames shrunk as they are
 // decoded are the frames coverResize makes of the full-size ones, and an
 // animation past the budget keeps its first frame only.
@@ -854,6 +995,32 @@ void testAnimBudget() {
     );
     // The default budget is about frames × canvas: a 240×160 animation fits.
     CHECK(AnimOptions{}.maxPixels >= int64_t(240) * 160 * int64_t(full.size()));
+    // Asked bigger than the canvas: never enlarged, the asked aspect kept
+    // (the painter scales up), so frames cost what the canvas does at most.
+    const int   cw = full[0].frame.width(), ch = full[0].frame.height();
+    AnimOptions big;
+    big.width  = cw * 3;
+    big.height = ch * 2;
+    std::vector<AnimFrame> clamped;
+    CHECK(decodeAnimation(bytes, &clamped, big) && clamped.size() == full.size());
+    bool fits = !clamped.empty();
+    for (const AnimFrame &f : clamped)
+        fits &= f.frame.width() <= cw && f.frame.height() <= ch;
+    CHECK(fits);
+    if (!clamped.empty()) // 3w × 2h shrunk by a third: the full width, two thirds of the height
+        CHECK(
+            clamped[0].frame.width() == cw && std::abs(clamped[0].frame.height() - ch * 2 / 3) <= 1
+        );
+    // maxFrames 1: the first frame alone, as decoded with all of them.
+    AnimOptions first = o;
+    first.maxPixels   = AnimOptions{}.maxPixels;
+    first.maxFrames   = 1;
+    std::vector<AnimFrame> one;
+    CHECK(decodeAnimation(bytes, &one, first) && one.size() == 1);
+    CHECK(
+        one.size() == 1 &&
+        std::memcmp(one[0].frame.pixels(), fit[0].frame.pixels(), 80 * 60 * 4) == 0
+    );
 }
 
 // Regression: a real GIF stopped animating partway through because its LZW
@@ -957,7 +1124,7 @@ void testSnapped() {
 }
 
 void testIcons() {
-    CHECK(kIconCount == 90); // gfx/ui/*.svg + the tray plane + the logo
+    CHECK(kIconCount == 94); // gfx/ui/*.svg + the tray plane + the logo
     for (int size : {16, 20, 24, 48}) {
         int bad = 0;
         for (int i = 0; i < kIconCount; ++i) {
@@ -1044,6 +1211,181 @@ bool near(uint32_t got, uint32_t want, int tol) {
         if (std::abs(int((got >> sh) & 255) - int((want >> sh) & 255)) > tol)
             return false;
     return true;
+}
+
+// A GIF played from its file a frame at a time: the frames decodeAnimation
+// keeps, the same pixels and delays, then the first again.
+void testAnimStream() {
+    const std::string path = std::string(MSGA_TEST_ASSETS) + "/gifs/party-confetti.gif";
+    std::string       bytes;
+    CHECK(readFile(path, &bytes));
+    AnimOptions o;
+    o.width  = 80;
+    o.height = 60;
+    std::vector<AnimFrame> want;
+    CHECK(decodeAnimation(bytes, &want, o) && want.size() > 2);
+    std::unique_ptr<AnimStream> s = AnimStream::open(path, 80, 60);
+    CHECK(s != nullptr);
+    if (!s || want.size() < 3)
+        return;
+    const auto same = [](const AnimFrame &a, const AnimFrame &b) {
+        return a.frame.width() == b.frame.width() && a.frame.height() == b.frame.height() &&
+               a.delayMs == b.delayMs &&
+               std::memcmp(
+                   a.frame.pixels(),
+                   b.frame.pixels(),
+                   size_t(a.frame.width()) * size_t(a.frame.height()) * 4
+               ) == 0;
+    };
+    // Twice round: the last frame is followed by the first.
+    bool match = true;
+    for (size_t i = 0; i < 2 * want.size(); ++i) {
+        AnimFrame f;
+        match &= s->next(&f) && same(f, want[i % want.size()]);
+    }
+    CHECK(match);
+    // Over the budget the cache sets: cut to the first frame, and said so.
+    bool        cut = false;
+    AnimOptions c   = o;
+    c.maxPixels     = int64_t(80) * 60 * 2;
+    c.cut           = &cut;
+    std::vector<AnimFrame> one;
+    CHECK(decodeAnimation(bytes, &one, c) && one.size() == 1 && cut);
+    // Within it: whole, not cut.
+    c.maxPixels = AnimOptions{}.maxPixels;
+    CHECK(decodeAnimation(bytes, &one, c) && one.size() == want.size() && !cut);
+    // Not a GIF, or no file: nothing to stream.
+    CHECK(AnimStream::open(std::string(MSGA_TEST_ASSETS) + "/avatars/alex.png", 80, 60) == nullptr);
+    CHECK(AnimStream::open("/no/such/file.gif", 80, 60) == nullptr);
+}
+
+// GIPHY can serve a picked GIF as animated WebP, not GIF
+// a real one caught decodeAnimation returning just a static frame
+// fixture: a hand-made 4x4 red-then-blue animation
+// (`img2webp -loop 1 -d 100 red.png -d 150 blue.png`)
+void testAnimWebp() {
+    const std::string dir = MSGA_TEST_ASSETS;
+    std::string       bytes;
+    CHECK(readFile(dir + "/webp/two-frame-anim.webp", &bytes));
+    std::vector<AnimFrame> frames;
+#ifdef MSGA_GFX_WEBP
+    CHECK(decodeAnimation(bytes, &frames));
+    CHECK(frames.size() == 2);
+    if (frames.size() == 2) {
+        CHECK(frames[0].frame.width() == 4 && frames[0].frame.height() == 4);
+        CHECK(frames[0].delayMs == 100);
+        CHECK(frames[1].delayMs == 150);
+        CHECK(premulValid(frames[0].frame) && premulValid(frames[1].frame));
+        // red, then blue, opaque both frames
+        CHECK(near(px(frames[0].frame, 2, 2), 0xffff0000u, 3));
+        CHECK(near(px(frames[1].frame, 2, 2), 0xff0000ffu, 3));
+    }
+#else
+    // no libwebp compiled in: fails cleanly, never crashes
+    CHECK(!decodeAnimation(bytes, &frames));
+#endif
+    // The same frames on a 16384x16384 canvas (VP8X stores width-1 and
+    // height-1, 24-bit): refused from the header, before the demuxer
+    // allocates two canvas-sized buffers.
+    {
+        std::string  huge = bytes;
+        const size_t vp8x = huge.find("VP8X");
+        CHECK(vp8x != std::string::npos && vp8x + 18 <= huge.size());
+        if (vp8x != std::string::npos && vp8x + 18 <= huge.size()) {
+            const char side[3] = {char(0xff), char(0x3f), 0};
+            huge.replace(vp8x + 12, 3, side, 3);
+            huge.replace(vp8x + 15, 3, side, 3);
+            std::vector<AnimFrame> none;
+            CHECK(!decodeAnimation(huge, &none) && none.empty());
+        }
+    }
+    // Truncated and bit-flipped files must fail or decode, never crash
+    // same check testAnim() runs for every GIF fixture
+    for (size_t cut = 13; cut < bytes.size(); cut += std::max<size_t>(1, bytes.size() / 17)) {
+        std::vector<AnimFrame> part;
+        decodeAnimation(std::string_view(bytes).substr(0, cut), &part);
+        std::string flipped = bytes;
+        flipped[cut]        = char(flipped[cut] ^ 0x5a);
+        decodeAnimation(flipped, &part);
+    }
+}
+
+// A GIPHY-like WebP: lossy, many frames, transparency, frames drawn over
+// the previous ones. Each fixture is the GIF of the same name through
+// `gif2webp -lossy -q 70`, so it must play like that GIF: as many frames,
+// the same delays, and nearly the same composited pixels.
+void testAnimWebpMatchesGif() {
+    const std::string dir = MSGA_TEST_ASSETS;
+    for (const char *name : {"bouncing-ball", "pulse-rings"}) {
+        std::string gifBytes, webpBytes;
+        CHECK(readFile(dir + "/gifs/" + name + ".gif", &gifBytes));
+        CHECK(readFile(dir + "/webp/" + name + ".webp", &webpBytes));
+        std::vector<AnimFrame> gif, webp;
+        CHECK(decodeAnimation(gifBytes, &gif) && gif.size() > 1);
+#ifdef MSGA_GFX_WEBP
+        CHECK(decodeAnimation(webpBytes, &webp));
+        CHECK(webp.size() == gif.size());
+        for (size_t i = 0; i < std::min(gif.size(), webp.size()); ++i) {
+            const Bitmap &a = gif[i].frame, &b = webp[i].frame;
+            CHECK(webp[i].delayMs == gif[i].delayMs);
+            CHECK(premulValid(b));
+            CHECK(a.width() == b.width() && a.height() == b.height());
+            if (a.width() != b.width() || a.height() != b.height())
+                continue;
+            // Lossy: the mean channel error stays small, and no pixel is
+            // badly off (lossy edges reach ~85, a wrong blend or disposal
+            // ~230).
+            int64_t sum   = 0;
+            int     worst = 0;
+            for (int y = 0; y < a.height(); ++y)
+                for (int x = 0; x < a.width(); ++x)
+                    for (int s = 0; s < 32; s += 8) {
+                        const int d = std::abs(
+                            int((px(a, x, y) >> s) & 0xff) - int((px(b, x, y) >> s) & 0xff)
+                        );
+                        sum += d;
+                        worst = std::max(worst, d);
+                    }
+            const double mean = double(sum) / (int64_t(a.width()) * a.height() * 4);
+            CHECK(mean < 4.0);
+            CHECK(worst < 128);
+        }
+        // Shrunk while decoding, like a thumbnail: every frame at the size.
+        AnimOptions o;
+        o.width  = 80;
+        o.height = 60;
+        std::vector<AnimFrame> small;
+        CHECK(decodeAnimation(webpBytes, &small, o) && small.size() == gif.size());
+        for (const AnimFrame &f : small)
+            CHECK(f.frame.width() == 80 && f.frame.height() == 60 && premulValid(f.frame));
+#else
+        CHECK(!decodeAnimation(webpBytes, &webp));
+#endif
+    }
+}
+
+// Mirrors testAnimBudget, for the animated-WebP decoder's identical
+// kept-pixels early exit
+void testAnimWebpBudget() {
+    const std::string dir = MSGA_TEST_ASSETS;
+    std::string       bytes;
+    CHECK(readFile(dir + "/webp/three-frame-anim.webp", &bytes));
+#ifdef MSGA_GFX_WEBP
+    std::vector<AnimFrame> full;
+    CHECK(decodeAnimation(bytes, &full) && full.size() == 3);
+    AnimOptions            o;
+    std::vector<AnimFrame> capped;
+    // exactly the budget: every frame stays
+    o.maxPixels = int64_t(4) * 4 * int64_t(full.size());
+    CHECK(decodeAnimation(bytes, &capped, o) && capped.size() == full.size());
+    // one pixel short: the first frame alone, still
+    o.maxPixels -= 1;
+    CHECK(decodeAnimation(bytes, &capped, o) && capped.size() == 1);
+    CHECK(near(px(capped[0].frame, 2, 2), 0xffff0000u, 3)); // the first frame, red
+#else
+    std::vector<AnimFrame> frames;
+    CHECK(!decodeAnimation(bytes, &frames));
+#endif
 }
 
 void testPaint2() {
@@ -1698,7 +2040,12 @@ const Group kGroups[] = {
     {"shadow", testShadow},
     {"decode", testDecode},
     {"anim", testAnim},
+    {"gifrestore", testGifRestorePrevious},
+    {"animwebp", testAnimWebp},
+    {"animwebpgif", testAnimWebpMatchesGif},
+    {"animwebpbudget", testAnimWebpBudget},
     {"animbudget", testAnimBudget},
+    {"animstream", testAnimStream},
     {"giflzwlimit", testGifLzwDictionaryLimit},
     {"snapped", testSnapped},
     {"icons", testIcons},

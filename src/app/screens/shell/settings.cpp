@@ -8,10 +8,10 @@
 #include "base/log.h"
 #include "base/secret.h"
 #include "base/str.h"
+#include "base/thread.h"
 #include "base/time.h"
 
 #include <algorithm>
-#include <mutex>
 #include <unordered_map>
 
 // MSGA_GIPHY_KEY comes from credentials.cmake (screens/settings/CMakeLists.txt);
@@ -30,24 +30,36 @@ const struct {
     bool Settings::*field;
 } kBools[] = {
     {"useTray", &Settings::useTray},
+    {"showRail", &Settings::showRail},
     {"use24h", &Settings::use24h},
     {"threadsInline", &Settings::threadsInline},
     {"linkPreviews", &Settings::linkPreviews},
     {"ctrlEnterSends", &Settings::ctrlEnterSends},
     {"spellCheck", &Settings::spellCheck},
     {"markdownFormatting", &Settings::markdownFormatting},
+    {"smileyToEmoji", &Settings::smileyToEmoji},
     {"showAgentsApps", &Settings::showAgentsApps},
+    {"externalSection", &Settings::externalSection},
     {"unreadsOnly", &Settings::unreadsOnly},
+    {"directAndExternalFirst", &Settings::directAndExternalFirst},
+    {"unreadsOnlyAppliesToCustomSections", &Settings::unreadsOnlyAppliesToCustomSections},
+    {"unreadsOnlyAppliesToStarred", &Settings::unreadsOnlyAppliesToStarred},
     {"animateEmoji", &Settings::animateEmoji},
     {"animateMedia", &Settings::animateMedia},
+    {"playLargeGifs", &Settings::playLargeGifs},
     {"customTrayIcon", &Settings::customTrayIcon},
     {"notifications", &Settings::notifications},
     {"notifyHuddles", &Settings::notifyHuddles},
     {"boldMentionsOnly", &Settings::boldMentionsOnly},
     {"notifySound", &Settings::notifySound},
+    {"notifyPopups", &Settings::notifyPopups},
+    {"notifyOnceUntilRead", &Settings::notifyOnceUntilRead},
+    {"notifyKeepInPlace", &Settings::notifyKeepInPlace},
+    {"requestAttention", &Settings::requestAttention},
     {"voiceCleanup", &Settings::voiceCleanup},
     {"autoUpdates", &Settings::autoUpdates},
     {"minimizeToTray", &Settings::minimizeToTray},
+    {"startInTray", &Settings::startInTray},
     {"slackSession", &Settings::slackSession},
     {"trayMonochrome", &Settings::trayMonochrome},
 };
@@ -61,10 +73,14 @@ const struct {
     {"threadWidth", &Settings::threadWidth, 100, 4000},
     {"paletteLight", &Settings::paletteLight, 0, int(ui::Palette::Count) - 1},
     {"paletteDark", &Settings::paletteDark, 0, int(ui::Palette::Count) - 1},
-    {"fontSize", &Settings::fontSize, 0, 2},
+    {"fontSize", &Settings::fontSize, 0, 3},
+    {"fontPercent", &Settings::fontPercent, 50, 200},
     {"relevantDays", &Settings::relevantDays, 1, 365},
     {"names", &Settings::names, 0, 2},
+    {"quickReactions", &Settings::quickReactions, 0, 2},
     {"notifyLevel", &Settings::notifyLevel, 0, 1},
+    {"badgeLevel", &Settings::badgeLevel, 0, 1},
+    {"railDotLevel", &Settings::railDotLevel, 0, 1},
     {"cacheLimitMb", &Settings::cacheLimitMb, 50, 10240},
     {"presence", &Settings::presence, 0, 2},
     {"emojiSkinTone", &Settings::emojiSkinTone, 0, 6},
@@ -78,17 +94,22 @@ const struct {
     const char            *secret = nullptr;
 } kStrings[] = {
     {"language", &Settings::language},
+    {"declinedLanguage", &Settings::declinedLanguage},
+    {"uiFont", &Settings::uiFont},
     {"trayIconPath", &Settings::trayIconPath},
     {"soundId", &Settings::soundId},
     {"aiDefault", &Settings::aiDefault},
     {"aiLanguage", &Settings::aiLanguage},
     {"voiceGlossary", &Settings::voiceGlossary},
+    {"externalAgents", &Settings::externalAgents},
+    {"smileyMap", &Settings::smileyMap},
     {"slackClientId", &Settings::slackClientId},
     {"slackClientSecret", &Settings::slackClientSecret, "credentials/slackClientSecret"},
     {"slackAppToken", &Settings::slackAppToken, "credentials/slackXapp"},
     {"giphyKey", &Settings::giphyKey, "gif/giphy/apiKey"},
     {"claudeLastDir", &Settings::claudeLastDir},
     {"lastAttachDir", &Settings::lastAttachDir},
+    {"downloadsDir", &Settings::downloadsDir},
 };
 
 // Lists of strings (JSON arrays).
@@ -98,6 +119,7 @@ const struct {
 } kStringLists[] = {
     {"spellLanguages", &Settings::spellLanguages},
     {"emojiRecent", &Settings::emojiRecent},
+    {"quickReactionNames", &Settings::quickReactionNames},
     {"zenWorkspaces", &Settings::zenWorkspaces},
 };
 
@@ -160,9 +182,53 @@ void Settings::applyPalettes() const {
     ui::setPalette(true, ui::Palette(paletteDark));
 }
 
+float Settings::fontScale() const {
+    return fontSize == 0 ? 0.9f : fontSize == 2 ? 1.15f : fontSize == 3 ? fontPercent / 100.f : 1.f;
+}
+
 bool Settings::zenMode(std::string_view workspaceKey) const {
     return std::find(zenWorkspaces.begin(), zenWorkspaces.end(), workspaceKey) !=
            zenWorkspaces.end();
+}
+
+std::vector<std::string> Settings::oneClickReactions(const EmojiFilter &usable) const {
+    static const char *const kDefaults[] = {"white_check_mark", "eyes", "raised_hands"};
+    std::vector<std::string> out;
+    if (quickReactions != 1 && quickReactions != 2)
+        return out;
+    out.reserve(3);
+    auto add = [&](std::string_view n) {
+        if (out.size() < 3 && !n.empty() && std::find(out.begin(), out.end(), n) == out.end() &&
+            (!usable || usable(n)))
+            out.emplace_back(n);
+    };
+    for (const std::string &n : quickReactions == 2 ? quickReactionNames : emojiRecent) {
+        if (out.size() == 3)
+            return out;
+        add(n);
+    }
+    for (const char *n : kDefaults)
+        add(n);
+    return out;
+}
+
+void Settings::keepPlaces(const std::vector<std::string> &before, std::vector<std::string> &names) {
+    std::vector<std::string> placed(names.size());
+    std::vector<bool>        taken(names.size(), false);
+    for (size_t i = 0; i < placed.size() && i < before.size(); ++i)
+        if (const auto it = std::find(names.begin(), names.end(), before[i]); it != names.end()) {
+            placed[i]                         = before[i];
+            taken[size_t(it - names.begin())] = true;
+        }
+    size_t next = 0;
+    for (std::string &p : placed)
+        if (p.empty()) {
+            while (taken[next])
+                ++next;
+            p           = std::move(names[next]);
+            taken[next] = true;
+        }
+    names = std::move(placed);
 }
 
 void Settings::setZenMode(const std::string &workspaceKey, bool on) {
@@ -222,6 +288,16 @@ void fromJson(const json::Value r, Settings &s) {
         for (const json::Value e : r[k.key])
             if (!e.str().empty())
                 (s.*k.field).emplace_back(e.str());
+    for (const json::Value e : r["emojiUsage"])
+        if (!e.key().empty() && e.integer() > 0)
+            s.emojiUsage.emplace(
+                std::string(e.key()), int(std::min<int64_t>(e.integer(), INT32_MAX))
+            );
+    for (const json::Value e : r["mentionUsage"])
+        if (!e.key().empty() && e.integer() > 0)
+            s.mentionUsage.emplace(
+                std::string(e.key()), int(std::min<int64_t>(e.integer(), INT32_MAX))
+            );
     if (s.emojiSkinTone == 1)
         s.emojiSkinTone = 0; // tones are 2-6
     s.lastUpdateCheck = r["lastUpdateCheck"].integer();
@@ -239,13 +315,14 @@ void fromJson(const json::Value r, Settings &s) {
                  std::string(e["section"].str()),
                  std::string(e["sort"].str())}
             );
+    for (const json::Value e : r["sidebarCollapsed"])
+        if (!e["section"].str().empty())
+            s.sidebarCollapsed.push_back(
+                {std::string(e["workspace"].str()), std::string(e["section"].str())}
+            );
     for (const json::Value e : r["claudeRecentDirs"])
         if (!e["path"].str().empty())
             s.claudeRecentDirs.push_back({std::string(e["path"].str()), e["usedAt"].integer()});
-    // Earlier builds' one zen toggle: the Claude Code workspace's, the only
-    // one with zen mode (claude::kService:kWorkspaceId).
-    if (r["zenMode"].boolean(false) && s.zenWorkspaces.empty())
-        s.zenWorkspaces.push_back("claude-code:local");
     for (const json::Value e : r["claudeTeammateDirs"])
         if (!e["role"].str().empty() && !e["dir"].str().empty())
             s.claudeTeammateDirs.emplace_back(
@@ -311,6 +388,18 @@ std::string Settings::toFile() const {
     }
     if (lastUpdateCheck)
         w.key("lastUpdateCheck").value(lastUpdateCheck);
+    if (!emojiUsage.empty()) {
+        w.key("emojiUsage").beginObject();
+        for (const auto &[name, count] : emojiUsage)
+            w.key(name).value(int64_t(count));
+        w.endObject();
+    }
+    if (!mentionUsage.empty()) {
+        w.key("mentionUsage").beginObject();
+        for (const auto &[id, count] : mentionUsage)
+            w.key(id).value(int64_t(count));
+        w.endObject();
+    }
     w.key("customTheme");
     screens::writeCustomTheme(w, custom);
     if (!visitedAt.empty()) {
@@ -329,6 +418,17 @@ std::string Settings::toFile() const {
                 .value(p.section)
                 .key("sort")
                 .value(p.sort)
+                .endObject();
+        w.endArray();
+    }
+    if (!sidebarCollapsed.empty()) {
+        w.key("sidebarCollapsed").beginArray();
+        for (const SectionCollapsedPref &p : sidebarCollapsed)
+            w.beginObject()
+                .key("workspace")
+                .value(p.workspace)
+                .key("section")
+                .value(p.section)
                 .endObject();
         w.endArray();
     }
@@ -376,18 +476,31 @@ namespace {
 
 // The settings writes, numbered as they are asked for (UI thread): per
 // path the number of the newest one on disk, so a write overtaken by a
-// newer one is skipped.
-std::mutex                                g_writeMutex;
-std::unordered_map<std::string, uint64_t> g_written;
-uint64_t                                  g_asked = 0;
+// newer one is skipped; and the text that write put there, so a save that
+// changes nothing (a sort or collapse set back, the same emoji picked
+// again) costs no temp file, fsync and rename.
+struct Written {
+    uint64_t    n = 0;
+    std::string text;
+};
+base::Mutex                              g_writeMutex;
+std::unordered_map<std::string, Written> g_written;
+uint64_t                                 g_asked = 0;
 
 bool writeSettings(const std::string &path, const std::string &text, uint64_t n) {
-    std::lock_guard<std::mutex> lock(g_writeMutex);
-    uint64_t                   &done = g_written[path];
-    if (n <= done)
+    base::Lock lock(g_writeMutex);
+    Written   &done = g_written[path];
+    if (n <= done.n)
         return true;
-    done = n;
-    return file::writeAtomic(path, text, 0600);
+    done.n = n;
+    if (!done.text.empty() && text == done.text)
+        return true;
+    if (!file::writeAtomic(path, text, 0600)) {
+        done.text.clear(); // what is on disk is unknown now
+        return false;
+    }
+    done.text = text;
+    return true;
 }
 
 } // namespace

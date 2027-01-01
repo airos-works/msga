@@ -6,6 +6,7 @@
 //   posix/  our own HTTP/1.1 + WebSocket over sockets + mbedTLS (Linux)
 //   win/    WinHTTP (HTTP and its WebSocket API), the OS's TLS
 //   mac/    NSURLSession (data tasks, NSURLSessionWebSocketTask), the OS's TLS
+//   port/   the C port contract (src/port, port_net.h): the port's sockets and TLS
 #pragma once
 
 #include "net/net.h"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include "prim/fn.h"
 
 namespace net::detail {
 
@@ -30,11 +32,11 @@ inline constexpr size_t kThreadStack = 256 * 1024;
 
 // A request's cancel flag plus an OS object that set() signals, so a
 // transport blocked on the request wakes at once instead of polling the
-// flag: an eventfd (POSIX), a manual-reset event (Windows), a dispatch
-// semaphore that the exchange also waits on for its answer (macOS). Made
-// on the UI thread with the request, set there by Client::cancel or the
-// Client's destructor. If the OS object can't be made, waits fall back to
-// looking at the flag every 250 ms.
+// flag: a self-pipe (POSIX), a manual-reset event (Windows), a dispatch
+// semaphore that the exchange also waits on for its answer (macOS), a
+// port_cancel (a port build). Made on the UI thread with the request, set
+// there by Client::cancel or the Client's destructor. If the OS object
+// can't be made, waits fall back to looking at the flag every 250 ms.
 class Cancel {
 public:
     Cancel();
@@ -45,15 +47,15 @@ public:
     void                     set(); // any thread; idempotent
     bool                     isSet() const { return _flag.load(std::memory_order_acquire); }
     const std::atomic<bool> &flag() const { return _flag; }
-    // The OS object: an fd (-1: none), a HANDLE (0: none) or a
-    // dispatch_semaphore_t.
+    // The OS object: an fd to poll (-1: none), a HANDLE (0: none), a
+    // dispatch_semaphore_t or a port_cancel * (0: none).
     intptr_t                 os() const { return _os; }
 
 private:
     std::atomic<bool> _flag{false};
     intptr_t          _os = -1;
-#ifdef __HAIKU__
-    int _osWrite = -1; // Haiku has no eventfd: _os is a pipe's read end, this its write end
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(MSGA_PORT)
+    int _osWake = -1; // the self-pipe's write end (_os is its read end)
 #endif
 };
 
@@ -72,18 +74,26 @@ private:
 // `progress`, when set, hears the body as it arrives (bytes so far, the
 // Content-Length or 0) on the calling worker thread, as often as the
 // transport likes: client.cpp throttles it. req.onProgress is never set.
+// `sent`, when set, hears req.body go out the same way (bytes handed to the
+// OS so far, its size); a transport that cannot tell never calls it. A
+// retried exchange starts again from 0. req.onSendProgress is never set.
 //
 // A 2xx answer's body goes to bodySink(req, status) instead of resp.body
 // when that is not null (Handler::streamBody): in order, on this thread; its
 // false ends the exchange with error "sink". `progress` counts those bytes.
-using Progress = std::function<void(int64_t received, int64_t total)>;
+using Progress = prim::Fn<void(int64_t received, int64_t total)>;
 inline Handler *bodySink(const Request &req, int status) {
     return req.handler && req.handler->streamBody && status >= 200 && status < 300
                ? req.handler.get()
                : nullptr;
 }
 void perform(
-    const Url &url, Request &req, Response &resp, const Cancel &cancel, const Progress &progress
+    const Url      &url,
+    Request        &req,
+    Response       &resp,
+    const Cancel   &cancel,
+    const Progress &progress,
+    const Progress &sent = {}
 );
 // The Content-Length header's value; 0 when absent or not a number.
 int64_t          contentLength(const std::vector<Header> &headers);

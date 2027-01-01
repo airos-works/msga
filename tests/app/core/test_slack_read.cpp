@@ -5,6 +5,7 @@
 // JSON mappers. Nothing here talks to the real Slack. Delays are compressed
 // (MSGA_SLACK_TEST_SPEEDUP) so the 5 s poll runs every 50 ms.
 #include "app/slack/slack_backend.h"
+#include "app/slack/session.h"
 #include "app/slack/slack_json.h"
 #include "support/fake_slack_server.h"
 #include "base/json.h"
@@ -83,10 +84,11 @@ const char *kWorkspace = R"({
  "users.conversations?cursor=c2": {"ok": true, "channels": [
      {"id": "D2", "is_im": true, "user": "UEXT"},
      {"id": "G1", "is_mpim": true, "name": "mpdm-me--mira--jonas-1"},
-     {"id": "C2", "name": "random", "is_channel": true, "is_member": true, "is_muted": true}],
+     {"id": "C2", "name": "random", "is_channel": true, "is_member": true, "is_muted": true,
+      "is_ext_shared": true}],
    "response_metadata": {"next_cursor": ""}},
  "users.info?user=UEXT": {"ok": true, "user": {"id": "UEXT", "name": "ext",
-     "profile": {"real_name": "Ext Partner"}}},
+     "profile": {"real_name": "Ext Partner"}, "is_stranger": true}},
  "client.counts": {"ok": true,
    "channels": [{"id": "C1", "latest": "1700000100.000000", "last_read": "1700000000.000000",
                  "mention_count": 1, "has_unreads": true}],
@@ -189,6 +191,7 @@ TEST("slack read: connect fills users, conversations, unread, stars, emoji, grou
     CHECK_STR(general.topic, "Company news");
     CHECK(general.memberCount == 12);
     CHECK(e.store.conversation(e.conv("C2")).muted);
+    CHECK(e.store.conversation(e.conv("C2")).extShared);
     const model::Conversation &dm = e.store.conversation(e.conv("D1"));
     CHECK(dm.kind == model::ConvKind::Dm && dm.dmUser == e.store.findUser("UMIRA"));
     CHECK_STR(e.store.displayName(e.conv("D1")), "Mira Okafor");
@@ -204,6 +207,7 @@ TEST("slack read: connect fills users, conversations, unread, stars, emoji, grou
     // The DM peer users.list omits is resolved through users.info.
     REQUIRE(pumpUntil([&] { return !e.user("UEXT").placeholder; }, 3000));
     CHECK_STR(e.store.displayName(e.conv("D2")), "Ext Partner");
+    CHECK(e.user("UEXT").stranger);
     // Stars (conversation stars only), custom emoji with aliases, my groups,
     // my presence.
     REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C2")).starred; }, 3000));
@@ -281,7 +285,12 @@ TEST("slack read: history pages arrive oldest first, hasMoreBefore follows has_m
          "files": [{"id": "F1", "name": "cat.png", "mimetype": "image/png", "pretty_type": "PNG",
                     "url_private": "https://files/cat.png", "thumb_360": "https://files/cat360.png",
                     "thumb_720": "https://files/cat720.png", "original_w": 1600, "original_h": 900,
-                    "size": 12345}],
+                    "size": 12345},
+                   {"id": "F2", "name": "Terms", "mimetype": "application/vnd.google-apps.document",
+                    "pretty_type": "Google Docs", "is_external": true, "external_type": "gdrive",
+                    "external_url": "https://docs.google.com/document/d/X/edit",
+                    "url_private": "https://docs.google.com/document/d/X/edit",
+                    "permalink": "https://t.slack.com/files/UMIRA/F2/terms", "size": 273}],
          "attachments": [{"from_url": "https://news/x", "title": "News", "service_name": "News",
                           "color": "3FCB8E", "text": "story", "thumb_url": "https://news/t.png",
                           "thumb_width": 80, "thumb_height": 60}]}]},
@@ -299,9 +308,15 @@ TEST("slack read: history pages arrive oldest first, hasMoreBefore follows has_m
     CHECK(pic.replyUsers.size() == 1 && pic.replyUsers[0] == e.store.findUser("UJONAS"));
     REQUIRE(pic.reactions.size() == 1);
     CHECK(pic.reactions[0].count == 3 && pic.reactions[0].users.size() == 2);
-    REQUIRE(pic.files().size() == 1);
+    REQUIRE(pic.files().size() == 2);
     CHECK_STR(pic.files()[0].path, "https://files/cat720.png");
     CHECK(pic.files()[0].isImage() && pic.files()[0].width == 1600);
+    CHECK(pic.files()[0].external.empty());
+    CHECK_STR(pic.files()[0].webUrl(), "https://files/cat720.png"); // no permalink: the file
+    // A Google Doc opens in Google Docs, not on its Slack page.
+    CHECK_STR(pic.files()[1].external, "https://docs.google.com/document/d/X/edit");
+    CHECK_STR(pic.files()[1].webUrl(), "https://docs.google.com/document/d/X/edit");
+    CHECK_STR(pic.files()[1].permalink, "https://t.slack.com/files/UMIRA/F2/terms");
     REQUIRE(pic.attachments().size() == 1);
     CHECK(pic.attachments()[0].linkPreview);
     CHECK_STR(pic.attachments()[0].color, "#3FCB8E");
@@ -321,6 +336,88 @@ TEST("slack read: history pages arrive oldest first, hasMoreBefore follows has_m
     CHECK(!l.get("conversations.history")["form"].has("latest"));
     CHECK_STR(l.get("conversations.history", 1)["form"]["latest"].str(), "1700000200.000200");
     CHECK_STR(l.get("conversations.history", 1)["form"]["inclusive"].str(), "false");
+}
+
+TEST("slack read: a Work Object attachment (Linear's issue card) becomes a card") {
+    if (!haveServer())
+        return;
+    Env           e(nullptr);
+    const ConvRef c = e.addChannel("C1");
+    script("conversations.history", R"([
+      {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000300.000300", "bot_id": "B1", "text": "",
+         "bot_profile": {"name": "Linear"},
+         "attachments": [{"id": 1, "from_url": "https://linear.app/x/issue/CIT-66/docs",
+          "work_object_entity": {"external_url": "https://linear.app/x/issue/CIT-66/docs",
+           "product_name": "Linear",
+           "layouts": {"expanded": {
+             "title": {"text": "DOCS editing"}, "subtitle": {"text": "Issue CIT-66 in Linear"},
+             "header_title": {"text": "Linear"},
+             "product_icon": {"type": "image", "image_url": "https://a/36.png"},
+             "fields": {"type": "fields", "elements": [
+               {"type": "field", "label": "Status", "field_type": "rich_text",
+                "rich_text": {"type": "rich_text", "elements": [{"type": "rich_text_section",
+                  "elements": [{"type": "text", "text": "In Review"}]}]}},
+               {"type": "field", "label": "Assignee", "field_type": "rich_text",
+                "rich_text": {"type": "rich_text", "elements": [{"type": "rich_text_section",
+                  "elements": [{"type": "user", "user_id": "UMIRA"}]}]}}]}}}}}]}]}
+    ])");
+    REQUIRE(e.history(c, 0));
+    const model::Conversation &conv = e.store.conversation(c);
+    REQUIRE(conv.messages.size() == 1);
+    REQUIRE(conv.messages[0].attachments().size() == 1);
+    const model::Attachment &a = conv.messages[0].attachments()[0];
+    CHECK(a.linkPreview);
+    CHECK_STR(a.title, "DOCS editing");
+    CHECK_STR(a.text, "Issue CIT-66 in Linear");
+    CHECK_STR(a.link, "https://linear.app/x/issue/CIT-66/docs");
+    CHECK_STR(a.service, "Linear");
+    CHECK_STR(a.favicon, "https://a/36.png");
+    REQUIRE(a.fields.size() == 2);
+    CHECK_STR(a.fields[0].title, "Status");
+    CHECK_STR(a.fields[0].value, "In Review");
+    CHECK_STR(a.fields[1].title, "Assignee");
+    CHECK_STR(a.fields[1].value, "<@UMIRA>");
+}
+
+TEST("slack read: Work Objects with only a compact layout (several links) become cards") {
+    if (!haveServer())
+        return;
+    Env           e(nullptr);
+    const ConvRef c = e.addChannel("C1");
+    script("conversations.history", R"([
+      {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000300.000300", "bot_id": "B1", "text": "",
+         "bot_profile": {"name": "Linear"},
+         "attachments": [
+          {"id": 1, "from_url": "https://linear.app/x/issue/CIT-470/a",
+           "work_object_entity": {"external_url": "https://linear.app/x/issue/CIT-470/a",
+            "product_name": "Linear",
+            "layouts": {"compact": {
+              "title": {"text": "Hide the button"}, "subtitle": {"text": "Issue CIT-470 in Linear"},
+              "header_title": {"text": "Linear"},
+              "product_icon": {"type": "image", "image_url": "https://a/36.png"}}}}},
+          {"id": 2, "from_url": "https://linear.app/x/issue/CIT-467/b",
+           "work_object_entity": {"external_url": "https://linear.app/x/issue/CIT-467/b",
+            "product_name": "Linear",
+            "layouts": {"compact": {
+              "title": {"text": "Cancel return trip"}, "subtitle": {"text": "Issue CIT-467 in Linear"},
+              "header_title": {"text": "Linear"}}}}}]}]}
+    ])");
+    REQUIRE(e.history(c, 0));
+    const model::Conversation &conv = e.store.conversation(c);
+    REQUIRE(conv.messages.size() == 1);
+    REQUIRE(conv.messages[0].attachments().size() == 2);
+    const model::Attachment &a = conv.messages[0].attachments()[0];
+    CHECK_STR(a.title, "Hide the button");
+    CHECK_STR(a.text, "Issue CIT-470 in Linear");
+    CHECK_STR(a.link, "https://linear.app/x/issue/CIT-470/a");
+    CHECK_STR(a.service, "Linear");
+    CHECK_STR(a.favicon, "https://a/36.png");
+    const model::Attachment &b = conv.messages[0].attachments()[1];
+    CHECK_STR(b.title, "Cancel return trip");
+    CHECK_STR(b.text, "Issue CIT-467 in Linear");
+    CHECK_STR(b.link, "https://linear.app/x/issue/CIT-467/b");
 }
 
 TEST("slack read: a thread loads every replies page and refreshes its root") {
@@ -347,6 +444,8 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
         {"type": "message", "ts": "1700000400.000000", "thread_ts": "1700000200.000200",
          "user": "UMIRA", "text": "two", "subtype": "thread_broadcast"}]}
     ])");
+    // One saved before it was loaded.
+    e.store.setSaved(c, model::parseTs("1700000300.000000"), true, 0, 5);
     bool called = false, ok = false;
     e.be->loadThread(c, root, [&](bool o, const std::string &) {
         called = true;
@@ -356,6 +455,7 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
     const std::vector<model::Message> *replies = e.store.replies(c, root);
     REQUIRE(replies && replies->size() == 2);
     CHECK_STR((*replies)[0].text, "one");
+    CHECK((*replies)[0].saved && !(*replies)[1].saved);
     CHECK_STR((*replies)[1].text, "two");
     CHECK((*replies)[1].threadTs == root);
     const model::Message *r = e.store.findMessage(c, root);
@@ -365,6 +465,32 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
     Log l;
     CHECK_STR(l.get("conversations.replies", 1)["form"]["cursor"].str(), "r2");
     CHECK_STR(l.get("conversations.replies")["form"]["ts"].str(), "1700000200.000200");
+}
+
+// A reply also sent to the channel is a top-level message in the channel's
+// history: it stays there, remembering its thread's root ("Replied to a
+// thread: …").
+TEST("slack read: a reply also sent to the channel keeps its thread's root in the channel") {
+    if (!haveServer())
+        return;
+    Env           e(nullptr);
+    const ConvRef c = e.addChannel("C1");
+    script("conversations.history", R"([
+      {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000300.000000", "thread_ts": "1700000200.000200",
+         "user": "UME", "text": "It works it works!", "subtype": "thread_broadcast"},
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "the root", "reply_count": 1}]}
+    ])");
+    REQUIRE(e.history(c, 0));
+    const model::Conversation &conv = e.store.conversation(c);
+    REQUIRE(conv.messages.size() == 2);
+    const model::Message &copy = conv.messages[1];
+    CHECK_STR(copy.text, "It works it works!");
+    CHECK(copy.threadTs == 0); // in the channel's list, not the thread's
+    REQUIRE(copy.extra);
+    CHECK(copy.extra->broadcastRoot == model::parseTs("1700000200.000200"));
+    CHECK(!conv.messages[0].extra || conv.messages[0].extra->broadcastRoot == 0);
 }
 
 // The thread download relies on it: one failed page fails the whole load
@@ -444,6 +570,157 @@ TEST("slack read: the open chat's poll delivers new messages and deletions") {
     set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
               {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "old"}]}})");
     REQUIRE(pumpUntil([&] { return e.store.findMessage(c, hi) == nullptr; }, 3000));
+}
+
+TEST("slack read: the poll dropping a channel's copy leaves the thread its reply") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(
+        R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000300.000000", "user": "UMIRA", "text": "newest"},
+              {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "root"}]}})"
+    );
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    // Not on the page: an app's reply with files before its chat.update landed.
+    model::Message m;
+    m.ts          = model::parseTs("1700000200.000000");
+    m.threadTs    = model::parseTs("1700000100.000000");
+    m.user        = e.store.me;
+    m.text        = "both";
+    const Ts ts   = m.ts;
+    const Ts root = m.threadTs;
+    e.store.addBroadcast(c, std::move(m));
+    REQUIRE(e.store.indexOf(c, ts) != SIZE_MAX);
+    e.be->setActiveConversation(c, 0);
+    REQUIRE(pumpUntil([&] { return e.store.indexOf(c, ts) == SIZE_MAX; }, 3000));
+    CHECK(e.store.indexOf(c, ts, root) == 0);
+}
+
+// The head page the open chat's poll gets, unchanged between polls.
+constexpr const char *kSteadyPage = R"({"conversations.history?channel=C1": {"ok": true,
+    "has_more": false, "messages": [
+      {"type": "message", "ts": "1700000300.000000", "user": "UMIRA", "text": "three"},
+      {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "one"}]}})";
+
+// A message as the socket would add it: held, not pending.
+void addHeld(Env &e, ConvRef c, const char *ts, const char *text) {
+    model::Message m;
+    m.ts   = model::parseTs(ts);
+    m.user = e.store.internUser("UJONAS");
+    m.text = text;
+    e.store.addMessage(c, std::move(m));
+}
+
+TEST("slack read: an unchanged head page still speaks for what we hold") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kSteadyPage);
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    e.be->setActiveConversation(c, 0);
+    fakeslack::pumpFor(300); // a few polls of the same page
+    // Something here the server's page doesn't have, inside its span: the
+    // next poll's page (byte for byte the one before) still takes it away.
+    const Ts two = model::parseTs("1700000200.000000");
+    addHeld(e, c, "1700000200.000000", "two");
+    REQUIRE(e.store.findMessage(c, two) != nullptr);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, two) == nullptr; }, 3000));
+    CHECK(e.store.findMessage(c, model::parseTs("1700000300.000000")) != nullptr);
+}
+
+TEST("slack read: back in a chat, an unchanged head page still speaks for what changed meanwhile") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kSteadyPage);
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1"), other = e.conv("C2");
+    REQUIRE(e.history(c, 0));
+    e.be->setActiveConversation(c, 0);
+    fakeslack::pumpFor(300);
+    e.be->setActiveConversation(other, 0);
+    fakeslack::pumpFor(100);
+    const Ts two = model::parseTs("1700000200.000000");
+    addHeld(e, c, "1700000200.000000", "two"); // while another chat was open
+    e.be->setActiveConversation(c, 0);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, two) == nullptr; }, 3000));
+}
+
+TEST("slack read: an open thread that hasn't caught up is re-read on each poll") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    const ConvRef c    = e.conv("C1");
+    const Ts      root = model::parseTs("1700000200.000200");
+    // The root on the head page says two replies; the replies read gives one
+    // (Slack's replies index lagging): the head page never changes.
+    set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+               "user": "UMIRA", "text": "root", "reply_count": 2,
+               "latest_reply": "1700000400.000000"}]},
+            "conversations.replies": {"ok": true, "messages": [
+              {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+               "user": "UMIRA", "text": "root", "reply_count": 2,
+               "latest_reply": "1700000400.000000"},
+              {"type": "message", "ts": "1700000300.000000", "thread_ts": "1700000200.000200",
+               "user": "UJONAS", "text": "one"}]}})");
+    REQUIRE(e.history(c, 0));
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool, const std::string &) { loaded = true; });
+    REQUIRE(pumpUntil([&] { return loaded; }));
+    e.be->setActiveConversation(c, root);
+    const int reads0 = Log().count("conversations.replies", "limit", "50");
+    fakeslack::pumpFor(1000);
+    CHECK(Log().count("conversations.replies", "limit", "50") >= reads0 + 3);
+    // The index catches up: the reply comes, and the re-reading stops.
+    set(R"({"conversations.replies": {"ok": true, "messages": [
+              {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+               "user": "UMIRA", "text": "root", "reply_count": 2,
+               "latest_reply": "1700000400.000000"},
+              {"type": "message", "ts": "1700000300.000000", "thread_ts": "1700000200.000200",
+               "user": "UJONAS", "text": "one"},
+              {"type": "message", "ts": "1700000400.000000", "thread_ts": "1700000200.000200",
+               "user": "UMIRA", "text": "two"}]}})");
+    REQUIRE(pumpUntil([&] { return e.store.replies(c, root)->size() == 2; }, 3000));
+    fakeslack::pumpFor(300);
+    const int reads1 = Log().count("conversations.replies", "limit", "50");
+    fakeslack::pumpFor(1000);
+    CHECK(Log().count("conversations.replies", "limit", "50") <= reads1 + 1);
+}
+
+TEST("slack read: an unchanged head page isn't mapped again") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kSteadyPage);
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    const int first = e.be->headPagesMappedForTest();
+    e.be->setActiveConversation(c, 0);
+    // The first poll after the open maps its page (nothing applied yet).
+    REQUIRE(pumpUntil([&] { return e.be->headPagesMappedForTest() > first; }, 3000));
+    fakeslack::pumpFor(300);
+    const int polls0  = Log().count("conversations.history", "channel", "C1");
+    const int mapped0 = e.be->headPagesMappedForTest();
+    fakeslack::pumpFor(1000);
+    CHECK(Log().count("conversations.history", "channel", "C1") >= polls0 + 5); // still polled
+    CHECK(e.be->headPagesMappedForTest() == mapped0);
+    // A change on the server: mapped and applied at once.
+    set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000400.000000", "user": "UMIRA", "text": "four"},
+              {"type": "message", "ts": "1700000300.000000", "user": "UMIRA", "text": "three"},
+              {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "one"}]}})");
+    REQUIRE(pumpUntil(
+        [&] { return e.store.findMessage(c, model::parseTs("1700000400.000000")) != nullptr; }, 3000
+    ));
+    CHECK(e.be->headPagesMappedForTest() > mapped0);
 }
 
 TEST("slack read: a message deleted while its chat was closed goes on the first poll") {
@@ -582,6 +859,39 @@ TEST("slack read: a failed author lookup is not re-asked on every poll") {
     CHECK(l.count("users.info", "user", "UPEER") == 1);
     CHECK_FALSE(e.user("UPEER").placeholder);
     CHECK(e.user("UGONE").placeholder);
+}
+
+TEST("slack read: Slack Connect DM partners are re-read a minute past each half hour") {
+    if (!haveServer())
+        return;
+    Env           e;
+    // A wall clock 2 min into a half hour: no pass at launch.
+    const int64_t slot = 1'800'000'000 / 1800 * 1800;
+    e.be->setNowSecsForTest(slot + 120);
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return !e.user("UEXT").placeholder; }, 3000));
+    fakeslack::pumpFor(300);
+    CHECK(Log().count("users.info", "user", "UEXT") == 1);
+    // A meeting starts at the half hour; the pass a minute past reads it.
+    set(R"({"users.info?user=UEXT": {"ok": true, "user": {"id": "UEXT", "name": "ext",
+        "profile": {"real_name": "Ext Partner", "status_emoji": ":spiral_calendar_pad:",
+                    "status_text": "In a meeting"}}}})");
+    e.be->setNowSecsForTest(slot + 1800 + 30);
+    fakeslack::pumpFor(300);
+    CHECK(Log().count("users.info", "user", "UEXT") == 1); // not before the minute
+    e.be->setNowSecsForTest(slot + 1800 + 61);
+    REQUIRE(pumpUntil([&] { return e.user("UEXT").statusText == "In a meeting"; }, 3000));
+    fakeslack::pumpFor(300);
+    Log l;
+    CHECK(l.count("users.info", "user", "UEXT") == 2);  // once per half hour
+    CHECK(l.count("users.info", "user", "UMIRA") == 0); // users.list brings her
+    // Hidden, the window skips the pass; shown, the missed one runs.
+    e.be->setWindowVisible(false);
+    e.be->setNowSecsForTest(slot + 3600 + 61);
+    fakeslack::pumpFor(300);
+    CHECK(Log().count("users.info", "user", "UEXT") == 2);
+    e.be->setWindowVisible(true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.info", "user", "UEXT") == 3; }, 3000));
 }
 
 TEST("slack read: a background call already queued is not queued twice") {
@@ -827,18 +1137,55 @@ TEST("slack read: a gateway page or a lost connection is retried, not the end") 
     CHECK(Log().count("conversations.history") == 5);
 }
 
+TEST("slack read: the workspace reports a dropped boot request until its retry answers") {
+    if (!haveServer())
+        return;
+    Env               e;
+    std::vector<bool> changes;
+    e.be->onConnectionLostChanged = [&](bool lost) { changes.push_back(lost); };
+    script("auth.test", R"([{"__partial": true}])");
+    script("users.conversations", R"([
+      {"__status": 429, "__headers": {"Retry-After": "1"}},
+      {"__partial": true},
+      {"ok": false, "error": "internal_error"}
+    ])");
+    REQUIRE(e.connect());
+    CHECK(changes == std::vector<bool>({true, false, true, false}));
+    CHECK(Log().count("auth.test") == 2);
+    CHECK(e.store.conversationCount() > 0);
+}
+
+TEST("slack read: slow, rate limited and refused boot requests keep their own meaning") {
+    if (!haveServer())
+        return;
+    Env  e;
+    bool lost                     = false;
+    e.be->onConnectionLostChanged = [&](bool down) { lost = lost || down; };
+    script("auth.test", R"([
+      {"__status": 429, "__headers": {"Retry-After": "1"}},
+      {"__delay": 0.2, "ok": false, "error": "invalid_auth"}
+    ])");
+    std::string error;
+    CHECK_FALSE(e.connect(&error));
+    CHECK_STR(error, "invalid_auth");
+    CHECK_FALSE(lost);
+}
+
 TEST("slack read: dead credentials fail connect and report the loss") {
     if (!haveServer())
         return;
-    Env e;
-    script("auth.test", R"([{"ok": false, "error": "invalid_auth"}])");
-    std::string err;
-    CHECK(!e.connect(&err));
-    CHECK_STR(err, "invalid_auth");
-    CHECK(slack::SlackBackend::authError(err));
-    REQUIRE(pumpUntil([&] { return !e.lostAuth.empty(); }, 2000));
-    CHECK_STR(e.lostAuth, "invalid_auth");
-    CHECK(Log().count("users.conversations") == 0);
+    // The second: a cookie bound to the browser it was copied from.
+    for (const std::string dead : {"invalid_auth", "dbsc_cookie_invalid"}) {
+        Env e;
+        script("auth.test", R"([{"__status": 403, "ok": false, "error": ")" + dead + R"("}])");
+        std::string err;
+        CHECK(!e.connect(&err));
+        CHECK_STR(err, dead);
+        CHECK(slack::SlackBackend::authError(err));
+        REQUIRE(pumpUntil([&] { return !e.lostAuth.empty(); }, 2000));
+        CHECK_STR(e.lostAuth, dead);
+        CHECK(Log().count("users.conversations") == 0);
+    }
 }
 
 TEST("slack read: Enterprise Grid lists through client.userBoot + im.list") {
@@ -855,6 +1202,121 @@ TEST("slack read: Enterprise Grid lists through client.userBoot + im.list") {
     CHECK(e.conv("C1") != kNoConv && e.conv("D1") != kNoConv);
     CHECK(e.conv("C9") == kNoConv); // archived: left out, as exclude_archived did
     CHECK_STR(Log().get("im.list")["form"]["get_read_state"].str(), "true");
+}
+
+TEST("slack read: on Grid users.list is one page, the rest is looked up on the paced lane") {
+    if (!haveServer())
+        return;
+    for (bool grid : {false, true}) {
+        Env e;
+        // A DM partner only the second page names.
+        set(R"({"users.list?cursor=p2": {"ok": true, "members": [
+                  {"id": "UBOT", "name": "deploybot", "is_bot": true, "profile": {}},
+                  {"id": "ULATE", "name": "late", "profile": {"real_name": "Late Larsen"}}],
+                "response_metadata": {"next_cursor": ""}},
+                "users.info?user=ULATE": {"ok": true, "user": {"id": "ULATE", "name": "late",
+                  "profile": {"real_name": "Late Larsen"}}},
+                "users.conversations?cursor=c2": {"ok": true, "channels": [
+                  {"id": "D3", "is_im": true, "user": "ULATE"}],
+                "response_metadata": {"next_cursor": ""}}})");
+        if (grid)
+            set(R"({"auth.test": {"ok": true, "user_id": "UME", "team_id": "T1", "team": "Lumen",
+                                  "url": "https://lumen.slack.com/", "enterprise_id": "E1"}})");
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] { return e.user("ULATE").displayName == "Late Larsen"; }, 3000));
+        CHECK_STR(e.user("UMIRA").displayName, "Mira Okafor"); // the first page
+        Log l;
+        CHECK(l.count("users.list") == (grid ? 1 : 2));
+        CHECK_STR(l.get("users.list")["form"]["limit"].str(), grid ? "1000" : "200");
+        // Off Grid the whole list named the partner: no lookup.
+        CHECK(l.count("users.info", "user", "ULATE") == (grid ? 1 : 0));
+        if (grid) // the partial list takes nobody off the roster
+            CHECK(e.store.findUser("UBOT") == model::kNoUser);
+    }
+}
+
+TEST("slack read: a lookup waiting on the paced lane goes at once when it is wanted on screen") {
+    if (!haveServer())
+        return;
+    Env e(nullptr);
+    e.addChannel("C1");
+    model::User ghost;
+    ghost.id          = "UGHOST";
+    ghost.placeholder = true;
+    const auto ref    = e.store.addUser(ghost);
+    set(R"({"users.info?user=UGHOST": {"ok": true, "user": {"id": "UGHOST", "name": "ghost",
+              "profile": {"real_name": "Gus Ghost"}}},
+            "conversations.history": {"ok": true, "has_more": false, "messages": [],
+                                      "__delay": 0.4}})");
+    // A slow interactive call holds the paced lane; a sweep queues the lookup.
+    bool slow = false;
+    e.be->readCallForTest(
+        "conversations.history",
+        "channel=C1",
+        [&](const json::Document &, const std::string &) { slow = true; },
+        false
+    );
+    e.be->resolveUserForTest(ref, true);
+    fakeslack::pumpFor(100);
+    CHECK(Log().count("users.info") == 0); // still queued
+    e.be->resolveUser(ref);                // on screen: now
+    REQUIRE(pumpUntil([&] { return e.user("UGHOST").displayName == "Gus Ghost"; }, 3000));
+    CHECK(!slow); // ahead of the call that holds the lane
+    REQUIRE(pumpUntil([&] { return slow; }, 3000));
+    fakeslack::pumpFor(200); // the lane moves again: the queued one drops
+    CHECK(Log().count("users.info", "user", "UGHOST") == 1);
+}
+
+TEST("slack read: signing in at a Grid org's address adds the org's workspaces") {
+    if (!haveServer())
+        return;
+    for (bool fallback : {false, true}) {
+        Env               e(nullptr);
+        const std::string base = fakeslack::server();
+        const std::string list =
+            R"({"ok": true, ")" + std::string(fallback ? "teams" : "workspaces") +
+            R"(": [{"id": "E1", "name": "Acme", "url": ")" + base +
+            R"(/boot/org/"}, {"id": "T9", "name": "Eng", "domain": "eng", "url": ")" + base +
+            R"(/boot/eng/", "icon": {"image_88": "https://a/eng.png"}}]})";
+        set(
+            R"({"boot/org": {"__raw": "<script>{\"api_token\":\"xoxc-org\"}</script>"},
+                "boot/eng": {"__raw": "{\"api_token\":\"xoxc-eng\",\"enterprise_api_token\":\"xoxc-org\"}"}})"
+        );
+        if (fallback) {
+            set(R"({"client.userBoot": {"ok": true, "workspaces": []}})");
+            set(R"({"auth.teams.list": )" + list + "}");
+        } else {
+            set(R"({"client.userBoot": )" + list + "}");
+        }
+        // The org, the workspace, then the org token the workspace's page carries.
+        const std::string org = R"({"ok": true, "team_id": "E1", "team": "Acme",
+              "enterprise_id": "E1", "url": ")" +
+                                base + R"(/boot/org/"})";
+        script(
+            "auth.test",
+            "[" + org + R"(, {"ok": true, "team_id": "T9", "team": "Eng", "enterprise_id": "E1",
+              "url": ")" +
+                base + R"(/boot/eng/"}, )" + org + "]"
+        );
+        slack::TokenDeriver             deriver(e.client);
+        std::vector<slack::Credentials> valid;
+        bool                            done = false;
+        deriver.run("xoxd-c", {{.workspaceUrl = base + "/boot/org"}}, [&](auto v, std::string) {
+            valid = std::move(v);
+            done  = true;
+        });
+        REQUIRE(pumpUntil([&] { return done; }, 5000));
+        REQUIRE(valid.size() == 1); // the workspace, the org folded into it
+        CHECK_STR(valid[0].teamId, "T9");
+        CHECK_STR(valid[0].token, "xoxc-eng");
+        CHECK_STR(valid[0].orgToken, "xoxc-org");
+        CHECK_STR(valid[0].iconUrl, "https://a/eng.png");
+        Log l;
+        CHECK(l.count("client.userBoot") == 1);
+        CHECK(l.count("auth.teams.list") == (fallback ? 1 : 0));
+        CHECK_STR(l.get("client.userBoot")["auth"].str(), "Bearer xoxc-org");
+        CHECK(l.count("boot") == 2); // the org's page, then the workspace's
+    }
 }
 
 TEST("slack read: the Names preference — override × workspace default, as Slack decides") {
@@ -995,7 +1457,358 @@ TEST("slack read: app keys never ask for the Names prefs; a local choice still a
     CHECK(Log().count("users.prefs.get") == 0);
 }
 
-TEST("slack read: a local Names choice asks Slack nothing until switched back") {
+TEST("slack read: vipUsers reads the comma-separated vip_users pref") {
+    using namespace slack::mapjson;
+    const auto prefs = [](const char *text) {
+        auto d = std::make_shared<json::Document>();
+        CHECK(d->parse(std::string(text), nullptr));
+        return d;
+    };
+    const std::vector<std::string> u1u2u3 = {"U1", "U2", "U3"}, u1u2 = {"U1", "U2"}, u1 = {"U1"};
+    CHECK(vipUsers(prefs(R"({"vip_users": "U1,U2,U3"})")->root()) == u1u2u3);
+    CHECK(vipUsers(prefs(R"({})")->root()).empty());
+    CHECK(vipUsers(prefs(R"({"vip_users": ""})")->root()).empty());
+    CHECK(vipUsers(prefs(R"({"vip_users": "U1,,U2,"})")->root()) == u1u2);
+    CHECK(vipUsers(prefs(R"({"vip_users": "U1"})")->root()) == u1);
+}
+
+TEST("slack read: mutedChannels reads the comma-separated muted_channels pref") {
+    using namespace slack::mapjson;
+    const auto prefs = [](const char *text) {
+        auto d = std::make_shared<json::Document>();
+        CHECK(d->parse(std::string(text), nullptr));
+        return d;
+    };
+    const std::vector<std::string> c1c2 = {"C1", "C2"}, c1 = {"C1"};
+    std::vector<std::string>       ids;
+    CHECK(mutedChannels(prefs(R"({"muted_channels": "C1,C2"})")->root(), ids));
+    CHECK(ids == c1c2);
+    CHECK(mutedChannels(prefs(R"({"muted_channels": ""})")->root(), ids));
+    CHECK(ids.empty());
+    CHECK(mutedChannels(prefs(R"({"muted_channels": "C1,,C2,"})")->root(), ids));
+    CHECK(ids == c1c2);
+    CHECK(mutedChannels(prefs(R"({"muted_channels": ["C1"]})")->root(), ids));
+    CHECK(ids == c1);
+    // Absent (an older answer): not an authoritative empty list.
+    CHECK_FALSE(mutedChannels(prefs(R"({})")->root(), ids));
+    CHECK(ids == c1);
+}
+
+TEST("slack read: mutes come from users.prefs.get's muted_channels") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    // Slack's list decides: C2's is_muted is not enough (it is not muted now).
+    CHECK(!e.store.conversation(e.conv("C2")).muted);
+}
+
+TEST("slack read: muting writes the web client's muted_channels pref") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}},
+            "users.prefs.set": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    e.be->setMuted(e.conv("C2"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.set") == 1; }, 3000));
+    Log               l;
+    const json::Value form = l.get("users.prefs.set")["form"];
+    CHECK_STR(form["reason"].str(), "update-muted-channels");
+    json::Document prefs;
+    REQUIRE(prefs.parse(std::string(form["prefs"].str()), nullptr));
+    CHECK_STR(prefs.root()["muted_channels"].str(), "C1,C2");
+}
+
+TEST("slack read: a mute keeps what Slack changed since the last read") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}},
+            "users.prefs.set": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    // Muted in Slack meanwhile (G1, and a conversation this app doesn't list).
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1,C9,G1"}}})");
+    e.be->setMuted(e.conv("C2"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.set") == 1; }, 3000));
+    Log            l;
+    json::Document prefs;
+    REQUIRE(prefs.parse(std::string(l.get("users.prefs.set")["form"]["prefs"].str()), nullptr));
+    CHECK_STR(prefs.root()["muted_channels"].str(), "C1,C9,G1,C2");
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("G1")).muted; }, 3000));
+    CHECK(e.store.conversation(e.conv("C2")).muted);
+}
+
+TEST("slack read: an unmute that changes nothing in Slack writes nothing") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}},
+            "users.prefs.set": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    fakeslack::pumpFor(100);
+    const int gets = Log().count("users.prefs.get");
+    // Unmuted in Slack meanwhile: the unmute here finds nothing to change.
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": ""}}})");
+    e.be->setMuted(e.conv("C1"), false);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") == gets + 1; }, 3000));
+    fakeslack::pumpFor(150);
+    CHECK(Log().count("users.prefs.set") == 0);
+    CHECK(!e.store.conversation(e.conv("C1")).muted);
+}
+
+TEST("slack read: a refused mute goes back") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}},
+            "users.prefs.set": {"ok": false, "error": "invalid_prefs"}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    e.be->setMuted(e.conv("C2"), true);
+    CHECK(e.store.conversation(e.conv("C2")).muted); // shown at once
+    REQUIRE(pumpUntil(
+        [&] {
+            return Log().count("users.prefs.set") == 1 && !e.store.conversation(e.conv("C2")).muted;
+        },
+        3000
+    ));
+    CHECK(e.store.conversation(e.conv("C1")).muted);
+}
+
+TEST("slack read: a refused mute that landed anyway stays") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}},
+            "users.prefs.set": {"ok": false, "error": "fatal_error"}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    fakeslack::pumpFor(100);
+    const int gets = Log().count("users.prefs.get");
+    // The read before the set, then the check after the refusal.
+    script(
+        "users.prefs.get",
+        R"([{"ok": true, "prefs": {"muted_channels": "C1"}},
+            {"ok": true, "prefs": {"muted_channels": "C1,C2"}}])"
+    );
+    e.be->setMuted(e.conv("C2"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") == gets + 2; }, 3000));
+    fakeslack::pumpFor(100);
+    CHECK(e.store.conversation(e.conv("C2")).muted);
+    CHECK(Log().count("users.prefs.set") == 1); // sent once, then checked by a read
+}
+
+TEST("slack read: a failed mute write is never re-sent with an old list") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    fakeslack::pumpFor(100);
+    // The cycle's read sees C1; the set fails with a 5xx; G1 is muted in Slack
+    // meanwhile, so the check after it and the next cycle see C1,G1.
+    script("users.prefs.get", R"([{"ok": true, "prefs": {"muted_channels": "C1"}}])");
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1,G1"}}})");
+    script("users.prefs.set", R"([{"ok": false, "error": "fatal_error"}, {"ok": true}])");
+    e.be->setMuted(e.conv("C2"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.set") == 2; }, 5000));
+    fakeslack::pumpFor(150);
+    Log        l;
+    const auto sent = [&](int n) {
+        json::Document d;
+        d.parse(std::string(l.get("users.prefs.set", n)["form"]["prefs"].str()), nullptr);
+        return std::string(d.root()["muted_channels"].str());
+    };
+    CHECK_STR(sent(0), "C1,C2");
+    CHECK_STR(sent(1), "C1,G1,C2"); // from a fresh read, not the first list again
+    CHECK(l.count("users.prefs.set") == 2);
+    CHECK(e.store.conversation(e.conv("C2")).muted);
+    CHECK(e.store.conversation(e.conv("G1")).muted);
+}
+
+TEST("slack read: a cancelled mute write doesn't stall the sync") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1"}},
+            "users.prefs.set": [{"ok": false, "error": "cancelled"}, {"ok": true}]})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C1")).muted; }, 3000));
+    e.be->setMuted(e.conv("C2"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.set") == 2; }, 5000));
+    fakeslack::pumpFor(150);
+    CHECK(e.store.conversation(e.conv("C2")).muted);
+    // Later wishes still go out (the fake keeps no prefs: say C2 is in).
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": "C1,C2"}}})");
+    e.be->setMuted(e.conv("G1"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.set") == 3; }, 5000));
+    fakeslack::pumpFor(150);
+    CHECK(e.store.conversation(e.conv("C2")).muted);
+    CHECK(e.store.conversation(e.conv("G1")).muted);
+}
+
+TEST("slack read: a failed mute and unmute leave the last wish's original") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    // No read of Slack's list works: nothing is known of it.
+    set(R"({"users.prefs.get": {"ok": false, "error": "invalid_arguments"}})");
+    REQUIRE(e.connect());
+    REQUIRE(!e.store.conversation(e.conv("C1")).muted);
+    e.be->setMuted(e.conv("C1"), true);
+    e.be->setMuted(e.conv("C1"), false); // waits behind the mute, then fails too
+    const int gets = Log().count("users.prefs.get");
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") >= gets + 2; }, 3000));
+    fakeslack::pumpFor(200);
+    CHECK(!e.store.conversation(e.conv("C1")).muted);
+    CHECK(Log().count("users.prefs.set") == 0);
+}
+
+TEST("slack read: a list read before a mute here does not undo it") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    // The connect's read answers late, with the list as it was before.
+    script("users.prefs.get", R"([{"ok": true, "prefs": {"muted_channels": ""}, "__delay": 0.6}])");
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"muted_channels": ""}},
+            "users.prefs.set": {"ok": true}})");
+    bool called = false;
+    e.be->connect([&](bool, const std::string &) { called = true; });
+    REQUIRE(pumpUntil([&] { return e.conv("C2") != kNoConv; }, 3000));
+    e.be->setMuted(e.conv("C1"), true);
+    bool flipped = false;
+    REQUIRE(pumpUntil(
+        [&] {
+            flipped = flipped || !e.store.conversation(e.conv("C1")).muted;
+            return called && !e.be->connecting() && Log().count("users.prefs.set") == 1 &&
+                   Log().count("users.prefs.get") >= 2;
+        },
+        5000
+    ));
+    fakeslack::pumpFor(800); // the late answer has landed
+    CHECK(!flipped);
+    CHECK(e.store.conversation(e.conv("C1")).muted);
+    Log            l;
+    json::Document prefs;
+    REQUIRE(prefs.parse(std::string(l.get("users.prefs.set")["form"]["prefs"].str()), nullptr));
+    CHECK_STR(prefs.root()["muted_channels"].str(), "C1");
+}
+
+TEST("slack read: without the muted_channels pref, mutes stay local") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {}}, "users.prefs.set": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.conversation(e.conv("C2")).muted; }, 3000)); // is_muted
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") == 1; }, 3000)); // the connect's
+    fakeslack::pumpFor(150);
+    const int gets = Log().count("users.prefs.get");
+    e.be->setMuted(e.conv("C1"), true);
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") == gets + 1; }, 3000));
+    fakeslack::pumpFor(150);             // its answer lands
+    e.be->setMuted(e.conv("C2"), false); // known by now: no more reads
+    fakeslack::pumpFor(200);
+    Log l;
+    CHECK(l.count("users.prefs.get") == gets + 1);
+    CHECK(l.count("users.prefs.set") == 0);
+    CHECK(e.store.conversation(e.conv("C1")).muted);
+    CHECK(!e.store.conversation(e.conv("C2")).muted);
+}
+
+TEST("slack read: an app-key workspace keeps mutes local") {
+    if (!haveServer())
+        return;
+    Env e(kWorkspace, false);
+    REQUIRE(e.connect());
+    e.be->setMuted(e.conv("C1"), true);
+    fakeslack::pumpFor(200);
+    CHECK(e.store.conversation(e.conv("C1")).muted);
+    CHECK(Log().count("users.prefs.set") == 0);
+}
+
+TEST("slack read: the VIP list and My keywords come with the connect's users.prefs.get") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"vip_users": "UMEG,UNEW",
+                                 "highlight_words": "deploy, on call ,"}}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.user("UMEG").vip; }, 3000));
+    CHECK_FALSE(e.user("UMIRA").vip);
+    // A VIP nobody has messaged yet is known too.
+    const model::UserRef fresh = e.store.findUser("UNEW");
+    REQUIRE(fresh != model::kNoUser);
+    CHECK(e.store.user(fresh).vip);
+    // My keywords mention me (any case, a phrase too), with no call of their own.
+    CHECK(e.store.mentionsMe("Deploy is done"));
+    CHECK(e.store.mentionsMe("who is on call?"));
+    CHECK_FALSE(e.store.mentionsMe("redeploying"));
+    CHECK(Log().count("users.prefs.get") == 1);
+}
+
+TEST("slack read: switching to Slack's Names while the connect asks waits for its answer") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"display_real_names_override": -1},
+                                 "__delay": 3.0}})");
+    e.be->setNamesMode(model::Backend::NamesMode::Full);
+    REQUIRE(e.connect());
+    // Once the connect has settled, with users.prefs.get still on its way.
+    pumpUntil([] { return false; }, 1000);
+    REQUIRE(Log().count("users.prefs.get") == 1);
+    CHECK(e.store.realNames());
+    e.be->setNamesMode(model::Backend::NamesMode::Service);
+    // That answer, read in the mode it finds, decides.
+    REQUIRE(pumpUntil([&] { return !e.store.realNames(); }, 5000));
+    CHECK_STR(e.user("UMEG").displayName, "Meg");
+    // Past the paced lane's spacing: a second ask would have gone out.
+    pumpUntil([] { return false; }, 2500);
+    CHECK(Log().count("users.prefs.get") == 1);
+}
+
+TEST("slack read: switching Names away and back while Slack is asked asks once") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(kMeg);
+    set(R"({"users.prefs.get": {"ok": true, "prefs": {"display_real_names_override": -1},
+                                 "__delay": 3.0}})");
+    REQUIRE(e.connect());
+    // Once the connect has settled (users.list too), with users.prefs.get
+    // still on its way: switch away and back.
+    pumpUntil([] { return false; }, 1000);
+    REQUIRE(Log().count("users.prefs.get") == 1);
+    e.be->setNamesMode(model::Backend::NamesMode::Full);
+    e.be->setNamesMode(model::Backend::NamesMode::Service);
+    REQUIRE(pumpUntil([&] { return !e.store.realNames(); }, 5000));
+    // Past the paced lane's spacing: a second ask would have gone out.
+    pumpUntil([] { return false; }, 2500);
+    CHECK(Log().count("users.prefs.get") == 1);
+}
+
+TEST("slack read: a local Names choice ignores Slack's answer until switched back") {
     if (!haveServer())
         return;
     Env e;
@@ -1003,13 +1816,18 @@ TEST("slack read: a local Names choice asks Slack nothing until switched back") 
     set(R"({"users.prefs.get": {"ok": true, "prefs": {"display_real_names_override": -1}}})");
     e.be->setNamesMode(model::Backend::NamesMode::Full);
     REQUIRE(e.connect());
-    pumpUntil([] { return false; }, 200);
-    CHECK(Log().count("users.prefs.get") == 0);
+    // users.prefs.get still fires once per connect for VIP, but its
+    // Names-specific result (the override) is ignored while not in Service.
+    REQUIRE(pumpUntil([] { return Log().count("users.prefs.get") == 1; }, 3000));
+    // Its answer lands too (a switch while it is on its way asks no second time).
+    fakeslack::pumpFor(200);
     CHECK_STR(e.user("UMEG").displayName, "Meg Ryan");
     e.be->setNamesMode(model::Backend::NamesMode::Service);
     REQUIRE(pumpUntil([&] { return !e.store.realNames(); }, 3000));
     CHECK_STR(e.user("UMEG").displayName, "Meg");
-    CHECK(Log().count("users.prefs.get") == 1);
+    // Switched back, Slack is asked again: on the paced lane, maybe after the
+    // switch shows, and a periodic re-read may land in between too.
+    CHECK(pumpUntil([] { return Log().count("users.prefs.get") >= 2; }, 5000));
 }
 
 TEST("slack read: app-key workspaces sweep DM activity instead of client.counts") {
@@ -1079,6 +1897,18 @@ TEST("slack read: mappers — blocks, rich text, message_changed, conversations"
     CHECK_STR(
         slack::mapjson::toMessage(d.root(), store).text, "a &amp; b.\n\ndid:\n• x -&gt; y\n• z\nend"
     );
+    // Nested lists from blocks: 4 spaces a level, the bullet by level.
+    REQUIRE(d.parse(
+        std::string_view(R"({"ts": "3.5", "blocks": [{"type": "rich_text", "elements": [
+          {"type": "rich_text_list", "style": "bullet", "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": "a"}]}]},
+          {"type": "rich_text_list", "style": "bullet", "indent": 1, "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": "b"}]}]},
+          {"type": "rich_text_list", "style": "ordered", "indent": 2, "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": "c"}]}]}]}]})"),
+        nullptr
+    ));
+    CHECK_STR(slack::mapjson::toMessage(d.root(), store).text, "• a\n    ◦ b\n        1. c");
     REQUIRE(d.parse(
         std::string_view(R"({"id": "C5", "name": "dev", "is_private": true,
         "last_read": "10.0", "latest": {"ts": "20.0"}, "unread_count": 0,

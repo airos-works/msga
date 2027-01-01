@@ -211,7 +211,7 @@ void BrowserLogin::setProgress(std::string s) {
         _progress(std::move(s));
 }
 
-void BrowserLogin::start(std::function<void(std::string)> progress, Done done) {
+void BrowserLogin::start(prim::Fn<void(std::string)> progress, Done done) {
     _progress    = std::move(progress);
     _onDone      = std::move(done);
     _driverExe   = findDriver();

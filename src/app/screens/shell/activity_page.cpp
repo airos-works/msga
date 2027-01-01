@@ -98,7 +98,7 @@ ActivityPage::Row::Row(ActivityPage &page, size_t index) : _page(page), _index(i
         page._avatars,
         who,
         picture,
-        base::dateTimeLabel(model::tsSecs(it.ts), ctx.backend.nowSecs())
+        base::dateTimeLabel(model::tsSecs(it.ts), ctx.backend().nowSecs())
     );
     style().padding(16, 12, 16, 12);
     const std::string text = m.ts ? searchPreview(st, m.text) : std::string();
@@ -139,6 +139,11 @@ bool ActivityPage::Row::onEvent(Event &e) {
         const bool r = Clickable::onEvent(e);
         refreshLook();
         return r;
+    }
+    if (e.type == EventType::ContextMenu) {
+        const Item &it = _page._items[_index];
+        _page.messageMenu(it.conv, it.ts ? it.ts : it.thread, it.thread, e.windowPos);
+        return true;
     }
     return Clickable::onEvent(e);
 }
@@ -252,7 +257,7 @@ void ActivityPage::loadPage(std::string cursor) {
     }
     const uint32_t     gen   = ++_generation;
     std::weak_ptr<int> alive = _alive;
-    _ctx.backend.loadActivity(
+    _ctx.backend().loadActivity(
         _filter,
         _unreadOnly,
         std::move(cursor),
@@ -276,11 +281,12 @@ void ActivityPage::loadPage(std::string cursor) {
                     );
                 return;
             }
+            const size_t from = _items.size();
             for (Item &it : page.items)
                 if (it.conv < _ctx.store().conversationCount())
                     _items.push_back(std::move(it));
             _nextCursor = std::move(page.nextCursor);
-            rebuild();
+            addRows(from); // "Show more" keeps the rows already shown
             setStatus(
                 !_items.empty() ? std::string()
                 : _unreadOnly   ? std::string(tr("You're all caught up."))
@@ -296,7 +302,12 @@ void ActivityPage::loadPage(std::string cursor) {
 void ActivityPage::rebuild() {
     _card->clearChildren();
     _rows.clear();
-    for (size_t i = 0; i < _items.size(); ++i) {
+    addRows(0);
+}
+
+void ActivityPage::addRows(size_t from) {
+    _namedRev = _ctx.store().namedRevision();
+    for (size_t i = from; i < _items.size(); ++i) {
         if (i)
             _card->add<Separator>(false, C::Border);
         _rows.push_back(_card->add<Row>(*this, i));
@@ -306,9 +317,10 @@ void ActivityPage::rebuild() {
 }
 
 // Names and avatars that arrive later (users resolved after the page
-// came) redraw the rows.
+// came) redraw the rows; presence and placeholders don't show in them.
 void ActivityPage::onChange(const model::Change &ch) {
-    if (ch.kind == model::ChangeKind::Users && visible() && !_items.empty())
+    if (ch.kind == model::ChangeKind::Users && visible() && !_items.empty() &&
+        _ctx.store().namedRevision() != _namedRev)
         rebuildSoon();
 }
 
@@ -317,16 +329,11 @@ void ActivityPage::activate(size_t i) {
         return;
     Item &it = _items[i];
     if (it.unread) {
-        _ctx.backend.setActivityRead(it, true);
+        _ctx.backend().setActivityRead(it, true);
         it.unread = false;
     }
-    const ConvRef conv = it.conv;
-    if (it.kind == Kind::Thread) {
-        if (onOpenThread)
-            onOpenThread(conv, it.thread);
-    } else if (onOpenMessage) {
-        onOpenMessage(conv, it.ts, it.thread);
-    }
+    if (onOpenMessage)
+        onOpenMessage(it.conv, it.ts ? it.ts : it.thread, it.thread);
 }
 
 void ActivityPage::toggleRead(size_t i) {
@@ -334,7 +341,7 @@ void ActivityPage::toggleRead(size_t i) {
         return;
     Item &it  = _items[i];
     it.unread = !it.unread;
-    _ctx.backend.setActivityRead(it, !it.unread);
+    _ctx.backend().setActivityRead(it, !it.unread);
     if (i < _rows.size())
         _rows[i]->refreshLook();
 }

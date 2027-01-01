@@ -24,11 +24,13 @@ struct Paths {
     static Paths detect();
     std::string  sessionsDir() const { return home + "/sessions"; }
     std::string  jobsDir() const { return home + "/jobs"; }
-    std::string  projectsDir() const { return home + "/projects"; }
+    // A background job's folder: jobs/<id>.
+    std::string jobDir(std::string_view jobId) const { return jobsDir().append("/").append(jobId); }
+    std::string projectsDir() const { return home + "/projects"; }
     // The transcript for a session, found by id under projects/*/ — the folder
     // name is derived from the cwd differently per platform, so never rebuild it.
     // Empty when there is none (yet).
-    std::string  findTranscript(std::string_view sessionId) const;
+    std::string findTranscript(std::string_view sessionId) const;
     // A session's subagent transcript: <transcript dir>/<sessionId>/subagents/agent-<id>.jsonl.
     static std::string
     subagentTranscript(std::string_view transcriptPath, std::string_view agentId);
@@ -38,6 +40,12 @@ struct Paths {
     // last extension.
     static std::string_view transcriptSessionId(std::string_view transcriptPath);
 };
+
+// A background session's job id: its own, else the short session id (its
+// first 8 characters) it defaults to.
+inline std::string_view jobIdOr(std::string_view sessionId, std::string_view jobId) {
+    return jobId.empty() ? sessionId.substr(0, 8) : jobId;
+}
 
 struct SessionInfo {
     enum class Kind : uint8_t { Interactive, Background };
@@ -74,6 +82,10 @@ struct SessionInfo {
     // Background: the worktree Claude Code made for the job (state.json
     // "worktreePath"), "" when it works in its folder as it is.
     std::string worktreePath;
+    // Background: commands of its running in the background now (state.json
+    // inFlight.kinds "local_bash"): the transcript can't tell those a dead
+    // worker left behind.
+    bool        commandsRunning                       = false;
     bool        operator==(const SessionInfo &) const = default;
 };
 
@@ -97,7 +109,11 @@ std::string                readJobState(const Paths &paths, std::string_view job
 void applyWorker(SessionInfo &job, const SessionInfo &worker);
 
 // Whether a process id is alive. A pid file can outlive a crashed session.
-bool isProcessAlive(int64_t pid);
+// In a Flatpak sandbox the processes are the host's (base/host.h), looked at
+// there — as for every lookup below.
+bool                 isProcessAlive(int64_t pid);
+// …those of `pids` that are, at one look (one host command in a sandbox).
+std::vector<int64_t> aliveProcesses(const std::vector<int64_t> &pids);
 
 // Whether a live background worker holds session `sessionId` (its
 // sessions/<pid>.json, kind "bg"; by its job too, see SessionInfo::jobId). After
@@ -129,14 +145,24 @@ std::vector<int64_t> leftoverProcesses(std::string_view sessionId, std::string_v
 std::vector<int64_t>
 strandedWorker(const Paths &paths, std::string_view sessionId, std::string_view jobId = {});
 // SIGTERM, or SIGKILL when `force`. Not on Windows.
-void signalProcess(int64_t pid, bool force);
+void    signalProcess(int64_t pid, bool force);
+// The process group of a background command a session runs: the group
+// leader with CLAUDE_CODE_SESSION_ID=<sessionId> whose output (fd 1) is
+// `outputPath` (each command leads a group of its own, its output in a file
+// of its own — verified with Claude Code 2.1.323), the file deleted or not
+// (a command its worker left behind runs on, orphaned, into the deleted
+// file). 0 when not found, and always elsewhere than on Linux.
+int64_t commandProcessGroup(std::string_view sessionId, std::string_view outputPath);
+// SIGTERM to a whole process group; false when it couldn't be sent.
+bool    signalProcessGroup(int64_t group);
 
 // Each job's state.json and each sessions/<pid>.json as parsed when it last
-// changed (size and mtime), so a scan that runs every few seconds reads only
-// the files that did.
+// changed (which file, its size and mtime), so a scan that runs every few
+// seconds reads only the files that did.
 struct JobStateCache {
     struct Entry {
         int64_t                    size = -1, mtimeMicros = -1;
+        uint64_t                   device = 0, inode = 0; // the file itself (file::Stat)
         std::optional<SessionInfo> job; // parseBackgroundJob's / parseInteractiveSession's
     };
     using Files = std::unordered_map<std::string, Entry>;
@@ -144,13 +170,26 @@ struct JobStateCache {
     Files bySession; // by sessions/<pid>.json path
 };
 
+// Which session processes live, as the host last said, for a scan that must
+// not ask the host itself (in a sandbox that is a flatpak-spawn round trip,
+// too slow for the UI thread): `asked` the pids the answer covered, `alive`
+// those of them alive (both sorted). A pid not asked yet counts as alive
+// until it is. The scan leaves the pids it looked for in `wanted` (sorted),
+// for the caller to ask about off the UI thread.
+struct HostAlive {
+    std::vector<int64_t> asked, alive, wanted;
+};
+
 // Every session currently listed by the two directories. Interactive sessions
 // whose process is gone are left out (their pid file is stale). `live`: also
 // every live process's own entry (sessions/<pid>.json, interactive sessions
 // and background workers alike). `jobs`: the files read before, kept (and
-// pruned) there.
+// pruned) there. `hostAlive`: liveness from there, not asked (see HostAlive).
 std::vector<SessionInfo> scanSessions(
-    const Paths &paths, std::vector<SessionInfo> *live = nullptr, JobStateCache *jobs = nullptr
+    const Paths              &paths,
+    std::vector<SessionInfo> *live      = nullptr,
+    JobStateCache            *jobs      = nullptr,
+    HostAlive                *hostAlive = nullptr
 );
 
 // Whether Claude Code trusts `dir` — background sessions refuse untrusted

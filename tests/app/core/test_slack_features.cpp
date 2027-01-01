@@ -358,6 +358,81 @@ TEST("slack features: bot buttons press through blocks.actions; legacy ones can'
     CHECK(count("blocks.actions") == 1);
 }
 
+TEST("slack features: a Calls API call (Zoom) is a call card with a Join until it ends") {
+    if (!haveServer())
+        return;
+    // Zoom's post as Slack sends it: the call block (no button element in
+    // it), then a section with the passcode.
+    Env e(
+        R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "subtype": "bot_message", "ts": "1800000000.000200",
+         "bot_id": "BZOOM", "text": "arun has started a meeting", "blocks": [
+            {"type": "call", "call_id": "R1", "block_id": "c1", "api_decoration_available": false,
+             "call": {"v1": {"id": "R1", "app_id": "A1", "name": "Zoom meeting started by Arun",
+                             "app_icon_urls": {"image_32": "https://i/32", "image_72": "https://i/72"},
+                             "date_start": 1800000000, "display_id": "878-4151-9687",
+                             "active_participants": [{"slack_id": "UMIRA"}, {"external_id": "x"}],
+                             "all_participants": [{"slack_id": "UMIRA"}],
+                             "join_url": "https://zoom.us/j/1",
+                             "desktop_app_join_url": "zoommtg://zoom.us/join?confno=1",
+                             "date_end": 0, "has_ended": false},
+                      "media_backend_type": "platform_call"}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": "Meeting passcode: abc"}}]},
+        {"type": "message", "subtype": "bot_message", "ts": "1800000000.000300",
+         "bot_id": "BMEET", "text": "A call", "blocks": [
+            {"type": "call", "call": {"v1": {"join_url": "https://meet.example/1"}}}]},
+        {"type": "message", "subtype": "bot_message", "ts": "1800000000.000100",
+         "bot_id": "BZOOM", "text": "arun ended a meeting", "blocks": [
+            {"type": "call", "call_id": "R0", "call": {"v1": {"id": "R0",
+             "join_url": "https://zoom.us/j/0", "date_start": 1799997900,
+             "date_end": 1800000100, "has_ended": true, "active_participants": [],
+             "all_participants": [{"slack_id": "UJAMES"}, {"slack_id": "UMIRA"}]}}}]}]}})"
+    );
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c));
+    const model::Message *live = e.store.findMessage(c, model::parseTs("1800000000.000200"));
+    REQUIRE(live && live->extra);
+    REQUIRE(live->extra->buttons.size() == 1);
+    const model::Button &join = live->extra->buttons[0];
+    CHECK_STR(join.label, "Join");
+    CHECK_STR(join.url, "https://zoom.us/j/1");
+    CHECK(join.attachment == -1); // drawn in the card
+    const model::Call &call = live->extra->call;
+    CHECK_STR(call.id, "R1");
+    CHECK_STR(call.name, "Zoom meeting started by Arun");
+    CHECK_STR(call.displayId, "878-4151-9687");
+    CHECK_STR(call.icon, "https://i/72");
+    CHECK(call.startSec == 1800000000);
+    CHECK_FALSE(call.ended);
+    REQUIRE(call.people.size() == 1); // the outside participant has no Slack id
+    CHECK_STR(e.store.user(call.people[0]).id, "UMIRA");
+    // The passcode stays the message's text (drawn above the card).
+    CHECK_STR(live->text, "Meeting passcode: abc");
+    const model::Message *ended = e.store.findMessage(c, model::parseTs("1800000000.000100"));
+    REQUIRE(ended && ended->extra);
+    CHECK(ended->extra->buttons.empty());
+    CHECK(ended->extra->call.ended);
+    CHECK(ended->extra->call.endSec == 1800000100);
+    // Ended: active_participants is empty, all_participants keeps who was in it.
+    REQUIRE(ended->extra->call.people.size() == 2);
+    CHECK_STR(e.store.user(ended->extra->call.people[0]).id, "UJAMES");
+    CHECK_STR(e.store.user(ended->extra->call.people[1]).id, "UMIRA");
+    CHECK(ended->extra->call.peopleKnown);
+    // Another provider's call that says only where to join: each part is
+    // left out on its own, and the Join still has its card (an id).
+    const model::Message *bare = e.store.findMessage(c, model::parseTs("1800000000.000300"));
+    REQUIRE(bare && bare->extra);
+    const model::Call &b = bare->extra->call;
+    CHECK_FALSE(b.id.empty());
+    CHECK(b.name.empty() && b.displayId.empty() && b.icon.empty());
+    CHECK(b.startSec == 0 && !b.ended && b.people.empty());
+    CHECK_FALSE(b.peopleKnown);
+    REQUIRE(bare->extra->buttons.size() == 1);
+    CHECK_STR(bare->extra->buttons[0].url, "https://meet.example/1");
+    CHECK(bare->extra->buttons[0].attachment == -1);
+}
+
 TEST("slack features: the account's Slack theme from users.prefs.get") {
     if (!haveServer())
         return;
@@ -444,6 +519,31 @@ TEST("slack features: the Threads entry — unread from the feed, read by markTh
     CHECK(e.store.unreadThreads() == 0);
 }
 
+TEST("slack features: Mark all as read reads every thread the Threads entry counts") {
+    if (!haveServer())
+        return;
+    Env e(R"({"subscriptions.thread.getView": {"ok": true, "total_unread_replies": 1, "threads": [
+        {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME", "text": "root",
+                      "last_read": "1800000000.000100"},
+         "unread_replies": [{"ts": "1800000001.000100", "user": "UMIRA", "text": "reply",
+                             "thread_ts": "1800000000.000100"}]}]}})");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return e.store.unreadThreads() == 1; }, 5000));
+    bool done = false, ok = false;
+    e.be->markAllThreadsRead([&](bool o) {
+        done = true;
+        ok   = o;
+    });
+    CHECK(done && ok);
+    CHECK(e.store.unreadThreads() == 0);
+    // Up to its newest reply, on Slack too.
+    REQUIRE(pumpUntil([&] { return count("subscriptions.thread.mark") == 1; }, 3000));
+    CHECK_STR(Log().get("subscriptions.thread.mark")["form"]["ts"].str(), "1800000001.000100");
+    // The feed, not yet told, doesn't bring it back.
+    pumpFor(300);
+    CHECK(e.store.unreadThreads() == 0);
+}
+
 TEST("slack features: on Grid the thread feed refused without team_id goes again with it") {
     if (!haveServer())
         return;
@@ -476,6 +576,49 @@ TEST("slack features: on Grid the thread feed refused without team_id goes again
     );
     REQUIRE(pumpUntil([&] { return count("subscriptions.thread.mark") == 1; }, 3000));
     CHECK_STR(Log().get("subscriptions.thread.mark")["form"]["team_id"].str(), "T1");
+}
+
+TEST("slack features: the thread feed goes on from its last thread, not from max_ts") {
+    if (!haveServer())
+        return;
+    // The first page ends with a thread it leaves out, the second with one
+    // without latest_reply, and the third is where the second already was.
+    Env e(R"({"subscriptions.thread.getView": {"ok": true, "has_more": true,
+        "max_ts": "1800001000.000000", "threads": [
+          {"root_msg": {"channel": "C1", "ts": "1700000003.000100", "user": "UME", "text": "one",
+                        "latest_reply": "1800000003.000100"}},
+          {"root_msg": {"channel": "CGONE", "ts": "1700000002.000100", "user": "UME",
+                        "text": "gone", "latest_reply": "1800000002.000100"}}]},
+      "subscriptions.thread.getView?current_ts=1800000002.000100": {"ok": true, "has_more": true,
+        "max_ts": "1800001000.000000", "threads": [
+          {"root_msg": {"channel": "C1", "ts": "1700000001.000100", "user": "UME",
+                        "text": "two"}}]},
+      "subscriptions.thread.getView?current_ts=1700000001.000100": {"ok": true, "has_more": true,
+        "max_ts": "1800001000.000000", "threads": [
+          {"root_msg": {"channel": "C1", "ts": "1700000001.000100", "user": "UME",
+                        "text": "two"}}]}})");
+    REQUIRE(e.connect());
+    model::Backend::ThreadsView page;
+    const auto                  load = [&](std::string cursor) {
+        bool called = false, ok = false;
+        e.be->loadThreadsView(std::move(cursor), [&](bool o, model::Backend::ThreadsView p) {
+            called = true;
+            ok     = o;
+            page   = std::move(p);
+        });
+        return pumpUntil([&] { return called; }, 5000) && ok;
+    };
+    REQUIRE(load({}));
+    REQUIRE(page.threads.size() == 1);
+    CHECK(page.hasMore);
+    CHECK_STR(page.nextCursor, "1800000002.000100");
+    REQUIRE(load(page.nextCursor));
+    REQUIRE(page.threads.size() == 1);
+    CHECK_STR(page.threads[0].root.text, "two");
+    CHECK(page.hasMore);
+    CHECK_STR(page.nextCursor, "1700000001.000100");
+    REQUIRE(load(page.nextCursor));
+    CHECK(!page.hasMore);
 }
 
 TEST("slack features: a thread feed refused in both forms reports Slack's code") {
@@ -643,6 +786,63 @@ TEST("slack features: a followed thread's reply notifies even when the thread is
     e.store.unobserve(obs);
 }
 
+TEST("slack features: a thread unfollowed on another client is unfollowed here") {
+    if (!haveServer())
+        return;
+    // My thread, followed; then the feed says subscribed: false.
+    Env e(
+        R"({"subscriptions.thread.getView": [
+        {"ok": true, "total_unread_replies": 0, "threads": [
+          {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME", "text": "root"},
+           "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA", "text": "old"}]}]},
+        {"ok": true, "total_unread_replies": 1, "threads": [
+          {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME", "text": "root",
+                        "subscribed": false, "last_read": "1800000001.000100"},
+           "latest_replies": [{"ts": "1800000002.000100", "user": "UMIRA", "text": "new one"}]}]}],
+        "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+          {"type": "message", "ts": "1800000000.000100", "user": "UME", "text": "root",
+           "thread_ts": "1800000000.000100", "reply_count": 2}]}})"
+    );
+    REQUIRE(e.connect());
+    const ConvRef c    = e.conv("C1");
+    const Ts      root = model::parseTs("1800000000.000100");
+    REQUIRE(pumpUntil([&] { return count("subscriptions.thread.getView") >= 3; }, 5000));
+    CHECK(!e.be->threadFollowed(c, root));
+    CHECK(e.store.unreadThreads() == 0);
+    // Its root loaded (mine): still not followed, though I started it.
+    REQUIRE(e.history(c));
+    REQUIRE(e.store.findMessage(c, root));
+    CHECK(!e.be->threadFollowed(c, root));
+}
+
+TEST("slack features: my follow change holds against a feed poll sent before Slack took it") {
+    if (!haveServer())
+        return;
+    // The feed keeps showing the thread as followed, with an unread reply;
+    // the remove is slow.
+    Env e(R"({"subscriptions.thread.getView": {"ok": true, "total_unread_replies": 1, "threads": [
+          {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UMIRA", "text": "root",
+                        "last_read": "1800000000.000100"},
+           "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA", "text": "reply"}]}]},
+          "subscriptions.thread.remove": {"ok": true, "__delay": 1.0}})");
+    REQUIRE(e.connect());
+    const ConvRef c    = e.conv("C1");
+    const Ts      root = model::parseTs("1800000000.000100");
+    REQUIRE(pumpUntil([&] { return e.store.unreadThreads() == 1; }, 5000));
+    CHECK(e.be->threadFollowed(c, root)); // the feed is the subscription list
+    e.be->setThreadFollowed(c, root, false);
+    CHECK(!e.be->threadFollowed(c, root));
+    CHECK(e.store.unreadThreads() == 0); // the Threads entry lets go at once
+    // Feed polls while the remove is out don't bring it back.
+    const int polls = count("subscriptions.thread.getView");
+    REQUIRE(pumpUntil([&] { return count("subscriptions.thread.getView") >= polls + 2; }, 5000));
+    CHECK(count("subscriptions.thread.remove") == 1);
+    CHECK(!e.be->threadFollowed(c, root));
+    CHECK(e.store.unreadThreads() == 0);
+    // Once Slack took it, the feed rules again (here it still lists it).
+    REQUIRE(pumpUntil([&] { return e.be->threadFollowed(c, root); }, 5000));
+}
+
 TEST("slack features: banners — rate limits (throttled) and failed sends in words") {
     if (!haveServer())
         return;
@@ -764,6 +964,8 @@ TEST("slack features: an OAuth callback delivered twice exchanges the code once"
     const std::string state = net::queryValue(opened.substr(opened.find('?')), "state");
     REQUIRE(!state.empty());
     const std::string url = "msga://oauth/callback?code=c1&state=" + state;
+    CHECK_FALSE(flow->handleCallback("msga://oauth/callback?error=access_denied&state=earlier"));
+    CHECK_FALSE(flow->handleCallback("msga://oauth/callback?code=old&state=earlier"));
     CHECK(flow->handleCallback(url));
     CHECK_FALSE(flow->handleCallback(url)); // a second launch's copy
     REQUIRE(pumpUntil([&] { return called > 0; }));
@@ -792,12 +994,42 @@ TEST("slack features: custom sidebar sections — the list, moves, create, a ref
     );
     REQUIRE(e.connect());
     REQUIRE(pumpUntil([&] { return e.store.sections().size() == 2; }));
+    CHECK(e.store.sectionsComplete()); // the whole list: a section not in it is gone
     CHECK(e.be->capabilities().customSections);
     CHECK_STR(e.store.sections()[0].name, "Projects");
     CHECK_STR(e.store.sections()[0].emoji, "rocket");
     CHECK_STR(e.store.sections()[1].id, "L2");
     REQUIRE(e.store.sections()[0].convs.size() == 2);
     CHECK_STR(e.store.sections()[0].convs[1], "D1");
+
+    // Renamed or moved, a section goes through users.channelSections.set:
+    // name and emoji always (Slack clears what is left out), its place only
+    // when it moves.
+    const int listed = count("users.channelSections.list");
+    e.be->updateSection("L1", "Work", "fire");
+    CHECK_STR(e.store.sections()[0].name, "Work"); // at once
+    e.be->moveSection("L2", -1);
+    REQUIRE(pumpUntil([] { return count("users.channelSections.set") == 2; }));
+    {
+        // Both are in flight at once: the log order is the arrival order.
+        const Log   sets;
+        json::Value r = sets.get("users.channelSections.set", 0)["form"];
+        json::Value m = sets.get("users.channelSections.set", 1)["form"];
+        if (r["channel_section_id"].str() != "L1")
+            std::swap(r, m);
+        CHECK_STR(std::string(r["channel_section_id"].str()), "L1");
+        CHECK_STR(std::string(r["name"].str()), "Work");
+        CHECK_STR(std::string(r["emoji"].str()), "fire");
+        CHECK_FALSE(r.has("next_channel_section_id")); // invalid_arguments on a rename
+        CHECK_STR(std::string(m["channel_section_id"].str()), "L2");
+        CHECK_STR(std::string(m["name"].str()), "Later");
+        CHECK(m.has("emoji") && m["emoji"].str().empty());
+        CHECK_STR(std::string(m["next_channel_section_id"].str()), "L1");
+        CHECK(sets.count("users.channelSections.update") == 0);
+    }
+    // Then Slack's list sets the chain right.
+    REQUIRE(pumpUntil([&] { return count("users.channelSections.list") > listed; }));
+    pumpFor(100);
 
     // Out of its section, the channel goes back to Slack's Channels section.
     e.be->moveToSection(e.conv("C1"), {});
@@ -876,7 +1108,8 @@ const char *kActivityFeed = R"({"activity.feed": {"ok": true, "items": [
    "C1": {"messages": [
      {"ts": "1800000009.000100", "user": "UMIRA", "text": "<@UME> look",
       "thread_ts": "1800000001.000100"},
-     {"ts": "1800000002.000100", "user": "UME", "text": "shipped"},
+     {"ts": "1800000002.000100", "user": "UME", "text": "shipped",
+      "thread_ts": "1800000001.000100"},
      {"ts": "1800000007.000100", "user": "UMIRA", "text": "newest reply",
       "thread_ts": "1800000001.000100"}]},
    "D1": {"messages": [{"ts": "1800000006.000100", "user": "UMIRA", "text": "hi there"}]}}}})";
@@ -928,7 +1161,7 @@ TEST("slack features: the Activity feed — items, their messages from messages.
     const auto &reaction = f.page.items[1];
     CHECK(reaction.kind == Kind::Reaction);
     CHECK(!reaction.unread);
-    CHECK(reaction.thread == 0);
+    CHECK(reaction.thread == model::parseTs("1800000001.000100"));
     CHECK_STR(reaction.reaction, "tada");
     CHECK(reaction.actor == e.store.findUser("UMIRA"));
     CHECK_STR(reaction.message.text, "shipped");
@@ -970,6 +1203,35 @@ TEST("slack features: the Activity feed — items, their messages from messages.
     CHECK_STR(Log().get("activity.feed", 2)["form"]["types"].str(), "dm");
     loadFeed(e, F::Threads, false);
     CHECK_STR(Log().get("activity.feed", 3)["form"]["types"].str(), "thread_v2");
+
+    // The feed omits thread_ts on the reaction. A cached reply still knows its root.
+    model::Message cached;
+    cached.ts       = reaction.ts;
+    cached.threadTs = mention.thread;
+    cached.text     = "cached reply";
+    e.store.addMessage(reaction.conv, std::move(cached));
+    Feed again = loadFeed(e, F::All, false);
+    REQUIRE(again.ok && again.page.items.size() == 4);
+    CHECK(again.page.items[1].thread == mention.thread);
+    CHECK_STR(again.page.items[1].message.text, "cached reply");
+}
+
+TEST("slack features: Activity reactions to a reply also sent to its channel open the thread") {
+    if (!haveServer())
+        return;
+    Env e(kActivityFeed);
+    REQUIRE(e.connect());
+    model::Message broadcast;
+    broadcast.ts               = model::parseTs("1800000002.000100");
+    broadcast.text             = "channel copy of a reply";
+    broadcast.extras().subtype = "thread_broadcast";
+    e.store.addMessage(e.conv("C1"), std::move(broadcast));
+
+    Feed f = loadFeed(e, model::Backend::ActivityFilter::All, false);
+    REQUIRE(f.ok && f.page.items.size() == 4);
+    const auto &reaction = f.page.items[1];
+    CHECK(reaction.thread == model::parseTs("1800000001.000100"));
+    CHECK_STR(reaction.message.text, "shipped");
 }
 
 TEST("slack features: an Activity item is marked read and unread with its key") {

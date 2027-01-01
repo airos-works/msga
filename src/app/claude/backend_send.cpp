@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <utility>
+#include "prim/fn.h"
 
 namespace claude {
 
@@ -122,30 +123,16 @@ void Backend::sendNext(ConvRef conv) {
 }
 
 void Backend::uploadFiles(
-    std::vector<std::string> files, std::function<void(std::vector<std::string>, std::string)> then
+    std::vector<std::string> files, prim::Fn<void(std::vector<std::string>, std::string)> then
 ) {
-    struct Job {
-        std::vector<std::string> files, copies;
-        std::string              failed; // the file that couldn't be read
-    };
-    auto job   = std::make_shared<Job>();
-    job->files = std::move(files);
-    model::runInBackground(
-        _app,
-        [job] {
-            for (const std::string &path : job->files) {
-                std::string copy = cacheUpload(path);
-                if (copy.empty()) {
-                    job->failed = path;
-                    job->copies.clear();
-                    return;
-                }
-                job->copies.push_back(std::move(copy));
-            }
-        },
-        [alive = _alive, job, then = std::move(then)] {
+    // Copied where Claude Code reads them: msga's cache here, or a folder on
+    // the remote host.
+    _host->upload(
+        std::move(files),
+        [alive = _alive,
+         then  = std::move(then)](std::vector<std::string> copies, std::string failed) {
             if (*alive)
-                then(std::move(job->copies), std::move(job->failed));
+                then(std::move(copies), std::move(failed));
         }
     );
 }
@@ -208,7 +195,7 @@ void Backend::sendText(ConvRef conv, std::string raw, Ts threadTs, Done done, Un
             reason = tr("Type your question after /btw.");
         else if (t->info.sessionId.empty())
             reason = tr("Send the session its first message before asking on the side.");
-        else if (_creds.claudePath.empty())
+        else if (!_host->hasCli())
             reason = readOnlyReason(*t);
         if (reason.empty()) {
             ForkOptions opts;
@@ -297,6 +284,32 @@ void Backend::failSends(Tracked &t, const std::string &reason) {
         giveBack(std::move(*it));
 }
 
+namespace {
+int64_t g_launchTimeoutMs = kLaunchTimeoutMs;
+}
+
+void Backend::setLaunchTimeoutMs(int64_t ms) {
+    g_launchTimeoutMs = ms ? ms : kLaunchTimeoutMs;
+}
+
+// Giving up says "couldn't send" and hands the message back to the composer:
+// wrong, it is sent twice. So a message Claude Code has isn't given up on, and
+// the wait starts over whenever it had it a moment ago — one look between two
+// steps (or two turns) that finds no sign of it means nothing by itself.
+bool Backend::givenUpOn(Tracked &t) {
+    if (t.promptLanded || t.launching)
+        return false;
+    if (!t.handedOver)
+        return nowMs() - t.sendStartedMs > g_launchTimeoutMs;
+    if (working(t) || (t.info.running && t.flying && t.parser.promptQueued(t.flying->text))) {
+        t.noSignSinceMs = 0;
+        return false;
+    }
+    if (!t.noSignSinceMs)
+        t.noSignSinceMs = nowMs();
+    return nowMs() - t.noSignSinceMs > g_launchTimeoutMs;
+}
+
 // msga's turn is over once its end is in the transcript — or, failing that,
 // once the session has sat idle and silent for a while since our prompt
 // landed (its last record, not the landing: a turn goes on writing long after
@@ -310,10 +323,7 @@ void Backend::settleTurn(Tracked &t) {
     if (ended) {
         t.sending = false;
         sync(t); // a pending last answer becomes visible now
-    } else if (
-        !t.promptLanded && !t.launching && nowMs() - t.sendStartedMs > kLaunchTimeoutMs &&
-        !(t.handedOver && working(t))
-    ) {
+    } else if (givenUpOn(t)) {
         t.sending = false;
         failSends(t, tr("Claude Code didn't pick up the message."));
     }
@@ -323,7 +333,7 @@ bool Backend::loginKnownGood() const {
     return _loginCheckedMs > 0 && _login != Login::Out && nowMs() - _loginCheckedMs < kLoginFreshMs;
 }
 
-void Backend::whenLoggedIn(std::function<void(bool)> then) {
+void Backend::whenLoggedIn(prim::Fn<void(bool)> then) {
     if (loginKnownGood()) {
         then(true);
         return;
@@ -331,7 +341,7 @@ void Backend::whenLoggedIn(std::function<void(bool)> then) {
     _loginWaiters.push_back(std::move(then));
     if (std::exchange(_loginChecking, true))
         return; // on its way
-    _launcher->checkLogin([this, alive = _alive](Login login) {
+    _host->checkLogin([this, alive = _alive](Login login) {
         if (!*alive)
             return;
         _loginChecking  = false;
@@ -379,16 +389,18 @@ void Backend::typeLive(Tracked &t) {
     t.sending                 = true;
     t.launching               = true;
     t.handedOver              = false;
-    t.sendStartedMs           = nowMs();
-    t.promptLanded            = false;
-    t.flying                  = next;
+    t.noSignSinceMs           = 0;
+    t.parser.forgetQueued(); // the same words queued before aren't this message
+    t.sendStartedMs = nowMs();
+    t.promptLanded  = false;
+    t.flying        = next;
     if (t.watch)
         t.watch->sent = true;
     const std::string convId = t.convId;
     // Its done may run before sendLive returns (nothing to type, no terminal):
     // then the handle is a finished one, and `t` may be gone by then too.
     const auto        ran    = std::make_shared<bool>(false);
-    const auto        handle = _launcher->sendLive(
+    const auto        handle = _host->sendLive(
         t.info.sessionId,
         t.info.cwd,
         next.text,
@@ -476,6 +488,7 @@ void Backend::typeLive(Tracked &t) {
 void Backend::readApproval(Tracked &t) {
     const auto reset = [&t] {
         t.approvalOptions.clear();
+        t.approvalText.clear();
         t.approvalReads       = 0;
         t.approvalReadAfterMs = 0;
         t.approvalAnswered    = false;
@@ -501,19 +514,14 @@ void Backend::readApproval(Tracked &t) {
     if (!t.approvalOptions.empty() || t.approvalAnswered || nowMs() < t.approvalReadAfterMs)
         return;
     ++t.approvalReads;
-    const std::string        convId = t.convId;
-    const std::string        needs  = t.info.needs;
-    std::string              program;
-    std::vector<std::string> argv;
-    _launcher->attachCommand(t.info.sessionId, program, argv);
-    // Its done may run before choose() returns (`attach` didn't start).
-    const auto ran = std::make_shared<bool>(false);
-    const auto handle = AttachAnswer::choose( // option 0: the question only read
-        _app,
-        program,
-        argv,
+    const std::string convId = t.convId;
+    const std::string needs  = t.info.needs;
+    // Its done may run before answer() returns (`attach` didn't start).
+    const auto        ran    = std::make_shared<bool>(false);
+    const auto        handle = _host->answer( // option 0: the question only read
+        t.info.sessionId,
         t.info.cwd,
-        [needs](const PermissionQuestion &q) { return questionIsFor(needs, q); },
+        needs,
         0,
         {},
         [this, alive = _alive, ran, convId, needs](
@@ -530,6 +538,7 @@ void Backend::readApproval(Tracked &t) {
                 return;
             if (outcome == AttachAnswer::Outcome::Done && q) {
                 t->approvalOptions = q->options;
+                t->approvalText    = q->text;
             } else {
                 LOG_INFO(
                     "claude", "couldn't read %s's question (%s)", convId.c_str(), detail.c_str()
@@ -554,7 +563,7 @@ void Backend::readApproval(Tracked &t) {
 bool Backend::hookApproval(Tracked &t) {
     if (!t.info.permissionHook)
         return false;
-    for (HookQuestion &q : pendingHookQuestions(_approvalsDir)) {
+    for (HookQuestion &q : _host->pendingQuestions()) {
         if (q.sessionId != t.info.sessionId)
             continue;
         if (q.id != t.hookQuestion) { // a new one (perhaps asking just what the last did)
@@ -568,7 +577,7 @@ bool Backend::hookApproval(Tracked &t) {
             }
             sync(t); // the buttons
         }
-        takeHookQuestion(_approvalsDir, q.id);
+        _host->takeQuestion(q.id);
         return true;
     }
     if (!t.hookQuestion.empty()) {
@@ -605,9 +614,7 @@ void Backend::pressButton(ConvRef conv, Ts, const std::string &buttonId, Done do
     if (!t->hookQuestion.empty()) {
         // Asked through the hook: its answer is left for it.
         if (t->approvalAnswered || number < 1 || number > int(t->hookAnswers.size()) ||
-            !answerHookQuestion(
-                _approvalsDir, t->hookQuestion, t->hookAnswers[size_t(number - 1)]
-            )) {
+            !_host->answerQuestion(t->hookQuestion, t->hookAnswers[size_t(number - 1)])) {
             scheduleRefresh();
             return fail(tr("Claude isn't waiting for that approval any more."));
         }
@@ -625,24 +632,21 @@ void Backend::pressButton(ConvRef conv, Ts, const std::string &buttonId, Done do
     for (const auto &o : t->approvalOptions)
         if (o.number == number)
             label = o.label;
-    const std::string        convId = t->convId;
-    const std::string        needs  = t->info.needs;
-    std::string              program;
-    std::vector<std::string> argv;
-    _launcher->attachCommand(t->info.sessionId, program, argv);
-    // Its done may run before choose() returns (`attach` didn't start); the
+    const std::string convId = t->convId;
+    const std::string needs  = t->info.needs;
+    // Its done may run before answer() returns (`attach` didn't start); the
     // caller's done never runs from inside this call (model::Backend).
-    const auto ran    = std::make_shared<bool>(false);
-    const auto handle = AttachAnswer::choose(
-        _app,
-        program,
-        argv,
+    const auto        ran    = std::make_shared<bool>(false);
+    const auto        handle = _host->answer(
+        t->info.sessionId,
         t->info.cwd,
-        [needs](const PermissionQuestion &q) { return questionIsFor(needs, q); },
+        needs,
         number,
         label,
         [this, alive = _alive, ran, convId, done](
-            AttachAnswer::Outcome outcome, std::optional<PermissionQuestion>, std::string detail
+            AttachAnswer::Outcome             outcome,
+            std::optional<PermissionQuestion> next,
+            std::string                       detail
         ) {
             *ran = true;
             if (!*alive)
@@ -654,7 +658,13 @@ void Backend::pressButton(ConvRef conv, Ts, const std::string &buttonId, Done do
             if (t)
                 t->answering.reset();
             if (outcome == AttachAnswer::Outcome::Done) {
-                if (t) {
+                if (t && next) {
+                    // It asks on ("Copy this session…?"): its next step's
+                    // options are the buttons now.
+                    t->approvalOptions = next->options;
+                    t->approvalText    = next->text;
+                    sync(*t);
+                } else if (t) {
                     // Answered: no buttons for it any more, whatever the job's
                     // state still says until Claude Code rewrites it.
                     t->approvalOptions.clear();
@@ -664,6 +674,15 @@ void Backend::pressButton(ConvRef conv, Ts, const std::string &buttonId, Done do
                 scheduleRefresh();
                 reply(true, {});
                 return;
+            }
+            if (t && outcome == AttachAnswer::Outcome::NotReady) {
+                // Nothing pressed: the buttons may be out of date (the
+                // question moved on without msga): read it again.
+                t->approvalOptions.clear();
+                t->approvalReads       = 0;
+                t->approvalReadAfterMs = 0;
+                sync(*t);
+                scheduleRefresh();
             }
             LOG_WARN(
                 "claude", "answering %s's question failed: %s", convId.c_str(), detail.c_str()
@@ -740,6 +759,7 @@ void Backend::dispatch(Tracked &t) {
                 return;
             }
             t->launching = false;
+            t->resuming  = false;
             if (sessionId.empty()) {
                 t->sending       = false;
                 t->stopRequested = false;
@@ -772,7 +792,7 @@ void Backend::dispatch(Tracked &t) {
         // way (adoptCopy), the original's worker stopped.
         const std::string folder = file::absolute(cwd);
         _forkingIn.insert(folder); // the copy mustn't flash up in the list meanwhile
-        _launcher->fork(
+        _host->fork(
             t.info.sessionId,
             cwd,
             t.flying->text,
@@ -784,7 +804,7 @@ void Backend::dispatch(Tracked &t) {
             t.deniedTools
         );
     } else if (t.info.sessionId.empty()) {
-        _launcher->start(
+        _host->start(
             t.info.cwd,
             t.flying->text,
             t.skipPermissionChecks,
@@ -794,9 +814,10 @@ void Backend::dispatch(Tracked &t) {
         );
     } else {
         const bool background = t.info.kind == SessionInfo::Kind::Background;
+        t.resuming            = true;
         // A background session's worker idles on after a turn; it has to be
         // stopped before the session can be resumed (see Launcher).
-        _launcher->resume(
+        _host->resume(
             t.info.sessionId,
             t.info.cwd,
             t.flying->text,
@@ -825,6 +846,43 @@ void Backend::adoptCopy(Tracked &t, const std::string &copyId) {
     if (_launchedHere.count(old))
         _launchedHere.insert(copyId);
     stopRemoved(old, t.info.cwd);
+}
+
+bool Backend::canStopJob(ConvRef conv, const std::string &jobId) const {
+    const Tracked *t = findRef(conv);
+    if (!_host->canStopCommands() || !t || t->info.sessionId.empty() || !t->jobOutputs.count(jobId))
+        return false;
+    const auto j = t->jobs.find(jobId);
+    return j != t->jobs.end() && j->second.state == model::BackgroundJob::State::Running;
+}
+
+void Backend::stopJob(ConvRef conv, const std::string &jobId) {
+    Tracked *t = findRef(conv);
+    if (!canStopJob(conv, jobId) || !t)
+        return;
+    // The process group goes, as Claude Code's own stop ends it, and Claude
+    // Code tells the session.
+    const std::string sessionId = t->info.sessionId, output = t->jobOutputs[jobId];
+    const auto        found = t->jobs.find(jobId);
+    const std::string name  = found != t->jobs.end() ? found->second.name : jobId;
+    _host->stopCommand(sessionId, output, [this, alive = _alive, conv, jobId, name](bool stopped) {
+        if (!*alive)
+            return;
+        if (!stopped) {
+            reportError(
+                i18n::arg(
+                    tr("Couldn't stop \xE2\x80\x9C%1\xE2\x80\x9D: its process wasn't found."), name
+                )
+            );
+            return;
+        }
+        // Gone now: no notification may follow (a command its worker
+        // left behind is nobody's), so it ends here.
+        if (Tracked *t = findRef(conv)) {
+            t->userStopped.insert(jobId);
+            pumpTyping();
+        }
+    });
 }
 
 bool Backend::canStopSession(ConvRef conv) const {
@@ -876,7 +934,7 @@ void Backend::stopWorker(Tracked &t) {
     // it shows from there.
     t.flying.reset();
     const std::string convId = t.convId;
-    _launcher->stop(t.info.sessionId, t.info.cwd, [this, alive = _alive, convId] {
+    _host->stop(t.info.sessionId, t.info.cwd, [this, alive = _alive, convId] {
         if (!*alive)
             return;
         if (Tracked *t = find(convId))
@@ -915,7 +973,7 @@ void Backend::launchFork(
     const std::string folder     = file::absolute(cwd);
     _forkingIn.insert(folder); // the branch mustn't flash up in the list meanwhile
     std::vector<std::string> denied = opts.deniedTools; // opts moves into the callback
-    _launcher->fork(
+    _host->fork(
         parent.info.sessionId,
         cwd,
         question,
@@ -942,7 +1000,8 @@ void Backend::launchFork(
             f.info.sessionId = sessionId;
             f.info.cwd       = cwd;
             f.info.kind      = SessionInfo::Kind::Background;
-            f.forkOf         = parentConv; // detectForks confirms it from the transcript
+            f.forkOf         = parentConv; // detectForks finds its root in the transcript
+            f.forkPinned     = true;
             f.awaitingRoot   = true;
             // Its turn is msga's, like any send: typing, then the answer.
             f.sending        = true;
@@ -982,19 +1041,9 @@ void Backend::launchFork(
 // ── New sessions ────────────────────────────────────────────────────────────
 
 std::string Backend::cannotStartIn(const std::string &dir) const {
-    if (_creds.claudePath.empty())
+    if (!_host->hasCli())
         return notInstalledMessage();
-    if (!file::isDir(dir))
-        return i18n::arg(tr("%1 isn't a folder."), dir);
-    // Background sessions refuse a folder Claude Code hasn't trusted. The
-    // launcher trusts the picked one, but Claude Code never saves trust for
-    // the home folder: say so now rather than on the first message.
-    if (!canTrustFolder(dir))
-        return tr(
-            "Claude Code doesn't run background sessions in the home folder. Pick a "
-            "project folder."
-        );
-    return {};
+    return _host->folderProblem(dir);
 }
 
 std::string Backend::agentSessionBlocker(const std::string &dir) const {
@@ -1022,10 +1071,10 @@ Backend::createSession(const std::string &dir, bool skipPermissionChecks, const 
 }
 
 void Backend::startAgentSession(
-    const std::string                                &dir,
-    bool                                              skipPermissionChecks,
-    const std::string                                &role,
-    std::function<void(ConvRef, const std::string &)> done
+    const std::string                           &dir,
+    bool                                         skipPermissionChecks,
+    const std::string                           &role,
+    prim::Fn<void(ConvRef, const std::string &)> done
 ) {
     if (const std::string why = cannotStartIn(dir); !why.empty()) {
         post([done, why] {

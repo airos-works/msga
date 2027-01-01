@@ -54,7 +54,7 @@ public:
             page._avatars,
             who,
             !item.botAvatar.empty() ? item.botAvatar : u.avatar,
-            base::dateTimeLabel(model::tsSecs(item.ts), ctx.backend.nowSecs())
+            base::dateTimeLabel(model::tsSecs(item.ts), ctx.backend().nowSecs())
         );
         const std::string text = searchPreview(st, item.text);
         col->add<Label>(text.empty() ? std::string(tr("No preview available")) : text, Font::Body)
@@ -73,6 +73,12 @@ public:
         removeBtn->onClick = [this] { remove(); };
     }
 
+    bool onEvent(Event &e) override {
+        if (e.type != EventType::ContextMenu)
+            return View::onEvent(e);
+        _page.messageMenu(_item.conv, _item.ts, _item.thread, e.windowPos);
+        return true;
+    }
     void open() {
         if (_page.onOpenMessage)
             _page.onOpenMessage(_item.conv, _item.ts, _item.thread);
@@ -80,9 +86,9 @@ public:
     // The saved item goes, reminder or not.
     void remove() {
         if (_item.due > 0)
-            _page._ctx.backend.setReminder(_item.conv, _item.ts, 0);
+            _page._ctx.backend().setReminder(_item.conv, _item.ts, 0);
         else
-            _page._ctx.backend.setSaved(_item.conv, _item.ts, false);
+            _page._ctx.backend().setSaved(_item.conv, _item.ts, false);
     }
 
 private:
@@ -106,8 +112,72 @@ void SavedPage::onChange(const model::Change &ch) {
                std::any_of(_items.begin(), _items.end(), [&](const SavedItem &s) {
                    return s.conv == ch.conv && s.ts == ch.ts;
                });
-    if (mine)
+    if (!mine)
+        return;
+    // One item changed in place (a fetched preview, mostly): redo its card
+    // only. Previews answer one by one, so a rebuild each would redo every
+    // card once per answer.
+    if (ch.kind == model::ChangeKind::Update && sameList())
+        refreshCardsSoon(ch.conv, ch.ts);
+    else
         rebuildSoon();
+}
+
+bool SavedPage::sameList() const {
+    const auto &list = _ctx.store().savedList();
+    size_t      k    = 0;
+    for (const SavedItem &s : list) {
+        if (s.conv >= _ctx.store().conversationCount())
+            continue; // rebuild() skips these too
+        if (k >= _items.size() || _items[k].conv != s.conv || _items[k].ts != s.ts)
+            return false;
+        ++k;
+    }
+    return k == _items.size();
+}
+
+void SavedPage::refreshCardsSoon(model::ConvRef conv, model::Ts ts) {
+    const auto key = std::make_pair(conv, ts);
+    if (std::find(_stale.begin(), _stale.end(), key) == _stale.end())
+        _stale.push_back(key);
+    if (_refreshQueued)
+        return;
+    _refreshQueued           = true;
+    std::weak_ptr<int> alive = _alive;
+    _ctx.app.platform().post([this, alive] {
+        if (alive.expired())
+            return;
+        _refreshQueued = false;
+        refreshCards();
+    });
+}
+
+void SavedPage::refreshCards() {
+    std::vector<std::pair<model::ConvRef, model::Ts>> stale;
+    stale.swap(_stale);
+    if (!visible() || rebuildQueued())
+        return; // open() or the queued rebuild redoes them all
+    if (!sameList()) {
+        rebuild();
+        return;
+    }
+    const auto &list = _ctx.store().savedList();
+    for (const auto &key : stale)
+        for (size_t i = 0; i < _items.size(); ++i) {
+            if (_items[i].conv != key.first || _items[i].ts != key.second)
+                continue;
+            const auto it = std::find_if(list.begin(), list.end(), [&](const SavedItem &s) {
+                return s.conv == key.first && s.ts == key.second;
+            });
+            if (it == list.end())
+                break;
+            _items[i] = *it;
+            _list->remove(_cards[i]);
+            _cards[i] = static_cast<Card *>(
+                _list->adopt(std::unique_ptr<View>(new Card(*this, *it)), int(i))
+            );
+            break;
+        }
 }
 
 void SavedPage::open() {
@@ -124,6 +194,7 @@ void SavedPage::clear() {
 }
 
 void SavedPage::rebuild() {
+    _stale.clear();
     _list->clearChildren();
     _cards.clear();
     _items.clear();
@@ -154,7 +225,7 @@ void SavedPage::resolvePreviews() {
         _tried.push_back(key);
         std::weak_ptr<int> alive = _alive;
         const std::string  ws    = _ctx.store().workspaceId;
-        _ctx.backend.loadMessage(s.conv, s.ts, [this, alive, ws, key](bool ok, model::Message m) {
+        _ctx.backend().loadMessage(s.conv, s.ts, [this, alive, ws, key](bool ok, model::Message m) {
             if (alive.expired() || _ctx.store().workspaceId != ws)
                 return;
             _ctx.store().setSavedPreview(key.first, key.second, ok ? &m : nullptr);

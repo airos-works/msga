@@ -1,16 +1,20 @@
-// Linux audio. There is no dependency-free in-process audio path: every sound
-// server needs a shared library that won't link into the static release
-// binary, and the static (musl) build can't dlopen one. So audio goes through the sound server's
-// own command-line tools, present on essentially every desktop:
+// Audio on Linux and the BSDs. There is no dependency-free in-process audio
+// path: every sound server needs a shared library that won't link into the
+// static release binary, and the static (musl) build can't dlopen one. So
+// audio goes through the sound server's own command-line tools, present on
+// essentially every desktop:
 //
 //   playback  source (PCM frames)  ──►  sink (helper reading raw PCM on stdin)
 //             sources: the vendored miniaudio decoders in-process (MP3/WAV/
 //             Vorbis), else `ffmpeg … -f s16le pipe:1` when it is on
 //             PATH (AAC/M4A, WebM/Opus, FLAC, …). Sinks: the first of pw-cat /
-//             paplay / aplay that starts.
-//   capture   pw-record / parecord / arecord writing 16 kHz mono s16le to a pipe
-//   sounds    canberra-gtk-play / pw-play / paplay / ffplay / aplay on a file;
-//             system sounds from the freedesktop sound theme
+//             paplay / aplay / aucat that starts.
+//   capture   pw-record / parecord / arecord / aucat writing 16 kHz mono s16le
+//             to a pipe
+//   sounds    canberra-gtk-play / pw-play / paplay / ffplay / aplay / aucat on
+//             a file; system sounds from the freedesktop sound theme
+// aucat is sndio's: in OpenBSD's base system, a package on FreeBSD (whose
+// desktops otherwise run PulseAudio or PipeWire, and have no ALSA).
 //
 // Players and recorders each run a worker thread that owns the helper
 // processes and multiplexes their pipes with poll(), so the UI thread never
@@ -22,10 +26,12 @@
 // started plus that offset, capped by what has been written.
 #include "audio/audio_internal.h"
 
-#include "linux/files.h"
-#include "linux/process.h"
+#include "freedesktop/files.h"
+#include "freedesktop/process.h"
 #include "plat/plat.h"
 #include "pcm_decoder.h"
+#include "prim/sort.h"
+#include "prim/str.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -215,8 +221,9 @@ int64_t bytesPerFrame(const PcmFormat &f) {
     return 2 * int64_t(f.channels); // s16le
 }
 
-constexpr int    kSinkCount = 3;
-constexpr size_t kFfmpegCap = 1 << 20; // decoded PCM buffered ahead of the sink
+constexpr int    kSinkCount    = 4;
+constexpr size_t kFfmpegCap    = 1 << 20;   // decoded PCM buffered ahead of the sink
+constexpr size_t kFfmpegDropAt = 256 << 10; // read PCM erased past this
 
 // Output helper i for raw s16le in format f: its name, *args its arguments.
 const char *sinkArgs(int i, const PcmFormat &f, std::vector<std::string> *args) {
@@ -228,9 +235,14 @@ const char *sinkArgs(int i, const PcmFormat &f, std::vector<std::string> *args) 
     case 1:
         *args = {"--raw", "--format=s16le", "--rate=" + rate, "--channels=" + ch};
         return "paplay";
-    default:
+    case 2:
         *args = {"-q", "-t", "raw", "-f", "S16_LE", "-r", rate, "-c", ch, "-"};
         return "aplay";
+    default: {
+        const std::string range = "0:" + std::to_string(f.channels - 1); // first:last channel
+        *args                   = {"-h", "raw", "-e", "s16le", "-r", rate, "-c", range, "-i", "-"};
+        return "aucat";
+    }
     }
 }
 
@@ -434,10 +446,11 @@ private:
         std::string exe, path;
         Child       c;
         std::string buf, err;
-        size_t      off        = 0;
+        size_t      off        = 0; // read up to here; the part before goes now and then
         int64_t     startFrame = -1;
         int64_t     total      = 0;
         bool        finished = false, gotData = false;
+        bool        read = false; // some of this run was read (not untouched)
     };
 
     // `ffmpeg … -f s16le pipe:1` from `frame` on; seeking restarts it with -ss.
@@ -447,6 +460,7 @@ private:
         f.buf.clear();
         f.err.clear();
         f.off        = 0;
+        f.read       = false;
         f.finished   = false;
         f.gotData    = false;
         f.startFrame = frame;
@@ -515,7 +529,7 @@ private:
         if (_dec) {
             pcm_decoder_seek(_dec, frame);
             _decEof = false;
-        } else if (_ff && !(_ff->startFrame == frame && _ff->off == 0 && !_ff->finished)) {
+        } else if (_ff && !(_ff->startFrame == frame && !_ff->read && !_ff->finished)) {
             ffmpegStart(frame); // (the probe's run, untouched, already starts there)
         }
     }
@@ -545,8 +559,14 @@ private:
         const size_t n = std::min(maxBytes, f.buf.size() - f.off);
         out.append(f.buf, f.off, n);
         f.off += n;
+        f.read = f.read || n > 0;
+        // ffmpeg decodes far ahead (kFfmpegCap counts the unread part): the
+        // read part goes, or a long clip's whole PCM would pile up here.
         if (f.off == f.buf.size()) {
             f.buf.clear();
+            f.off = 0;
+        } else if (f.off >= kFfmpegDropAt) {
+            f.buf.erase(0, f.off);
             f.off = 0;
         }
     }
@@ -833,7 +853,7 @@ void PlayerWorker::post(PlayerEv ev, Failure f) {
 
 // ── Capture ─────────────────────────────────────────────────────────────────
 
-constexpr int    kCaptureCount    = 3;
+constexpr int    kCaptureCount    = 4;
 constexpr int    kLevelIntervalMs = 50;   // onLevel at ~20 Hz
 constexpr int    kFirstDataMs     = 4000; // helper running but silent this long = broken
 constexpr int    kStopGraceMs     = 1000; // helper ignoring SIGTERM this long = SIGKILL
@@ -851,9 +871,12 @@ const char *captureArgs(int i, std::vector<std::string> *args) {
     case 1:
         *args = {"--raw", "--format=s16le", "--rate=" + rate, "--channels=" + ch};
         return "parecord";
-    default:
+    case 2:
         *args = {"-q", "-t", "raw", "-f", "S16_LE", "-r", rate, "-c", ch, "-"};
         return "arecord";
+    default:
+        *args = {"-h", "raw", "-e", "s16le", "-r", rate, "-c", "0:0", "-o", "-"};
+        return "aucat";
     }
 }
 
@@ -1203,21 +1226,57 @@ std::string activeThemeDir() {
     return dir;
 }
 
-// "message-new-instant" -> "Message new instant"
-std::string prettify(std::string name) {
-    for (char &c : name)
-        if (c == '-' || c == '_')
-            c = ' ';
-    if (!name.empty() && name[0] >= 'a' && name[0] <= 'z')
-        name[0] = char(name[0] - 'a' + 'A');
-    return name;
+// An MP3 is decoded here and piped to the first output helper that launches:
+// pw-play and paplay need a recent libsndfile for one, and aplay and aucat
+// would play its bytes as noise.
+bool playMp3(const std::string &path) {
+    PcmFormat    fmt;
+    long long    total = 0;
+    pcm_decoder *dec   = pcm_decoder_open(path.c_str(), &fmt.rate, &fmt.channels, &total);
+    if (!dec)
+        return false;
+    Child c;
+    for (int i = 0; i < kSinkCount && c.pid <= 0; ++i) {
+        std::vector<std::string> args;
+        if (const std::string exe = soundHelper(sinkArgs(i, fmt, &args)); !exe.empty())
+            linux_process::spawn(exe, args, kStdin, &c);
+    }
+    const bool started = c.pid > 0;
+    if (started) {
+        ::fcntl(c.in, F_SETFL, ::fcntl(c.in, F_GETFL) & ~O_NONBLOCK); // this thread may wait
+        const long long chunk = fmt.rate / 20 + 1;                    // 50 ms
+        std::string     pcm(size_t(chunk * bytesPerFrame(fmt)), '\0');
+        for (long long n; (n = pcm_decoder_read(dec, pcm.data(), chunk)) > 0;) {
+            const char *p    = pcm.data();
+            size_t      left = size_t(n * bytesPerFrame(fmt));
+            while (left > 0) {
+                const ssize_t sent = ::send(c.in, p, left, MSG_NOSIGNAL);
+                if (sent < 0 && errno == EINTR)
+                    continue;
+                if (sent <= 0)
+                    break;
+                p += sent;
+                left -= size_t(sent);
+            }
+            if (left > 0)
+                break; // the helper died
+        }
+        closeFd(c.in); // it plays out and exits
+        while (::waitpid(c.pid, nullptr, 0) < 0 && errno == EINTR) {
+        }
+    }
+    pcm_decoder_close(dec);
+    return started;
 }
 
 // Tries the common players in order; the first one that launches wins.
 bool playFile(const std::string &path) {
+    if (path.size() > 4 && prim::iequals(std::string_view(path).substr(path.size() - 4), ".mp3"))
+        return playMp3(path);
     return runHelper("pw-play", {path}) || runHelper("paplay", {path}) ||
            runHelper("ffplay", {"-nodisp", "-autoexit", "-loglevel", "quiet", path}) ||
            runHelper("aplay", {"-q", path}) || // WAV only, fine for the bundled chime
+           runHelper("aucat", {"-i", path}) || // WAV too
            runHelper("canberra-gtk-play", {"-f", path});
 }
 
@@ -1281,14 +1340,14 @@ std::vector<SystemSound> systemSounds() {
         }
         ::closedir(d);
     }
-    std::sort(files.begin(), files.end());
+    prim::sort(files.begin(), files.end());
     for (const std::string &f : files) {
         const std::string name = f.substr(0, f.rfind('.'));
         bool              seen = false;
         for (const auto &s : out)
             seen = seen || s.name == name;
         if (!seen)
-            out.push_back({name, prettify(name)});
+            out.push_back({name, prim::nameLabel(name)});
     }
     return out;
 }

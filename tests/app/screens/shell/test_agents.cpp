@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include "prim/fn.h"
 
 using namespace model;
 using K      = plat::Key;
@@ -72,10 +73,10 @@ struct AgentFake : fake::FakeBackend {
         return dir == "/nowhere" ? "Not a folder" : "";
     }
     void startAgentSession(
-        const std::string                                &dir,
-        bool                                              skip,
-        const std::string                                &role,
-        std::function<void(ConvRef, const std::string &)> done
+        const std::string                           &dir,
+        bool                                         skip,
+        const std::string                           &role,
+        prim::Fn<void(ConvRef, const std::string &)> done
     ) override {
         startedDir  = dir;
         startedRole = role;
@@ -87,9 +88,7 @@ struct AgentFake : fake::FakeBackend {
         sentText = text;
         fake::FakeBackend::send(c, std::move(text), thread, std::move(d));
     }
-    void findAgentSessions(std::function<void(std::vector<FoundSession>)> done) override {
-        done(found);
-    }
+    void findAgentSessions(prim::Fn<void(std::vector<FoundSession>)> done) override { done(found); }
     ConvRef addFoundSession(const std::string &id) override {
         return id == "gone" ? kNoConv : newSession;
     }
@@ -134,7 +133,10 @@ struct Harness {
         backend.setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
         bool done = false;
         backend.connect([&](bool ok, const std::string &) { done = ok; });
-        for (int i = 0; i < 200 && !done; ++i)
+        // By the clock: pump() returns early on every post from a worker
+        // thread, so a count of pumps can run out before the connect.
+        const int64_t end = base::monotonicMs() + 10000;
+        while (!done && base::monotonicMs() < end)
             app().pump(5);
         // The team: the Generalist (built in), a specialist edited, one added.
         Backend::AgentRole g;
@@ -193,6 +195,38 @@ TEST("agents: Sessions, then the Team section with every teammate") {
     REQUIRE(mates.size() == 3);
     CHECK_STR(mates[0], "generalist");
     CHECK_STR(mates[2], "copy");
+}
+
+TEST("agents: with direct messages at the top, Sessions and the Team come first") {
+    Harness    h;
+    const auto join = [](const std::vector<std::string> &v) {
+        std::string out;
+        for (const auto &t : v)
+            out += (out.empty() ? "" : "|") + t;
+        return out;
+    };
+    const std::vector<std::string> off = h.sidebar().sectionTitles();
+    h.settings.directAndExternalFirst  = true;
+    h.sh->applySettings();
+    pump();
+    const std::vector<std::string> on = h.sidebar().sectionTitles();
+    REQUIRE(on.size() == off.size());
+    // The nav entries, then Sessions and its Team, then the rest as before.
+    std::vector<std::string> want;
+    for (const auto &t : off)
+        if (t == "Sessions" || t == "Team")
+            continue;
+        else
+            want.push_back(t);
+    const auto first = std::find(off.begin(), off.end(), "Sessions") - off.begin();
+    REQUIRE(first < ptrdiff_t(off.size()));
+    size_t nav = 0;
+    while (nav < off.size() && off[nav] != "Starred" && off[nav] != "Channels" &&
+           off[nav] != "Sessions")
+        ++nav;
+    want.insert(want.begin() + ptrdiff_t(nav), {"Sessions", "Team"});
+    CHECK_STR(join(on), join(want));
+    CHECK(join(on).find("Sessions|Team") != std::string::npos);
 }
 
 TEST("agents: the yellow dot for an unavailable session and teammate, Shift+Del skips it") {

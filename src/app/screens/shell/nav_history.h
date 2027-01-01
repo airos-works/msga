@@ -1,22 +1,26 @@
 // Back/forward conversation history, with text
 // editor undo/redo semantics: going back keeps the forward stack, opening a
-// conversation by a direct action (sidebar, switcher, notification, menu)
-// clears everything in front of the current one. Conversations only:
-// threads are not entries. A location is a conversation in a
-// (possibly background) workspace, so the history crosses workspaces.
+// conversation or an overview page by a direct action (sidebar, switcher,
+// notification, menu) clears everything in front of the current one.
+// Conversations and overview pages (Activity, Threads...): threads are not
+// entries. A location is in a (possibly background) workspace, so the
+// history crosses workspaces.
 #pragma once
 
-#include <functional>
+#include <cstdint>
+#include "prim/fn.h"
 #include <string>
 #include <vector>
 
 namespace shell {
 
 // A location: the workspace's key and the conversation's id (ids,
-// not ConvRefs: a workspace's Store is rebuilt when it restarts).
+// not ConvRefs: a workspace's Store is rebuilt when it restarts), or an
+// overview page there (a Sidebar::Nav, conv empty).
 struct NavLocation {
     std::string key, conv;
-    bool        valid() const { return !conv.empty(); }
+    uint8_t     page = 0;
+    bool        valid() const { return !conv.empty() || page != 0; }
     bool        operator==(const NavLocation &) const = default;
 };
 
@@ -25,7 +29,7 @@ public:
     static constexpr size_t kMaxDepth = 32;
     // Entries go stale (a workspace signed out, a channel left); goBack and
     // goForward drop the ones the validator rejects.
-    using Validator                   = std::function<bool(const NavLocation &)>;
+    using Validator                   = prim::Fn<bool(const NavLocation &)>;
 
     // A direct open: the previous location goes on the back stack, the
     // forward stack is cleared.

@@ -135,6 +135,7 @@ WlWindow::WlWindow(WlApp *a, const WindowDesc &d)
         if (agree)
             _scale = first;
     }
+    _announcedScale = _scale; // what the app reads right after createWindow
     createRole();
 }
 
@@ -247,7 +248,7 @@ void WlWindow::setSize(Size s) {
         return;
     _size = s;
     if (_configured) {
-        emitEvent({.type = EventType::Resized});
+        emitResized();
         _frameWanted = true;
     }
 }
@@ -328,6 +329,17 @@ void WlWindow::activate() {
         if (full)
             setFullscreen(true);
     }
+    requestActivationToken();
+}
+
+// activate() without the re-map: the compositor opens a recreated toplevel on
+// the current workspace, so skipping it keeps the window where it is
+// (Settings → Notifications: "keep the window in place").
+void WlWindow::activateInPlace() {
+    requestActivationToken();
+}
+
+void WlWindow::requestActivationToken() {
     if (!app->activation)
         return; // plain Wayland has no way to raise yourself
     auto *token = xdg_activation_v1_get_activation_token(app->activation);
@@ -469,6 +481,28 @@ void WlWindow::setCursor(Cursor c) {
         app->applyCursor();
 }
 
+// Our resize edges take a press only where cursorAt shows them: a tiled,
+// maximised or full-screen window isn't resized from them (sway ignores the
+// request), so the press goes to the content under the edge.
+HitArea WlWindow::hitTestAt(Point p) const {
+    if (!_hitTest)
+        return HitArea::Client;
+    const HitArea a = _hitTest(p);
+    switch (a) {
+    case HitArea::ResizeTop:
+    case HitArea::ResizeBottom:
+    case HitArea::ResizeLeft:
+    case HitArea::ResizeRight:
+    case HitArea::ResizeTopLeft:
+    case HitArea::ResizeTopRight:
+    case HitArea::ResizeBottomLeft:
+    case HitArea::ResizeBottomRight:
+        return _resizable && floating() ? a : HitArea::Client;
+    default:
+        return a;
+    }
+}
+
 Cursor WlWindow::cursorAt(Point p) const {
     // The compositor shows resize cursors over its own borders; over ours we
     // have to, or the edges would look inert (Win32 gets this from NCHITTEST).
@@ -560,8 +594,10 @@ void WlWindow::onConfigure(uint32_t serial) {
     _configured        = true;
     const bool resized = s.w != _size.w || s.h != _size.h;
     _size              = s;
-    if (resized)
-        emitEvent({.type = EventType::Resized});
+    // A scale learnt while unconfigured was not announced yet: it goes out
+    // now, or the app keeps laying out for the old one.
+    if (resized || _scale != _announcedScale)
+        emitResized();
     if (stateChanged)
         emitEvent({.type = EventType::StateChanged});
     _frameWanted = true; // a Frame follows every configure
@@ -638,12 +674,18 @@ void WlWindow::updateScale() {
     if (s == _scale)
         return;
     _scale = s;
+    // Unconfigured, the first configure announces it (onConfigure).
     if (_configured) {
-        emitEvent({.type = EventType::Resized});
+        emitResized();
         _frameWanted = true;
     }
     if (app->_pointerFocus == this)
         app->applyCursor(true); // re-rasterise the theme cursor at the new scale
+}
+
+void WlWindow::emitResized() {
+    _announcedScale = _scale;
+    emitEvent({.type = EventType::Resized});
 }
 
 // ── present ─────────────────────────────────────────────────────────────────

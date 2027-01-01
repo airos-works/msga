@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <map>
 #include <set>
+#include "prim/fn.h"
 
 namespace plat {
 namespace {
@@ -46,8 +47,10 @@ public:
     bool   isAlwaysOnTop() const override { return _above; }
     bool   isActive() const override { return _active; }
     void   activate() override;
+    // Records that the no-re-map path was taken (see plat::Window::activateInPlace).
+    void   activateInPlace() override;
     void   setCursor(Cursor c) override { cursor = c; }
-    void   setHitTest(std::function<HitArea(Point)> fn) override { hitTest = std::move(fn); }
+    void   setHitTest(prim::Fn<HitArea(Point)> fn) override { hitTest = std::move(fn); }
     bool   hasSystemDecorations() const override { return _decorations == Decorations::System; }
     void   setTextInput(const TextInputState &s) override { textInput = s; }
     void   requestFrame() override;
@@ -74,21 +77,22 @@ public:
     void setMobile(bool on, Size area, float target);
     void emit(Event e);
 
-    HeadlessApp                  *app;
-    std::string                   title;
-    bool                          visible = false;
-    Cursor                        cursor  = Cursor::Arrow;
-    std::function<HitArea(Point)> hitTest;
-    TextInputState                textInput;
-    std::vector<uint32_t>         pixels; // last presented frame
-    std::vector<uint32_t>         back;   // being painted
-    int                           pw = 0, ph = 0;
-    int                           framesPresented = 0;
-    bool                          framePending    = false;
-    HitArea                       lastHit         = HitArea::Client;
-    DropAction                    dropReply       = DropAction::Copy;
-    bool                          attention       = false;
-    std::string                   lastToken;
+    HeadlessApp             *app;
+    std::string              title;
+    bool                     visible = false;
+    Cursor                   cursor  = Cursor::Arrow;
+    prim::Fn<HitArea(Point)> hitTest;
+    TextInputState           textInput;
+    std::vector<uint32_t>    pixels; // last presented frame
+    std::vector<uint32_t>    back;   // being painted
+    int                      pw = 0, ph = 0;
+    int                      framesPresented  = 0;
+    bool                     framePending     = false;
+    HitArea                  lastHit          = HitArea::Client;
+    DropAction               dropReply        = DropAction::Copy;
+    bool                     attention        = false;
+    bool                     activatedInPlace = false; // last activate() was activateInPlace()
+    std::string              lastToken;
 
 private:
     Size        _size, _min;
@@ -113,13 +117,14 @@ public:
     void setTemplate(bool on) override { templ = on; }
     void setTooltip(std::string_view t) override { tooltip = std::string(t); }
     void setMenu(std::vector<MenuItem> items) override { menu = std::move(items); }
-    bool isVisible() const override { return true; }
+    bool isVisible() const override { return hostShown; }
 
     HeadlessApp          *app;
     std::vector<Image>    icons;
     std::string           tooltip;
     std::vector<MenuItem> menu;
     bool                  templ = false, iconTempl = false;
+    bool                  hostShown = true;
 };
 
 // Depth-first search for an enabled, selectable item.
@@ -203,12 +208,12 @@ public:
         }
     }
 
-    void    post(std::function<void()> fn) override { _core.post(std::move(fn)); }
-    TimerId addTimer(int ms, bool repeat, std::function<void()> fn) override {
+    void    post(prim::Fn<void()> fn) override { _core.post(std::move(fn)); }
+    TimerId addTimer(int ms, bool repeat, prim::Fn<void()> fn) override {
         return _core.addTimer(ms, repeat, std::move(fn));
     }
     void     cancelTimer(TimerId id) override { _core.cancelTimer(id); }
-    uint64_t watchFd(int, uint32_t, std::function<void(uint32_t)>) override { return 0; }
+    uint64_t watchFd(int, uint32_t, prim::Fn<void(uint32_t)>) override { return 0; }
     void     unwatchFd(uint64_t) override {}
 
     void setClipboard(std::vector<DataItem> items, Selection sel) override {
@@ -218,7 +223,7 @@ public:
             board.emplace_back(std::move(i));
     }
     void requestClipboard(
-        std::string_view mime, std::function<void(std::optional<std::string>)> cb, Selection sel
+        std::string_view mime, prim::Fn<void(std::optional<std::string>)> cb, Selection sel
     ) override {
         std::optional<std::string> v;
         for (const auto &i : _clipboard[size_t(sel)])
@@ -226,9 +231,8 @@ public:
                 v = i.data;
         post([cb = std::move(cb), v = std::move(v)]() mutable { cb(std::move(v)); });
     }
-    void requestClipboardMimes(
-        std::function<void(std::vector<std::string>)> cb, Selection sel
-    ) override {
+    void
+    requestClipboardMimes(prim::Fn<void(std::vector<std::string>)> cb, Selection sel) override {
         std::vector<std::string> m;
         for (const auto &i : _clipboard[size_t(sel)])
             m.push_back(i.mime);
@@ -255,13 +259,18 @@ public:
         trays.erase(std::remove(trays.begin(), trays.end(), t), trays.end());
     }
 
-    bool     notificationsAvailable() const override { return true; }
-    uint64_t notify(const Notification &n) override {
-        const uint64_t id = _nextNotification++;
+    bool notificationsAvailable() const override { return true; }
+    bool notify(uint64_t id, const Notification &n) override {
         notifications[id] = n;
-        return id;
+        maxNotifyId       = std::max(maxNotifyId, id);
+        return true;
     }
-    void setBadgeCount(int n) override { badge = n; }
+    // Gone from the "server": a probe no longer finds it.
+    void withdrawNotification(uint64_t id) override { notifications.erase(id); }
+    void setBadgeCount(int n, bool dot) override {
+        badge    = n;
+        dotBadge = n <= 0 && dot;
+    }
 
     // ── Round 3 ─────────────────────────────────────────────────────────────
     // Two fake monitors side by side, the second HiDPI.
@@ -280,15 +289,13 @@ public:
         return true;
     }
     std::optional<bool> networkOnline() const override { return _online; }
-    void                showFileDialog(
-        const FileDialogDesc &d, std::function<void(std::vector<std::string>)> cb
-    ) override {
+    void
+    showFileDialog(const FileDialogDesc &d, prim::Fn<void(std::vector<std::string>)> cb) override {
         showFileDialogEx(d, [cb = std::move(cb)](FileDialogResult r) { cb(std::move(r.paths)); });
     }
     // The fake dialog: answered by fileDialogRespond() (queued or later), or
     // at once with Unavailable after setFileDialogAvailable(false).
-    void
-    showFileDialogEx(const FileDialogDesc &d, std::function<void(FileDialogResult)> cb) override {
+    void showFileDialogEx(const FileDialogDesc &d, prim::Fn<void(FileDialogResult)> cb) override {
         lastDialog     = d; // parent kept for tests: compare it, never dereference it
         _hasLastDialog = true;
         if (!_dialogAvailable) {
@@ -296,17 +303,12 @@ public:
         } else if (_dialogAnswer) {
             auto paths = std::move(*_dialogAnswer);
             _dialogAnswer.reset();
-            post([cb = std::move(cb), paths = std::move(paths)] { cb(answer(paths)); });
+            post([cb = std::move(cb), paths = std::move(paths)] {
+                cb(FileDialogResult::of(paths));
+            });
         } else {
             _dialogPending = std::move(cb);
         }
-    }
-    static FileDialogResult answer(std::vector<std::string> paths) {
-        FileDialogResult r;
-        r.status =
-            paths.empty() ? FileDialogResult::Status::Cancelled : FileDialogResult::Status::Chosen;
-        r.paths = std::move(paths);
-        return r;
     }
     std::string standardDir(StandardDir d) const override {
         static const char *names[] = {
@@ -337,7 +339,9 @@ public:
         if (_dialogPending) {
             auto cb        = std::move(_dialogPending);
             _dialogPending = nullptr;
-            post([cb = std::move(cb), paths = std::move(paths)] { cb(answer(paths)); });
+            post([cb = std::move(cb), paths = std::move(paths)] {
+                cb(FileDialogResult::of(paths));
+            });
         } else {
             _dialogAnswer = std::move(paths);
         }
@@ -493,6 +497,10 @@ public:
         emit({.type = EventType::TrayMenuItem, .tray = &t, .id = id});
         return true;
     }
+    bool traySetHostShown(Tray &t, bool shown) override {
+        static_cast<HeadlessTray &>(t).hostShown = shown;
+        return true;
+    }
     bool trayProbe(Tray &t, TrayProbe *out) override {
         auto &h = static_cast<HeadlessTray &>(t);
         out->iconSizes.clear();
@@ -524,10 +532,16 @@ public:
             out->actionLabels.push_back(a.label);
         return true;
     }
-    int  badgeCount() override { return badge; }
-    bool wantsAttention(Window &w, bool *out) override {
+    uint64_t maxNotificationId() const override { return maxNotifyId; }
+    size_t   notificationCount() const override { return notifications.size(); }
+    int      badgeCount() override { return badge; }
+    bool     badgeDot() override { return dotBadge; }
+    bool     wantsAttention(Window &w, bool *out) override {
         *out = static_cast<HeadlessWindow &>(w).attention;
         return true;
+    }
+    bool activatedInPlace(Window &w) override {
+        return static_cast<HeadlessWindow &>(w).activatedInPlace;
     }
     bool readPixel(Window &win, int x, int y, uint32_t *argb) override {
         auto &w = static_cast<HeadlessWindow &>(win);
@@ -540,7 +554,9 @@ public:
     std::vector<std::string>         openedUrls;
     std::vector<HeadlessTray *>      trays;
     std::map<uint64_t, Notification> notifications;
-    int                              badge = 0;
+    uint64_t                         maxNotifyId = 0; // withdrawn ones too
+    int                              badge       = 0;
+    bool                             dotBadge    = false;
 
 private:
     Event dropEvent(EventType t, Point p, bool withData) {
@@ -646,12 +662,11 @@ private:
     std::vector<DataItem>                   _clipboard[2]; // by Selection
     bool                                    _online = true;
     std::optional<std::vector<std::string>> _dialogAnswer;
-    std::function<void(FileDialogResult)>   _dialogPending;
+    prim::Fn<void(FileDialogResult)>        _dialogPending;
     bool                                    _dialogAvailable = true, _hasLastDialog = false;
     std::optional<DragDesc>                 _drag;
     HeadlessWindow                         *_dragSource = nullptr, *_dropTarget = nullptr;
     bool                                    _buttonHeld               = false;
-    uint64_t                                _nextNotification         = 1;
     uint32_t                                _mods                     = 0;
     bool                                    _down[size_t(Key::Count)] = {};
     Point                                   _pointer;
@@ -756,13 +771,19 @@ void HeadlessWindow::setFullscreen(bool on) {
     emit({.type = EventType::StateChanged});
 }
 void HeadlessWindow::activate() {
-    _active   = true;
-    attention = false;
+    _active          = true;
+    attention        = false;
+    activatedInPlace = false;
     app->focus(this);
     if (_minimized) { // activating restores, as the OS window managers do
         _minimized = false;
         emit({.type = EventType::StateChanged});
     }
+}
+
+void HeadlessWindow::activateInPlace() {
+    activate();
+    activatedInPlace = true;
 }
 
 void HeadlessWindow::requestFrame() {

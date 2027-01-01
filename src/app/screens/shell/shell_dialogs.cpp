@@ -6,6 +6,7 @@
 #include "app/model/jobs.h"
 #include "app/screens/common/downloads.h"
 #include "app/screens/common/file_dialogs.h"
+#include "app/screens/common/message_rules.h"
 #include "app/screens/common/message_text.h"
 #include "app/screens/common/remote_images.h"
 #include "app/screens/common/avatar_initial.h"
@@ -17,6 +18,7 @@
 #include "base/utf8.h"
 #include "gfx/icons_generated.h"
 #include "screens/shell/composer.h"
+#include "screens/shell/pick_field.h"
 #include "screens/shell/shell_text.h"
 #include "ui/controls.h"
 
@@ -29,6 +31,8 @@
 #include <cmath>
 #include <memory>
 #include <utility>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using model::ConvKind;
@@ -52,85 +56,6 @@ struct Target {
     std::string role; // an agent workspace's teammate: a new session with it
 };
 
-class ConvSelector;
-
-// The drop-down under the field: literal white, a divider.strong border,
-// radius 4; rows padded 6/12, hover surface.highlight, the current row
-// accent.subtleBg with replyLink text; at most 6 rows (200 px) tall.
-class PickerList final : public Popup {
-public:
-    PickerList(ConvSelector &owner, std::vector<Target> items)
-        : _owner(owner), _items(std::move(items)) {
-        setModal(false);
-        setCard(false);
-        setPaintOutset(0);
-    }
-    SizeF measureContent(float, float) override {
-        const float n = float(std::min<size_t>(_items.size(), 6));
-        return {_w, std::min(200.f, rowH() * n + 4)};
-    }
-    void  setWidth(float w) { _w = w; }
-    float rowH() const {
-        return std::ceil(ui::pxFont(15, text::Weight::Regular, 0).size * 1.4f) + 12;
-    }
-    void paint(gfx::Painter &p) override {
-        const RectF b = bounds();
-        p.fillRoundRect(b, 4, 0xffffffffU);
-        p.save();
-        p.clipRoundRect(b, 4);
-        const float k = windowScale();
-        for (size_t i = 0; i < _items.size(); ++i) {
-            const float y = 2 + rowH() * float(i) - _scroll;
-            if (y + rowH() < 0 || y > b.h)
-                continue;
-            const bool cur = int(i) == _current;
-            if (cur)
-                p.fillRect({1, y, b.w - 2, rowH()}, ui::color(C::AccentSubtle));
-            else if (int(i) == _hover)
-                p.fillRect({1, y, b.w - 2, rowH()}, ui::color(C::FormHighlight));
-            // Shaped once per row (again for another width, scale or colour),
-            // not on every paint (each hover move repaints).
-            const Color fg = cur ? ui::color(C::ReplyLink) : 0xff1d1c1dU;
-            if (_lines.size() != _items.size() || _linesW != b.w || _linesScale != k) {
-                _lines.clear();
-                _lines.resize(_items.size());
-                _lineFg.assign(_items.size(), 0);
-                _linesW     = b.w;
-                _linesScale = k;
-            }
-            if (!_lines[i] || _lineFg[i] != fg) {
-                _lines[i] = oneLineLayout(
-                    _items[i].label, ui::pxFont(15, text::Weight::Regular, fg), b.w - 24, k
-                );
-                _lineFg[i] = fg;
-            }
-            const text::Layout *l = _lines[i].get();
-            l->paint(p, snapPx({12, y + std::floor((rowH() - l->height()) / 2)}));
-        }
-        p.restore();
-        p.strokeRoundRect(b, 4, 1, ui::color(C::FormDividerStrong));
-    }
-    bool    onEvent(Event &e) override;
-    uint8_t cursorAt(PointF p) const override {
-        return rowAt(p.y) >= 0 ? uint8_t(plat::Cursor::Hand) : View::cursorAt(p);
-    }
-    const std::vector<Target> &items() const { return _items; }
-    int                        current() const { return _current; }
-
-private:
-    int rowAt(float y) const {
-        const int i = int((y - 2 + _scroll) / rowH());
-        return i >= 0 && i < int(_items.size()) ? i : -1;
-    }
-    ConvSelector                              &_owner;
-    std::vector<Target>                        _items;
-    std::vector<std::unique_ptr<text::Layout>> _lines; // by item, shaped as last painted
-    std::vector<Color>                         _lineFg;
-    float                                      _w = 300, _scroll = 0;
-    float                                      _linesW = -1, _linesScale = 0;
-    int                                        _hover = -1, _current = -1;
-};
-
 class ConvSelector final : public View {
 public:
     explicit ConvSelector(screens::Context &ctx) : _ctx(ctx) {
@@ -141,11 +66,12 @@ public:
         _edit->setPlaceholder(tr("Search channels and people\xE2\x80\xA6"));
         _edit->onChange = [this] { refresh(); };
         _edit->onSubmit = [this] {
-            if (_list && !_list->items().empty())
-                pick(_list->items()[size_t(std::max(0, _list->current()))]);
+            if (_list && _list->current() < _items.size())
+                pick(Target(_items[_list->current()]));
             return true;
         };
-        _chip = add<Clickable>();
+        _edit->onKey = [this](const Event &e) { return _list && _list->handleKey(e, nullptr); };
+        _chip        = add<Clickable>();
         _chip->setVisible(false);
         _chip->setLook({C::None, C::None, C::None, C::None, 0});
         _chip->style().row().spacing(4).items(Align::Center);
@@ -160,14 +86,19 @@ public:
     }
     ~ConvSelector() override { closeList(); }
 
-    std::function<void(const Target *)> onPick;
-    const Target                       *target() const { return _picked ? &_target : nullptr; }
-    TextEdit                           &edit() { return *_edit; }
+    prim::Fn<void(const Target *)> onPick;
+    const Target                  *target() const { return _picked ? &_target : nullptr; }
+    TextEdit                      &edit() { return *_edit; }
 
     void paint(gfx::Painter &p) override {
         const RectF b = bounds();
-        p.fillRoundRect(b, 4, 0xffffffffU); // literal white, also in dark mode
-        p.strokeRoundRect(b, 4, 1, ui::color(_edit->focused() ? C::Accent : C::FormDividerStrong));
+        // The theme's field, as the comment box under it: the text and the
+        // caret wear the theme's colours, so a fixed white field would leave
+        // them unreadable in dark mode.
+        p.fillRoundRect(b, 4, ui::color(C::FormBg));
+        p.strokeRoundRect(
+            b, 4, 1, ui::color(_edit->focused() ? C::FieldBorderFocus : C::FieldBorder)
+        );
         if (_chip->visible()) { // the chip: accent.subtleBg, radius 12
             const RectF c = _chip->frame(), l = _chipLabel->frame();
             p.fillRoundRect({c.x + l.x, c.y + l.y, l.w, l.h}, 12, ui::color(C::AccentSubtle));
@@ -178,10 +109,10 @@ public:
         if (!_chip->visible())
             return;
         // The chip: accent.subtleBg, replyLink bold text, radius 12, padding 2/8,
-        // then the flat "×" (#666, #333 on hover).
+        // then the flat "×" (form text muted, form text on hover).
         const RectF c  = _chip->frame();
         const RectF x  = _x->frame();
-        const Color xc = _x->hovered() ? 0xff333333U : 0xff666666U;
+        const Color xc = ui::color(_x->hovered() ? C::FormText : C::FormTextMuted);
         const float cx = c.x + x.x + 9, cy = c.y + x.y + 9;
         p.drawLine({cx - 4, cy - 4}, {cx + 4, cy + 4}, 1.3f, xc);
         p.drawLine({cx + 4, cy - 4}, {cx - 4, cy + 4}, 1.3f, xc);
@@ -243,6 +174,20 @@ private:
             return fq.empty() || utf8::containsFoldedNeedle(s, fq);
         };
         std::vector<bool> hasDm(st.userCount(), false); // people with a DM
+        // Ranked, then listed in that order: someone's DM — or, without one
+        // yet, the person or agent teammate — beats a group DM or channel
+        // that merely has the name in it (the roster lists group DMs before
+        // DMs, so a person sharing a lot of group DMs would otherwise be
+        // pushed out of sight), and a label that starts with the query beats
+        // one that holds it.
+        struct Hit {
+            int    rank;
+            Target target;
+        };
+        std::vector<Hit> hits;
+        auto             rankOf = [&](bool direct, std::string_view label) {
+            return (direct ? 0 : 2) + (str::startsWith(utf8::foldCase(label), fq) ? 0 : 1);
+        };
         for (ConvRef c = 0; c < st.conversationCount(); ++c) {
             const auto &cv = st.conversation(c);
             if (cv.kind == ConvKind::Dm && cv.dmUser < hasDm.size())
@@ -253,84 +198,80 @@ private:
             if ((chans && direct) || (people && !direct))
                 continue;
             const std::string name = st.displayName(c);
-            if (match(name))
-                out.push_back({c, kNoUser, direct ? name : "#" + name});
+            if (!match(name))
+                continue;
+            hits.push_back(
+                {rankOf(cv.kind == ConvKind::Dm, name), {c, kNoUser, direct ? name : "#" + name}}
+            );
         }
         // An agent workspace's teammates:
         // writing to one starts a session with it.
-        if (!chans && _ctx.backend.capabilities().agentSessions)
-            for (const model::Backend::AgentRole &r : _ctx.backend.agentRoles())
+        if (!chans && _ctx.backend().capabilities().agentSessions)
+            for (const model::Backend::AgentRole &r : _ctx.backend().agentRoles())
                 if (!r.id.empty() && match(r.name))
-                    out.push_back({kNoConv, kNoUser, r.name, r.id});
+                    hits.push_back({rankOf(true, r.name), {kNoConv, kNoUser, r.name, r.id}});
         if (!chans) { // people without a DM (up to 50): prefix matches first
             struct Person {
-                bool        prefix;
-                std::string folded; // the label, folded: the order
-                Target      target;
+                bool             prefix;
+                std::string_view folded; // the label, folded (the shared index's): the order
+                Target           target;
             };
             std::vector<Person> ppl;
             for (UserRef u = 0; u < st.userCount(); ++u) {
                 const model::User &us = st.user(u);
                 if (us.bot || us.placeholder || u == st.me || hasDm[u])
                     continue;
-                const std::string_view label = us.label();
-                if (!match(label))
+                const std::string_view folded = _ctx.people.folded(st, u).label();
+                if (!fq.empty() && !utf8::containsPrefolded(folded, fq))
                     continue;
-                std::string folded = utf8::foldCase(label);
-                const bool  prefix = str::startsWith(folded, fq);
-                ppl.push_back({prefix, std::move(folded), {kNoConv, u, std::string(label)}});
+                const bool prefix = str::startsWith(folded, fq);
+                ppl.push_back({prefix, folded, {kNoConv, u, std::string(us.label())}});
             }
             const auto top = ppl.begin() + long(std::min<size_t>(ppl.size(), 50));
             std::partial_sort(ppl.begin(), top, ppl.end(), [](const Person &a, const Person &b) {
                 return a.prefix != b.prefix ? a.prefix : a.folded < b.folded;
             });
             for (auto it = ppl.begin(); it != top; ++it)
-                out.push_back(std::move(it->target));
+                hits.push_back({it->prefix ? 0 : 1, std::move(it->target)});
         }
+        // Stable: within a rank the workspace's order stands (people
+        // without a DM after the DMs, alphabetically).
+        prim::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
+            return a.rank < b.rank;
+        });
+        for (Hit &h : hits)
+            out.push_back(std::move(h.target));
         if (out.empty())
             return;
-        auto l = std::make_unique<PickerList>(*this, std::move(out));
+        std::vector<std::string> labels;
+        labels.reserve(out.size());
+        for (const Target &t : out)
+            labels.push_back(t.label);
+        _items = std::move(out);
+        auto l = std::make_unique<PickerList>(
+            std::move(labels),
+            std::vector<Avatars::Picture>{},
+            std::vector<Avatar::Presence>{},
+            [this](size_t i) {
+                if (i < _items.size())
+                    pick(Target(_items[i])); // closes this list (deferred)
+            }
+        );
         l->setWidth(width());
         l->setAnchor(windowRect(), Popup::Place::Below);
         _list = l.get();
         window()->showPopup(std::move(l));
     }
 
-    screens::Context &_ctx;
-    TextEdit         *_edit;
-    Clickable        *_chip, *_x;
-    Label            *_chipLabel;
-    PickerList       *_list = nullptr;
-    Target            _target;
-    bool              _picked = false;
+    screens::Context   &_ctx;
+    TextEdit           *_edit;
+    Clickable          *_chip, *_x;
+    Label              *_chipLabel;
+    PickerList         *_list = nullptr;
+    std::vector<Target> _items; // the list's rows
+    Target              _target;
+    bool                _picked = false;
 };
-
-bool PickerList::onEvent(Event &e) {
-    switch (e.type) {
-    case EventType::PointerMove: {
-        const int i = rowAt(e.pos.y);
-        if (i != _hover) {
-            _hover = i;
-            update();
-        }
-        return true;
-    }
-    case EventType::PointerDown:
-        if (const int i = rowAt(e.pos.y); i >= 0) {
-            const Target t = _items[size_t(i)];
-            _owner.pick(t); // closes this list (deferred)
-        }
-        return true;
-    case EventType::Scroll: {
-        const float max = std::max(0.f, rowH() * float(_items.size()) + 4 - height());
-        _scroll         = std::clamp(_scroll - e.dy * (e.precise ? 1.f : 30.f), 0.f, max);
-        update();
-        return true;
-    }
-    default:
-        return false;
-    }
-}
 
 // ── Forward ─────────────────────────────────────────────────────────────────
 
@@ -348,17 +289,17 @@ struct ForwardFiles {
 // non-empty error = a download failed, nothing should be sent (and the
 // copies are gone).
 void fetchForwardedFiles(
-    screens::Context                                    &ctx,
-    const std::vector<model::File>                      &files,
-    bool                                                 upload,
-    std::function<void(ForwardFiles, std::string error)> done
+    screens::Context                               &ctx,
+    const std::vector<model::File>                 &files,
+    bool                                            upload,
+    prim::Fn<void(ForwardFiles, std::string error)> done
 ) {
     struct Batch {
-        std::vector<std::string>                             paths; // by file index
-        ForwardFiles                                         out;
-        int                                                  pending = 1;
-        bool                                                 failed  = false;
-        std::function<void(ForwardFiles, std::string error)> done;
+        std::vector<std::string>                        paths; // by file index
+        ForwardFiles                                    out;
+        int                                             pending = 1;
+        bool                                            failed  = false;
+        prim::Fn<void(ForwardFiles, std::string error)> done;
     };
     auto batch  = std::make_shared<Batch>();
     batch->done = std::move(done);
@@ -429,6 +370,7 @@ contextFor(const screens::Context &base, model::Store &store, model::Backend &ba
         new screens::Context{base.app, store, backend, base.images, {}, {}, {}, {}, {}}
     );
     c->openUrl        = base.openUrl;
+    c->openLink       = base.openLink;
     c->profileHover   = base.profileHover;
     c->window         = base.window;
     c->linkPreviews   = base.linkPreviews;
@@ -438,23 +380,92 @@ contextFor(const screens::Context &base, model::Store &store, model::Backend &ba
     return c;
 }
 
+// A message as a forward shows it: its text as one blockquote under a line
+// naming who wrote it and where, every line quoted (an empty one stays a bare
+// ">") so the marks hold together as one quote in the target. `text` is the
+// message's own mrkdwn, portable already when another workspace takes it.
+// Only a public channel is named: a private channel's name, or who is in a
+// DM or group DM, is not for the forward's readers. The names are escaped,
+// so a "<!channel>" in one stays words.
+std::string quotedForward(
+    const model::Store &st, ConvRef from, const model::Message &m, std::string_view text
+) {
+    const std::string who   = mrkdwn::escapeEntities(screens::authorName(st, m));
+    const std::string name  = st.conversation(from).kind == ConvKind::Channel
+                                  ? mrkdwn::escapeEntities(st.displayName(from))
+                                  : std::string();
+    // A quote line: the text, or "" for a blank one — which must still be a
+    // quote line, or the quote would end there.
+    const auto        quote = [](std::string_view line) {
+        return line.empty() ? std::string(">") : str::concat({"> ", line});
+    };
+    std::string out;
+    const auto  add = [&out, &quote](std::string_view line) {
+        if (!out.empty())
+            out += '\n';
+        out += quote(line);
+    };
+    if (!who.empty()) { // no author to name (nothing to attribute): the text alone
+        const std::string named = str::concat({"*", who, "*"});
+        add(name.empty() ? i18n::arg(tr("%1 wrote:"), named)
+                         : i18n::arg(tr("%1 wrote in #%2:"), named, name));
+    }
+    for (size_t at = 0; at < text.size();) {
+        const size_t nl  = text.find('\n', at);
+        const size_t end = nl == std::string_view::npos ? text.size() : nl;
+        add(text.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
+}
+
+class SlackFileShareDialog final : public Dialog {
+public:
+    SlackFileShareDialog(
+        screens::Context &ctx, const std::string &name, prim::Fn<void(ConvRef, UserRef)> share
+    )
+        : Dialog(tr("Share Slack file")) {
+        content()->add<Label>(name, Font::Body, C::FormText);
+        _picker    = content()->add<ConvSelector>(ctx);
+        auto *send = makeButton(tr("Share"), V::Primary);
+        send->setEnabled(false);
+        _picker->onPick = [send](const Target *t) { send->setEnabled(t != nullptr); };
+        send->onClick   = [this, share = std::move(share)] {
+            if (const Target *target = _picker->target()) {
+                share(target->conv, target->person);
+                accept();
+            }
+        };
+        addButtonRow(send, makeButton(tr("Cancel"), V::Secondary));
+    }
+
+    void focusPicker() { _picker->edit().focus(); }
+    void willClose() override {
+        _picker->closeList();
+        Dialog::willClose();
+    }
+
+private:
+    ConvSelector *_picker;
+};
+
 class ForwardDialog final : public Dialog {
 public:
     ForwardDialog(
-        screens::Context                        &ctx,
-        ConvRef                                  conv,
-        model::Ts                                ts,
-        std::string                              onlyFile,
-        std::function<void(const std::string &)> onError,
-        std::vector<ForwardWorkspace>            workspaces,
-        PrefillTeammate                          prefillTeammate
+        screens::Context                   &ctx,
+        ConvRef                             conv,
+        model::Ts                           ts,
+        std::string                         onlyFile,
+        prim::Fn<void(const std::string &)> onError,
+        std::vector<ForwardWorkspace>       workspaces,
+        PrefillTeammate                     prefillTeammate
     )
         : Dialog(onlyFile.empty() ? tr("Forward this message") : tr("Forward this file")),
           _conv(conv), _ts(ts), _onlyFile(std::move(onlyFile)), _onError(std::move(onError)),
           _workspaces(std::move(workspaces)), _prefillTeammate(std::move(prefillTeammate)) {
         // The message's workspace: the open one. Its own backend reads its
-        // files (not the screens' proxy, which follows the next switch).
-        model::Backend *srcBackend = &ctx.backend;
+        // files, also after a switch.
+        model::Backend *srcBackend = &ctx.backend();
         int             at         = -1;
         for (size_t i = 0; i < _workspaces.size(); ++i)
             if (_workspaces[i].store == &ctx.store()) {
@@ -462,10 +473,11 @@ public:
                 at         = int(i);
             }
         if (at < 0) { // the demo, tests: the open workspace alone
-            _workspaces = {ForwardWorkspace{{}, {}, &ctx.store(), &ctx.backend, {}}};
+            _workspaces = {ForwardWorkspace{{}, {}, &ctx.store(), &ctx.backend(), {}}};
             at          = 0;
         }
-        _src = contextFor(ctx, ctx.store(), *srcBackend);
+        _sourceIsSlack = _workspaces[size_t(at)].key.starts_with("slack:");
+        _src           = contextFor(ctx, ctx.store(), *srcBackend);
         // A picker above the selector when there is a choice of
         // workspace, starting on the message's.
         if (_workspaces.size() > 1) {
@@ -558,7 +570,7 @@ private:
         // "Copy link to file" (the file's page, else its original).
         std::string url;
         if (_onlyFile.empty()) {
-            url = st.permalink(_conv, _ts, m->isReply() ? m->threadTs : 0);
+            url = _src->backend().messageLink(_conv, _ts, m->isReply() ? m->threadTs : 0);
         } else {
             url = screens::fileUrl(_onlyFile);
             for (const model::File &f : m->files())
@@ -574,28 +586,44 @@ private:
         if (!t || !m)
             return;
         const ForwardWorkspace &to   = _workspaces[size_t(_target)];
-        // No attribution header: the text is re-posted as mine — verbatim in
+        // As a quote naming its author and conversation — the text verbatim in
         // its own workspace, else as portable mrkdwn (mentions and channels
-        // become the words they read as here) — after
-        // the comment on its own line.
+        // become the words they read as here) — with the comment above it, so
+        // the target reads a forward as one and not as something I wrote.
         const bool              same = to.store == &_src->store();
         const std::string       comment(str::trim(mrkdwn::convertOutgoing(_composer->mrkdwn())));
-        const std::string       fwd     = !_onlyFile.empty() ? std::string()
-                                          : same ? m->text
-                                                 : portableMrkdwn(_src->store(), m->text);
-        const std::string       full    = comment.empty() ? fwd
-                                          : fwd.empty()   ? comment
-                                                          : str::concat({comment, "\n", fwd});
+        std::string             body;
+        if (_onlyFile.empty()) // a file forward carries the file, not the text
+            body = same ? m->text : portableMrkdwn(_src->store(), m->text);
+        // A message of files only is attributed too (the files follow; one
+        // without a source goes nowhere, so it is no reason for a header).
+        bool hasFiles = false;
+        for (const model::File &f : m->files())
+            hasFiles = hasFiles || !f.source().empty();
+        const bool  quote  = _onlyFile.empty() && (!body.empty() || hasFiles);
+        std::string quoted = quote ? quotedForward(_src->store(), _conv, *m, body) : std::string();
+        // An app's message may say it all in attachments or blocks (an alert
+        // with no text, files or not): its link, which Slack previews for
+        // those who can see the original.
+        if (body.empty() && _onlyFile.empty() && _sourceIsSlack && !m->pending &&
+            (!m->attachments().empty() || (m->extra && !m->extra->blocks.empty()))) {
+            const std::string link =
+                _src->store().permalink(_conv, m->ts, m->isReply() ? m->threadTs : 0);
+            quoted = quoted.empty() ? link : str::concat({quoted, "\n", link});
+        }
+        const std::string full    = comment.empty()  ? quoted
+                                    : quoted.empty() ? comment
+                                                     : str::concat({comment, "\n\n", quoted});
         // Into the pick — a DM may be opened first — once the files are
         // here, unless that workspace went meanwhile; downloaded copies go
         // when the send is over.
-        auto                    deliver = [to,
-                                           conv    = t->conv,
-                                           person  = t->person,
-                                           role    = t->role,
-                                           ws      = to.store->workspaceId,
-                                           prefill = _prefillTeammate,
-                                           onError = _onError](std::string text, ForwardFiles ff) {
+        auto              deliver = [to,
+                                     conv    = t->conv,
+                                     person  = t->person,
+                                     role    = t->role,
+                                     ws      = to.store->workspaceId,
+                                     prefill = _prefillTeammate,
+                                     onError = _onError](std::string text, ForwardFiles ff) {
             auto cleanup = [temps = ff.temps] {
                 for (const std::string &t : temps)
                     screens::removeTempDownload(t);
@@ -672,19 +700,20 @@ private:
         accept();
     }
 
-    ConvRef                                  _conv;
-    model::Ts                                _ts;
-    std::string                              _onlyFile;
-    std::function<void(const std::string &)> _onError;
-    std::vector<ForwardWorkspace>            _workspaces;
-    int                                      _target = -1;
-    std::unique_ptr<screens::Context>        _src, _tctx; // the message's; the pick's (if other)
-    PrefillTeammate                          _prefillTeammate;
-    DraftStash                               _drafts;
-    Dropdown                                *_wsPicker = nullptr;
-    ConvSelector                            *_picker   = nullptr;
-    Composer                                *_composer = nullptr;
-    Button                                  *_fwd      = nullptr;
+    ConvRef                             _conv;
+    model::Ts                           _ts;
+    std::string                         _onlyFile;
+    prim::Fn<void(const std::string &)> _onError;
+    std::vector<ForwardWorkspace>       _workspaces;
+    int                                 _target        = -1;
+    bool                                _sourceIsSlack = false;
+    std::unique_ptr<screens::Context>   _src, _tctx; // the message's; the pick's (if other)
+    PrefillTeammate                     _prefillTeammate;
+    DraftStash                          _drafts;
+    Dropdown                           *_wsPicker = nullptr;
+    ConvSelector                       *_picker   = nullptr;
+    Composer                           *_composer = nullptr;
+    Button                             *_fwd      = nullptr;
 };
 
 // ── Picture dialogs ─────────────────────────────────────────────────────────
@@ -698,7 +727,7 @@ std::vector<std::string> listPictures(const std::string &dir, const std::string 
         for (const file::DirEntry &e : es)
             if (!e.isDir && str::startsWith(e.name, prefix))
                 out.push_back(file::join(dir, e.name));
-    std::sort(out.begin(), out.end());
+    prim::sort(out.begin(), out.end());
     return out;
 }
 
@@ -952,12 +981,12 @@ constexpr const char *kIconHint =
 class WorkspaceIconDialog final : public ImagePickDialog {
 public:
     WorkspaceIconDialog(
-        screens::Context                        &ctx,
-        Avatars                                 &avatars,
-        std::string                              workspaceId,
-        std::string                              defaultIcon,
-        std::string                              current,
-        std::function<void(const std::string &)> done
+        screens::Context                   &ctx,
+        Avatars                            &avatars,
+        std::string                         workspaceId,
+        std::string                         defaultIcon,
+        std::string                         current,
+        prim::Fn<void(const std::string &)> done
     )
         : ImagePickDialog(
               ctx,
@@ -996,10 +1025,10 @@ private:
             _done(now);
     }
 
-    Avatars                                 &_avatars;
-    std::string                              _id, _defaultIcon; // the workspace's
-    IconPreview                             *_preview = nullptr;
-    std::function<void(const std::string &)> _done;
+    Avatars                            &_avatars;
+    std::string                         _id, _defaultIcon; // the workspace's
+    IconPreview                        *_preview = nullptr;
+    prim::Fn<void(const std::string &)> _done;
 };
 
 // ── Tray icon ───────────────────────────────────────────────────────────────
@@ -1057,8 +1086,7 @@ public:
 private:
     // Read, decoded and fitted into the square on a worker; done(null) when
     // it isn't a picture. Only the latest call answers.
-    void
-    decode(const std::string &path, std::function<void(std::shared_ptr<const gfx::Bitmap>)> done) {
+    void decode(const std::string &path, prim::Fn<void(std::shared_ptr<const gfx::Bitmap>)> done) {
         const unsigned gen = ++_loading;
         auto           out = std::make_shared<std::shared_ptr<const gfx::Bitmap>>();
         model::runInBackground(
@@ -1124,15 +1152,28 @@ private:
 
 } // namespace
 
+Popup *showSlackFileShareDialog(
+    screens::Context                &ctx,
+    ui::Window                      &w,
+    const std::string               &name,
+    prim::Fn<void(ConvRef, UserRef)> share
+) {
+    auto  dialog = std::make_unique<SlackFileShareDialog>(ctx, name, std::move(share));
+    auto *opened = dialog.get();
+    w.showPopup(std::move(dialog));
+    opened->focusPicker();
+    return opened;
+}
+
 Popup *showForwardDialog(
-    screens::Context                        &ctx,
-    Window                                  &w,
-    ConvRef                                  conv,
-    model::Ts                                ts,
-    const std::string                       &onlyFile,
-    std::function<void(const std::string &)> onError,
-    std::vector<ForwardWorkspace>            workspaces,
-    PrefillTeammate                          prefillTeammate
+    screens::Context                   &ctx,
+    Window                             &w,
+    ConvRef                             conv,
+    model::Ts                           ts,
+    const std::string                  &onlyFile,
+    prim::Fn<void(const std::string &)> onError,
+    std::vector<ForwardWorkspace>       workspaces,
+    PrefillTeammate                     prefillTeammate
 ) {
     if (!ctx.store().findMessage(conv, ts))
         return nullptr;
@@ -1326,7 +1367,7 @@ Popup *showRenameDialog(screens::Context &ctx, Window &w, ConvRef c) {
     if (c >= ctx.store().conversationCount())
         return nullptr;
     const model::Conversation &cv    = ctx.store().conversation(c);
-    const bool                 agent = ctx.backend.isAgentSession(c);
+    const bool                 agent = ctx.backend().isAgentSession(c);
     auto d = std::make_unique<Dialog>(agent ? tr("Rename session") : tr("Name conversation"));
     styledLabel(d->content(), tr("Name"), pxFont(15, text::Weight::Bold, color(C::FormText)));
     auto *field = d->content()->add<TextField>(
@@ -1351,7 +1392,7 @@ Popup *showRenameDialog(screens::Context &ctx, Window &w, ConvRef c) {
     save->onClick = [raw, field, &ctx, c] {
         std::string name(str::trim(field->text()));
         raw->accept();
-        ctx.backend.setLocalName(c, std::move(name));
+        ctx.backend().setLocalName(c, std::move(name));
     };
     field->onReturn = save->onClick;
     w.showPopup(std::move(d));
@@ -1359,11 +1400,57 @@ Popup *showRenameDialog(screens::Context &ctx, Window &w, ConvRef c) {
     return raw;
 }
 
+Popup *showHostFolderDialog(
+    Window                             &w,
+    const std::string                  &title,
+    const std::string                  &host,
+    const std::string                  &initial,
+    prim::Fn<void(const std::string &)> done
+) {
+    auto d = std::make_unique<Dialog>(title);
+    styledLabel(
+        d->content(),
+        i18n::arg(tr("Folder on %1"), host),
+        pxFont(15, text::Weight::Bold, color(C::FormText))
+    );
+    auto *field = d->content()->add<TextField>(tr("/home/you/project"), TextField::Size::Normal);
+    field->setText(initial);
+    field->edit().selectAll();
+    auto *choose = Dialog::makeButton(tr("Choose"), V::Primary);
+    d->addButtonRow(choose, Dialog::makeButton(tr("Cancel"), V::Secondary));
+    Dialog *raw     = d.get();
+    // Read the field before accept() closes the dialog.
+    choose->onClick = [raw, field, done = std::move(done)] {
+        std::string path(str::trim(field->text()));
+        if (path.empty())
+            return;
+        raw->accept();
+        done(path);
+    };
+    field->onReturn = choose->onClick;
+    w.showPopup(std::move(d));
+    field->edit().focus();
+    return raw;
+}
+
+void pickAgentFolder(
+    screens::Context &ctx, Window &w, plat::FileDialogDesc d, screens::PathsDone done
+) {
+    // Sessions on another machine work in its folders, which this one's
+    // folder dialog can't show: the path is typed.
+    if (const std::string host = ctx.backend().agentHost(); !host.empty()) {
+        showHostFolderDialog(
+            w, d.title, host, d.initialDir, [done = std::move(done)](const std::string &dir) {
+                done({dir});
+            }
+        );
+        return;
+    }
+    screens::fileDialog(ctx, std::move(d), std::move(done));
+}
+
 Popup *showWorkspaceIconDialog(
-    screens::Context                        &ctx,
-    Window                                  &w,
-    Avatars                                 &avatars,
-    std::function<void(const std::string &)> done
+    screens::Context &ctx, Window &w, Avatars &avatars, prim::Fn<void(const std::string &)> done
 ) {
     return showWorkspaceIconDialog(
         ctx, w, avatars, ctx.store().workspaceId, ctx.store().workspaceIcon, std::move(done)
@@ -1371,12 +1458,12 @@ Popup *showWorkspaceIconDialog(
 }
 
 Popup *showWorkspaceIconDialog(
-    screens::Context                        &ctx,
-    Window                                  &w,
-    Avatars                                 &avatars,
-    const std::string                       &workspaceId,
-    const std::string                       &defaultIcon,
-    std::function<void(const std::string &)> done
+    screens::Context                   &ctx,
+    Window                             &w,
+    Avatars                            &avatars,
+    const std::string                  &workspaceId,
+    const std::string                  &defaultIcon,
+    prim::Fn<void(const std::string &)> done
 ) {
     const std::string cur = workspaceIcon(ctx.app.platform(), workspaceId, defaultIcon);
     auto              d   = std::make_unique<WorkspaceIconDialog>(
@@ -1453,9 +1540,9 @@ Popup *showSectionDialog(screens::Context &ctx, Window &w, const std::string &id
         std::string e = *emoji;
         raw->accept();
         if (id.empty())
-            ctx.backend.createSection(std::move(name), std::move(e), first);
+            ctx.backend().createSection(std::move(name), std::move(e), first);
         else
-            ctx.backend.updateSection(id, std::move(name), std::move(e));
+            ctx.backend().updateSection(id, std::move(name), std::move(e));
     };
     field->onSubmit = [save] { return save->onClick(), true; };
     w.showPopup(std::move(d));
@@ -1478,7 +1565,7 @@ Popup *showDeleteSectionDialog(screens::Context &ctx, Window &w, const std::stri
         themed(C::FormText)
     );
     Dialog *raw   = d.get();
-    d->onAccepted = [&ctx, id] { ctx.backend.deleteSection(id); };
+    d->onAccepted = [&ctx, id] { ctx.backend().deleteSection(id); };
     w.showPopup(std::move(d));
     return raw;
 }

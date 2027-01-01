@@ -9,7 +9,7 @@
 #include "app/model/store.h"
 #include "base/time.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,7 +18,7 @@ namespace model {
 
 class Backend {
 public:
-    using Done = std::function<void(bool ok, const std::string &error)>;
+    using Done = prim::Fn<void(bool ok, const std::string &error)>;
 
     explicit Backend(Store &store) : _store(store) {}
     virtual ~Backend()                  = default;
@@ -65,7 +65,11 @@ public:
     // openDm), removes an agent session from the list. member = false.
     virtual void leave(ConvRef conv);
     // The DM with `user` (opened or created); done gets kNoConv on failure.
-    virtual void openDm(UserRef user, std::function<void(ConvRef)> done);
+    virtual void openDm(UserRef user, prim::Fn<void(ConvRef)> done);
+    // A group DM (Slack's mpdm) with `users`, me implied: an existing group of
+    // exactly those people is reopened, never remade. One user is a DM (that
+    // is what openDm does). done gets kNoConv on failure.
+    virtual void openDmGroup(const std::vector<UserRef> &users, prim::Fn<void(ConvRef)> done);
     virtual void setPinned(ConvRef conv, Ts ts, bool pinned);
     virtual void setSaved(ConvRef conv, Ts ts, bool saved);
     // Deletes a file from a message (own or as an admin).
@@ -94,7 +98,7 @@ public:
     // "Find a channel" / "Create a channel": joins a listed channel, or
     // creates one (name already lower-cased and dashed). done(conv, "") once
     // it is a member conversation in the Store, done(kNoConv, why) else.
-    using ConvDone = std::function<void(ConvRef, const std::string &error)>;
+    using ConvDone = prim::Fn<void(ConvRef, const std::string &error)>;
     virtual void joinChannel(ConvRef conv, ConvDone done) {
         (void)conv;
         if (done)
@@ -114,6 +118,12 @@ public:
     virtual bool isAgentSession(ConvRef) const { return false; }
     virtual bool canStopSession(ConvRef) const { return false; }
     virtual void stopSession(ConvRef) {}
+    // A background job of a session (Store::jobs) msga can stop: a command
+    // it runs, whose process msga can find here. Stopping ends the command
+    // (the session is told, as when it stops one itself); the job then shows
+    // as stopped.
+    virtual bool canStopJob(ConvRef, const std::string &jobId) const { return (void)jobId, false; }
+    virtual void stopJob(ConvRef, const std::string &jobId) { (void)jobId; }
 
     // ── Agent sessions, the rest (Claude Code; defaults: nothing of it) ────
     // The team a session can be started with: the
@@ -137,6 +147,9 @@ public:
     }
     virtual void        removeAgentRole(const std::string &id) { (void)id; }
     virtual void        restoreAgentRole(const std::string &id) { (void)id; }
+    // The machine agent sessions run on when it isn't this one ("" = this
+    // one): their folders are that machine's, typed rather than picked here.
+    virtual std::string agentHost() const { return {}; }
     // Why no session can be started in `dir` ("" = it can).
     virtual std::string agentSessionBlocker(const std::string &dir) const {
         (void)dir;
@@ -145,10 +158,10 @@ public:
     // A new session in `dir` (it starts with its first message): done(conv,
     // "") or done(kNoConv, why).
     virtual void startAgentSession(
-        const std::string                                &dir,
-        bool                                              skipPermissionChecks,
-        const std::string                                &role,
-        std::function<void(ConvRef, const std::string &)> done
+        const std::string                           &dir,
+        bool                                         skipPermissionChecks,
+        const std::string                           &role,
+        prim::Fn<void(ConvRef, const std::string &)> done
     ) {
         (void)dir, (void)skipPermissionChecks, (void)role;
         if (done)
@@ -164,7 +177,7 @@ public:
         int64_t     lastActiveMs = 0;
         ConvRef     listed       = kNoConv; // where it is in the list already
     };
-    virtual void findAgentSessions(std::function<void(std::vector<FoundSession>)> done) {
+    virtual void findAgentSessions(prim::Fn<void(std::vector<FoundSession>)> done) {
         if (done)
             done({});
     }
@@ -197,9 +210,22 @@ public:
         ConvRef                                          open = kNoConv;
         std::string                                      error;
     };
-    virtual LocalResult
-    runLocalCommand(ConvRef, Ts thread, const std::string &name, const std::string &args) {
+    // Called exactly once, always, even though most commands have nothing
+    // to answer with: done(form, "") when it opens a form to fill in (show
+    // it; then submitForm or closeForm) — a workspace or app command, not
+    // only msga's own, can answer this way; done({}, "") otherwise, once
+    // it's run (or failed — LocalResult::error is still how that's shown).
+    using FormDone = prim::Fn<void(Form form, std::string error)>;
+    virtual LocalResult runLocalCommand(
+        ConvRef,
+        Ts                 thread,
+        const std::string &name,
+        const std::string &args,
+        FormDone           done = nullptr
+    ) {
         (void)thread, (void)name, (void)args;
+        if (done)
+            done({}, {});
         return {};
     }
     // The prompts ↑ steps through (newest first): the conversation's, or a
@@ -254,8 +280,8 @@ public:
         std::string       answer, answerId, error;
         std::vector<File> files;
     };
-    using AgentTurnFn     = std::function<void(const AgentTurn &)>;
-    using AgentBranchDone = std::function<void(AgentBranch branch, const std::string &error)>;
+    using AgentTurnFn     = prim::Fn<void(const AgentTurn &)>;
+    using AgentBranchDone = prim::Fn<void(AgentBranch branch, const std::string &error)>;
     // A new branch of `session` whose first turn is `prompt`, with `files`
     // (local paths) attached and `deniedTools` turned off in it for good
     // (on top of what the backend always turns off). `started` once the
@@ -300,7 +326,7 @@ public:
     // that can't be told (the record or the session is gone). A tail read,
     // off the UI thread.
     virtual void agentSessionMovedOn(
-        const std::string &session, const std::string &forkPoint, std::function<void(bool)> done
+        const std::string &session, const std::string &forkPoint, prim::Fn<void(bool)> done
     ) {
         (void)session, (void)forkPoint;
         if (done)
@@ -367,12 +393,24 @@ public:
         bool zenMode          = false; // the footer's zen toggle (hides tool cards)
         bool slashCommands    = false; // the composer's "/" list (commands())
         bool canvases         = false; // the header's canvas tab (the canvas calls)
+        bool bookmarks        = false; // the header's Bookmarks tab (loadBookmarks)
+        bool sharedFiles      = false; // the header's Files tab (loadConversationFiles)
         bool fileUpload       = false; // Forward re-uploads a message's files (else: links)
         bool removePreview    = false; // deleteAttachment: a link preview's "Remove preview"
         bool sidebarTheme     = false; // loadSidebarTheme: Settings' "Use my Slack theme"
         bool customSections   = false; // the sidebar's own sections (createSection…)
+        bool vips             = false; // the sidebar's "VIP unreads" section
+        bool groupDms         = false; // People's "New group DM" (openDmGroup)
+        bool workflows        = false; // featured/bookmarked workflows start (startWorkflow)
     };
     virtual Capabilities capabilities() const { return {}; }
+
+    // The service it talks to. The UI shows that service's mark (its logo)
+    // where it stands for the service (the emoji picker's custom emoji):
+    // screens/common/service_mark.h maps it to the icon, so a new service
+    // adds itself here and its logo there.
+    enum class Service : uint8_t { Other, Slack, Mattermost };
+    virtual Service service() const { return Service::Other; }
 
     // How I look to others: phantom away = away only
     // because no official client holds a connection.
@@ -381,7 +419,7 @@ public:
         bool phantomAway() const { return loaded && !active && !online && !manualAway; }
     };
     virtual SelfPresence selfPresence() const { return {}; }
-    // Someone's presence asked for now (the DM just
+    // Someone's presence asked for now (a DM or their profile card just
     // opened), not on the poll's next round; the Store follows.
     virtual void         requestPresence(UserRef u) { (void)u; }
     // away = true forces "away" (the footer's toggle); false = automatic.
@@ -428,7 +466,7 @@ public:
     struct MyProfile {
         std::string displayName, realName, email, phone, avatar;
     };
-    virtual void loadMyProfile(std::function<void(MyProfile)> done) {
+    virtual void loadMyProfile(prim::Fn<void(MyProfile)> done) {
         const User &me = _store.user(_store.me);
         MyProfile   p{me.displayName, std::string(me.label()), me.email, {}, me.avatar};
         if (done)
@@ -444,9 +482,32 @@ public:
         if (done)
             done(false, "not supported");
     }
+
+    // ── Custom emoji ────────────────────────────────────────────────────────
+    // Whether the emoji picker offers "Add emoji": not at all (`shown`
+    // false), or greyed out with `blocked` saying why (a tooltip).
+    struct EmojiUpload {
+        bool        shown = false;
+        std::string blocked; // "": it can be used
+    };
+    virtual EmojiUpload emojiUpload() const { return {}; }
+    // Adds the picture at `path` as the workspace's custom emoji `name`; once
+    // done, the Store's custom emoji have it. An error is the service's own
+    // ("error_name_taken"…) or "file_unreadable".
+    virtual void        addEmoji(std::string name, std::string path, Done done) {
+        (void)name, (void)path;
+        if (done)
+            done(false, "not supported");
+    }
     // A thread reply that also appears in the channel ("Also send to channel").
     virtual void sendBroadcast(ConvRef conv, std::string text, Ts threadTs, Done done) {
         send(conv, std::move(text), threadTs, std::move(done));
+    }
+    // The same with files attached.
+    virtual void sendFilesBroadcast(
+        ConvRef conv, std::string text, Ts threadTs, std::vector<std::string> files, Done done
+    ) {
+        sendWithFiles(conv, std::move(text), threadTs, std::move(files), std::move(done));
     }
     // Posts at `postAt` (epoch secs) instead of now; a thread reply when
     // `threadTs` is set.
@@ -489,7 +550,7 @@ public:
     }
     // Everyone in a channel or group DM (the header's member list); `error`
     // is the service's reason when the list couldn't be loaded.
-    using MembersDone = std::function<void(std::vector<UserRef> members, std::string error)>;
+    using MembersDone = prim::Fn<void(std::vector<UserRef> members, std::string error)>;
     virtual void loadMembers(ConvRef conv, MembersDone done) {
         (void)conv;
         if (done)
@@ -503,7 +564,7 @@ public:
         int         width = 0, height = 0;
     };
     virtual bool gifSearchAvailable() const { return false; }
-    virtual void searchGifs(std::string query, std::function<void(std::vector<Gif>)> done) {
+    virtual void searchGifs(std::string query, prim::Fn<void(std::vector<Gif>)> done) {
         (void)query;
         if (done)
             done({});
@@ -540,7 +601,7 @@ public:
     };
     // Looks the conversation's canvas up (conversations.info); done(fileId),
     // "" = none.
-    virtual void loadChannelCanvas(ConvRef conv, std::function<void(std::string fileId)> done) {
+    virtual void loadChannelCanvas(ConvRef conv, prim::Fn<void(std::string fileId)> done) {
         if (done)
             done(
                 conv < _store.conversationCount() ? _store.conversation(conv).canvasId
@@ -549,14 +610,14 @@ public:
     }
     // The canvas's title (the tab) and permalink ("Copy link").
     using CanvasMetaDone =
-        std::function<void(std::string title, std::string permalink, CanvasState state)>;
+        prim::Fn<void(std::string title, std::string permalink, CanvasState state)>;
     virtual void loadCanvasMeta(const std::string &fileId, CanvasMetaDone done) {
         (void)fileId;
         if (done)
             done({}, {}, CanvasState::Ok);
     }
     // The canvas as HTML; error "" on success.
-    using CanvasHtmlDone = std::function<void(std::string html, std::string error)>;
+    using CanvasHtmlDone = prim::Fn<void(std::string html, std::string error)>;
     virtual void loadCanvasContent(const std::string &fileId, CanvasHtmlDone done) {
         (void)fileId;
         if (done)
@@ -564,7 +625,7 @@ public:
     }
     // Creates the conversation's canvas with `markdown` in it; done(fileId,
     // "") or done("", error) ("…already_exists": it had one we didn't know).
-    using CanvasCreated = std::function<void(std::string fileId, std::string error)>;
+    using CanvasCreated = prim::Fn<void(std::string fileId, std::string error)>;
     virtual void createChannelCanvas(ConvRef conv, std::string markdown, CanvasCreated done) {
         (void)conv, (void)markdown;
         if (done)
@@ -584,17 +645,120 @@ public:
             done(false, "not_supported");
     }
 
+    // ── Bookmarks and files ────────────────────────────────────────────────
+    // The conversation's bookmarks, in its order: links, and bookmarked
+    // workflows (Bookmark::workflow set; the Workflows tab's), no pins.
+    // ok = false: the list couldn't be read (the tab keeps what it showed).
+    using BookmarksDone = prim::Fn<void(bool ok, std::vector<Bookmark> bookmarks)>;
+    virtual void loadBookmarks(ConvRef conv, BookmarksDone done) {
+        (void)conv;
+        if (done)
+            done(true, {});
+    }
+
+    // ── Workflows and their forms (Capabilities::workflows) ───────────────
+    // A conversation's featured workflows are Conversation::featuredWorkflows
+    // (refreshed by loadChannelCanvas's look as it opens); its bookmarked ones
+    // come with loadBookmarks.
+    //
+    // A workflow's title and description, as it is now (a bookmark keeps
+    // the title it had when bookmarked). done never runs after the backend
+    // is gone; an empty title: unknown.
+    virtual void lookUpWorkflow(const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        if (done)
+            done({trigger, {}, {}});
+    }
+    // Starts a workflow from `conv`. done(form, "") when it opens a form to
+    // fill in (show it; then submitForm or closeForm); done({}, "") when it
+    // runs without one; done({}, error) when it didn't start (error says
+    // why, for the banner).
+    virtual void startWorkflow(ConvRef conv, const std::string &trigger, FormDone done) {
+        (void)conv, (void)trigger;
+        if (done)
+            done({}, "not_supported");
+    }
+    // What a submit came to: the form's next step (next.id set: show it in
+    // place of this one), the fields the service refused (one message per
+    // field, "" = fine; the form stays), a failure (error), or none of these:
+    // done, the form goes.
+    struct FormResult {
+        Form                     next;
+        std::vector<std::string> fieldErrors;
+        std::string              error;
+    };
+    // The answers, one per form field (FormField order). Sent once, never
+    // retried: a repeat would run the workflow's next step twice. The
+    // required fields are the caller's to check: the service takes an empty
+    // one (and posts it).
+    virtual void
+    submitForm(const Form &form, std::vector<FormAnswer> answers, prim::Fn<void(FormResult)> done) {
+        (void)form, (void)answers;
+        if (done)
+            done({{}, {}, "not_supported"});
+    }
+    // The form is dismissed (Close, ×, Escape): the workflow stops waiting.
+    virtual void closeForm(const Form &form) { (void)form; }
+    // One page of the files shared in the conversation, newest first (page
+    // 1 first). nextPage 0 = the last page; error "" on success.
+    struct FilesPage {
+        std::vector<SharedFile> files;
+        int                     nextPage = 0;
+        std::string             error;
+    };
+    // Default, for backends whose Store holds everything: the files of the
+    // Store's messages and replies, newest first, in one page.
+    virtual void loadConversationFiles(ConvRef conv, int page, prim::Fn<void(FilesPage)> done);
+
+    using FileDone = prim::Fn<void(File, const std::string &)>;
+    virtual void loadFile(const std::string &id, FileDone done) {
+        (void)id;
+        if (done)
+            done({}, "not_supported");
+    }
+
+    // The message in conv that first shared the file (thread: its root when it
+    // is a reply); ts 0: none found.
+    virtual void findFileMessage(
+        ConvRef /*conv*/, const std::string & /*id*/, prim::Fn<void(Ts ts, Ts thread)> done
+    ) {
+        done(0, 0);
+    }
+
     // One message by ts — top-level, a thread root or a reply — as a copy, for
     // what the loaded history may not hold (the Saved messages page's
     // previews). ok = false: gone, or not readable.
     // Default, for backends whose Store holds everything: the Store's copy,
     // answered at once.
-    using MessageDone = std::function<void(bool ok, Message m)>;
+    using MessageDone = prim::Fn<void(bool ok, Message m)>;
     virtual void loadMessage(ConvRef conv, Ts ts, MessageDone done) {
         const Message *m = _store.findMessage(conv, ts);
         if (done)
             done(m != nullptr, m ? m->clone() : Message());
     }
+
+    // ── Links ───────────────────────────────────────────────────────────────
+    // A message's link as this service's own apps open it (Copy link,
+    // sharing). Default: the Store's, Slack's shape.
+    virtual std::string messageLink(ConvRef conv, Ts ts, Ts thread) const {
+        return _store.permalink(conv, ts, thread);
+    }
+#ifdef MSGA_MULTIBACKEND
+    // Where a link into this workspace leads: a channel (ts 0), or a message
+    // and its thread's root (0: not a reply). False, `done` never called,
+    // when the URL isn't one of this workspace's; else `done` once, with an
+    // error when it can't be found. Default: none are (Slack's links go
+    // through the shell's own parser; only Mattermost resolves its own).
+    struct LinkTarget {
+        ConvRef conv = kNoConv;
+        Ts      ts = 0, thread = 0;
+    };
+    using LinkDone = prim::Fn<void(LinkTarget, const std::string &error)>;
+    virtual bool resolveLink(const std::string &url, LinkDone done) {
+        (void)url;
+        (void)done;
+        return false;
+    }
+#endif
 
     // ── Agent thread links ──────────────────────────────────────────────────
     // A thread of this workspace answered by an agent session of another
@@ -608,7 +772,7 @@ public:
     // and the caller's list of posted ts is the record.
     static constexpr const char *kAgentReplyEvent = "msga_agent_reply";
     // done(ts, "") with the posted message's ts, or done(0, why).
-    using PostDone = std::function<void(Ts ts, const std::string &error)>;
+    using PostDone                                = prim::Fn<void(Ts ts, const std::string &error)>;
     // Posts a reply in thread `root` as the user: mrkdwn `text` (what a
     // notification shows, and the whole message where `blocks` is "") with
     // Block Kit `blocks` (a JSON array), marked. Like a send: a pending copy
@@ -652,8 +816,7 @@ public:
         bool    agentReply = false; // carries kAgentReplyEvent
     };
     // error "" on success.
-    using RepliesDone =
-        std::function<void(std::vector<ThreadReply> replies, const std::string &error)>;
+    using RepliesDone = prim::Fn<void(std::vector<ThreadReply> replies, const std::string &error)>;
     // Every message of thread `root` newer than `after`, oldest first (after
     // 0: the whole thread, root first), every page.
     virtual void loadThreadReplies(ConvRef conv, Ts root, Ts after, RepliesDone done) {
@@ -677,14 +840,14 @@ public:
     // error "", or no messages and the service's reason the thread can't be
     // read any more ("thread_not_found", "channel_not_found"…), once per
     // streak of it — the watch goes on until unwatched. Set on the
-    // workspace's own backend (a BackendProxy's is never called), once.
-    std::function<
+    // workspace's own backend, once.
+    prim::Fn<
         void(ConvRef conv, Ts root, std::vector<ThreadReply> replies, const std::string &error)>
                 onThreadReplies;
     // The thread `ts` is in: its root (a top-level message is its own);
     // done(0) when the message can't be found. Answers at once when the
     // Store holds the message, else asks loadMessage.
-    void        resolveThreadRoot(ConvRef conv, Ts ts, std::function<void(Ts root)> done);
+    void        resolveThreadRoot(ConvRef conv, Ts ts, prim::Fn<void(Ts root)> done);
     // The user's own name as this workspace shows names (Settings → Names,
     // which follows the service's own preference by default): the "AI reply
     // on behalf of <name>" label.
@@ -696,8 +859,12 @@ public:
         Ts          thread = 0; // non-zero: a reply in that thread
         std::string text;       // the message's mrkdwn (it may not be loaded)
     };
-    // Messages containing `query` (case-insensitive), newest first.
-    virtual void search(std::string query, std::function<void(std::vector<SearchHit>)> done);
+    // Messages containing `query` (case-insensitive), newest first. With
+    // `onlyIn` set, only that conversation's messages: backends narrow the
+    // query server-side where they can and filter the hits to it either way.
+    virtual void search(
+        std::string query, prim::Fn<void(std::vector<SearchHit>)> done, ConvRef onlyIn = kNoConv
+    );
 
     // The sidebar's "Threads" page (Capabilities::threadsView):
     // the threads I follow, newest activity first. Copies,
@@ -716,7 +883,7 @@ public:
         std::string                 error;      // ok = false: Slack's error code, if any
     };
     // One page ("" = the first). ok = false: unavailable, or it failed.
-    using ThreadsViewDone = std::function<void(bool ok, ThreadsView page)>;
+    using ThreadsViewDone = prim::Fn<void(bool ok, ThreadsView page)>;
     virtual void loadThreadsView(std::string cursor, ThreadsViewDone done) {
         (void)cursor;
         if (done)
@@ -724,6 +891,27 @@ public:
     }
     // My read cursor in a followed thread moves to ts (best effort).
     virtual void markThreadRead(ConvRef conv, Ts root, Ts ts) { (void)conv, (void)root, (void)ts; }
+    // The Threads page's "Mark all as read": every followed thread with
+    // unread replies is read up to its newest one, and the Threads entry
+    // (with the rail dot and app badge it lights) goes dark at once. done
+    // (ok = false: the service refused; its next count brings the unread
+    // state back).
+    virtual void markAllThreadsRead(prim::Fn<void(bool ok)> done) {
+        if (done)
+            done(true);
+    }
+    // "Mark unread" on a reply: the thread's read cursor moves back to just
+    // before ts, so the thread is unread again from that reply (the Threads
+    // entry, the Threads page); the channel's own cursor stays. Only where
+    // canMarkThreadUnread says so (a followed thread, where the service
+    // keeps a cursor for it).
+    virtual bool canMarkThreadUnread(ConvRef conv, Ts root) const {
+        (void)conv, (void)root;
+        return false;
+    }
+    virtual void markThreadUnread(ConvRef conv, Ts root, Ts ts) {
+        (void)conv, (void)root, (void)ts;
+    }
 
     // The sidebar's "Activity" page (Capabilities::activityView): what
     // notified me, newest first — mentions, thread replies, reactions to my
@@ -751,7 +939,7 @@ public:
         std::string               error;      // ok = false: the service's error code, if any
     };
     // One page ("" = the first); unreadOnly: the unread items alone.
-    using ActivityDone = std::function<void(bool ok, ActivityFeed page)>;
+    using ActivityDone = prim::Fn<void(bool ok, ActivityFeed page)>;
     virtual void
     loadActivity(ActivityFilter filter, bool unreadOnly, std::string cursor, ActivityDone done) {
         (void)filter, (void)unreadOnly, (void)cursor;
@@ -767,6 +955,20 @@ public:
         (void)conv, (void)root;
         return false;
     }
+    // Following a thread by hand, kept in the service so its other clients
+    // agree: "Get notified about new replies" on any thread (even one I
+    // never replied in), "Turn off notifications for replies" on one I
+    // follow (even one I started). canFollowThread: where the service keeps
+    // that (root: the thread's root, which may have no replies yet).
+    virtual bool canFollowThread(ConvRef conv, Ts root) const {
+        (void)conv, (void)root;
+        return false;
+    }
+    // At once here (threadFollowed answers the new state), then in the
+    // service; a refusal puts it back.
+    virtual void setThreadFollowed(ConvRef conv, Ts root, bool follow) {
+        (void)conv, (void)root, (void)follow;
+    }
     // A user known only by id (a placeholder): looked up;
     // the Store fills the record in when it answers.
     virtual void resolveUser(UserRef u) { (void)u; }
@@ -781,7 +983,7 @@ public:
     struct SidebarTheme {
         std::string iaTheme, legacyValues;
     };
-    virtual void loadSidebarTheme(std::function<void(SidebarTheme, std::string error)> done) {
+    virtual void loadSidebarTheme(prim::Fn<void(SidebarTheme, std::string error)> done) {
         if (done)
             done({}, "not_supported");
     }
@@ -795,17 +997,20 @@ public:
     // Something the user should hear about that no call is waiting for (a
     // queued message Claude Code never took): the shell's error banner.
     // Set by whoever puts the backend on screen.
-    std::function<void(const std::string &message)> onError;
+    prim::Fn<void(const std::string &message)> onError;
     // A message send() took that never went out after all (Claude Code's
     // session didn't take it): its text and files as given, for the composer
     // of (conv, thread) to have back. Set like onError.
-    std::function<void(
+    prim::Fn<void(
         ConvRef conv, Ts thread, const std::string &text, const std::vector<std::string> &files
     )>
-                                             onUnsent;
+                                        onUnsent;
     // A message reminder went off: its saved item
     // (Store::findSaved) carries the preview. Set like onError.
-    std::function<void(ConvRef conv, Ts ts)> onReminderDue;
+    prim::Fn<void(ConvRef conv, Ts ts)> onReminderDue;
+    // commands() answers differently now (a list asked for arrived): an open
+    // "/" list follows. Set like onError.
+    prim::Fn<void()>                    onCommandsChanged;
 
 protected:
     // The local sections changed (the defaults above): saved by a backend

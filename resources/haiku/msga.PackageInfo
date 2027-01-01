@@ -1,5 +1,5 @@
 name			msga
-version			43~airos1-20
+version			56~airos1-1
 architecture	x86_64
 summary			"Native Slack client (make-slack-great-again)"
 description		"MSGA is a fast, lightweight Slack client written in C++ with its own \
@@ -30,8 +30,8 @@ flags {
 	approve_license
 }
 provides {
-	msga = 43
-	app:MSGA = 43
+	msga = 56
+	app:MSGA = 56
 }
 requires {
 	haiku >= r1~beta6

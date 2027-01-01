@@ -6,8 +6,9 @@ add_library(msga_app_core STATIC
     model/store_slot.cpp
     model/image_size.cpp
     model/backend.cpp
-    model/backend_proxy.cpp
     model/jobs.cpp
+    model/download.cpp
+    model/upload_jobs.cpp
     model/timers.cpp
     cache/workspace_cache.cpp
     auth/workspaces.cpp
@@ -16,6 +17,8 @@ add_library(msga_app_core STATIC
     mrkdwn/markdown.cpp
     mrkdwn/link_labels.cpp
     mrkdwn/emoji.cpp
+    mrkdwn/list_mark.cpp
+    mrkdwn/smileys.cpp
     i18n/languages.cpp
     i18n/languages_generated.cpp
     crash/crash_handler.cpp
@@ -45,7 +48,7 @@ endif()
 # screens/shell/main.cpp). DEV-ONLY: Debug builds (scripts/build.sh --debug,
 # the test trees), never the release (MinSizeRel). Linux-only: it relies on
 # POSIX per-process timers aimed at a thread via Linux's SIGEV_THREAD_ID.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT MSGA_PORT)
     set_property(SOURCE crash/crash_handler.cpp APPEND PROPERTY COMPILE_DEFINITIONS MSGA_HANG_WATCHDOG)
     # timer_create lives in librt on glibc < 2.34; in libc on newer glibc and
     # on musl. Link librt only where it still exists as a separate library.
@@ -56,7 +59,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 # Both "app/model/…" and "model/…" resolve (screens use the short form).
 target_include_directories(msga_app_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(msga_app_core PUBLIC msga_base plat msga_flags PRIVATE msga_stb)
+target_link_libraries(msga_app_core PUBLIC msga_base plat msga_flags PRIVATE msga_net msga_stb)
 
 # msga_app_slack — the Slack service: sign-in (session cookie via a driven
 # browser or a paste, OAuth app keys), the Web API, the workspace backend.
@@ -72,6 +75,7 @@ add_library(msga_app_slack STATIC
     slack/slack_actions.cpp
     slack/slack_activity.cpp
     slack/slack_realtime.cpp
+    slack/slack_workflows.cpp
     slack/slack_json.cpp
     slack/socket_mode.cpp
     slack/rtm_presence.cpp
@@ -88,6 +92,11 @@ endif()
 # msga_app_claude — the Claude Code workspace (claude/CMakeLists.txt).
 add_subdirectory(claude)
 
+# msga_app_mattermost — the Mattermost workspace (Multibackend builds only).
+if(MSGA_MULTIBACKEND)
+    add_subdirectory(mattermost)
+endif()
+
 # msga_app_llm — AI providers and what is asked of them (llm/CMakeLists.txt).
 add_subdirectory(llm)
 
@@ -96,8 +105,11 @@ add_subdirectory(spell)
 
 # "Import from local Slack": the real importer on Linux (our own SQLite reader
 # + AES-CBC/PBKDF2 over net/base, Secret Service over libdbus), the stub
-# elsewhere. libdbus is already found by plat; reuse it for the v11 key.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# elsewhere (Slack's desktop app has no BSD build, and a port has none
+# either, so nothing to import there). libdbus is already found by plat;
+# reuse it for the v11 key. Not in the Flatpak: it gets no keyring access
+# (org.freedesktop.secrets) just for this, so the button is hidden there.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSGA_PORT AND NOT MSGA_FLATPAK)
     target_sources(msga_app_slack PRIVATE
         slack/local_import_linux.cpp
         slack/sqlite_reader.cpp)
@@ -117,14 +129,15 @@ endif()
 set_source_files_properties(slack/credentials.cpp PROPERTIES COMPILE_DEFINITIONS
     "MSGA_CLIENT_ID=\"${MSGA_CLIENT_ID}\";MSGA_CLIENT_SECRET=\"${MSGA_CLIENT_SECRET}\";MSGA_XAPP=\"${MSGA_XAPP}\"")
 
-# Translations: i18n/<code>.po -> i18n/languages_generated.cpp (checked in, so
-# normal builds need no Python). After changing UI strings or a .po:
+# Translations: i18n/<code>.po -> the downloadable tables i18n/<code>.bin and
+# the known-language list i18n/languages_generated.cpp (checked in, so normal
+# builds need no Python). After changing UI strings or a .po:
 #   cmake --build <dir> --target translations      (== tools/i18n.py update)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
     add_custom_target(translations
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/../tools/i18n.py update
-        COMMENT "Updating the .po files and the compiled-in translation tables"
+        COMMENT "Updating the .po files and the translation tables"
         VERBATIM)
 endif()
 
@@ -155,13 +168,6 @@ foreach(group common messages settings shell)
     endif()
 endforeach()
 # ────────────────────────────────────────────────────────────────────────────
-
-# The upgrade from earlier versions' data (legacy/legacy.h): delete this block and the
-# directory to drop it.
-option(MSGA_LEGACY_IMPORT "Import the settings and caches of earlier versions" ON)
-if(MSGA_LEGACY_IMPORT)
-    add_subdirectory(legacy)
-endif()
 
 # A size probe: an executable that pulls in every public entry point of
 # msga_base + msga_app_core, so the linker map shows what the libraries cost

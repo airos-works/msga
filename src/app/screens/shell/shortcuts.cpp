@@ -2,6 +2,7 @@
 
 #include "base/i18n.h"
 #include "base/str.h"
+#include "prim/fn.h"
 
 #ifdef __HAIKU__
 #include <InterfaceDefs.h>
@@ -21,6 +22,80 @@ constexpr Keys kNone{};
 const Def kDefs[] = {
     {Id::OpenSettings, Scope::Window, true, N_("Open settings"), {{K::Comma, Ctrl}, kNone}},
     {Id::QuickSwitch, Scope::Window, true, N_("Jump to a conversation"), {{K::K, Ctrl}, kNone}},
+    // The sidebar's rows, as Slack: Alt+Up/Down, Alt+Shift+Up/Down for the
+    // unread ones (Shell::moveInSidebar, ahead of the composer).
+    {Id::PrevConversation,
+     Scope::Documented,
+     true,
+     N_("Previous channel or DM"),
+     {{K::Up, Alt}, kNone}},
+    {Id::NextConversation,
+     Scope::Documented,
+     true,
+     N_("Next channel or DM"),
+     {{K::Down, Alt}, kNone}},
+    {Id::PrevUnread,
+     Scope::Documented,
+     true,
+     N_("Previous unread channel or DM"),
+     {{K::Up, Alt | Shift}, kNone}},
+    {Id::NextUnread,
+     Scope::Documented,
+     true,
+     N_("Next unread channel or DM"),
+     {{K::Down, Alt | Shift}, kNone}},
+    {Id::OpenThreads, Scope::Window, true, N_("Threads"), {{K::T, Ctrl | Shift}, kNone}},
+    // Slack's Cmd+. (Ctrl+. elsewhere): the right-hand panel closes wherever
+    // the focus is, unlike Escape, which only closes it from inside.
+    {Id::CloseRightPanel, Scope::Window, true, N_("Close right panel"), {{K::Period, Ctrl}, kNone}},
+    {Id::SaveMessage, Scope::Window, true, N_("Save for later"), {{K::A, Ctrl | Shift}, kNone}},
+    {Id::AskAgent, Scope::Window, true, N_("Ask agent"), {{K::B, Ctrl | Shift}, kNone}},
+    // Cmd/Ctrl+1..9: switch to the Nth workspace on the rail, like Slack.
+    {Id::SwitchWorkspace1,
+     Scope::Window,
+     false,
+     N_("Switch to 1st workspace"),
+     {{K::Num1, Ctrl}, kNone}},
+    {Id::SwitchWorkspace2,
+     Scope::Window,
+     false,
+     N_("Switch to 2nd workspace"),
+     {{K::Num2, Ctrl}, kNone}},
+    {Id::SwitchWorkspace3,
+     Scope::Window,
+     false,
+     N_("Switch to 3rd workspace"),
+     {{K::Num3, Ctrl}, kNone}},
+    {Id::SwitchWorkspace4,
+     Scope::Window,
+     false,
+     N_("Switch to 4th workspace"),
+     {{K::Num4, Ctrl}, kNone}},
+    {Id::SwitchWorkspace5,
+     Scope::Window,
+     false,
+     N_("Switch to 5th workspace"),
+     {{K::Num5, Ctrl}, kNone}},
+    {Id::SwitchWorkspace6,
+     Scope::Window,
+     false,
+     N_("Switch to 6th workspace"),
+     {{K::Num6, Ctrl}, kNone}},
+    {Id::SwitchWorkspace7,
+     Scope::Window,
+     false,
+     N_("Switch to 7th workspace"),
+     {{K::Num7, Ctrl}, kNone}},
+    {Id::SwitchWorkspace8,
+     Scope::Window,
+     false,
+     N_("Switch to 8th workspace"),
+     {{K::Num8, Ctrl}, kNone}},
+    {Id::SwitchWorkspace9,
+     Scope::Window,
+     false,
+     N_("Switch to 9th workspace"),
+     {{K::Num9, Ctrl}, kNone}},
     // Find: Ctrl+F on every platform.
     {Id::SearchMessages, Scope::Window, true, N_("Search messages"), {{K::F, Ctrl}, kNone}},
     // The keys of the next two are replaced by bindings() (the Ctrl+Enter option).
@@ -85,6 +160,10 @@ const Def kDefs[] = {
 #else
      {{K::W, Ctrl}, kNone}},
 #endif
+    // Only what the focused view leaves (an edit in progress, a selection, the
+    // search keep their Esc), only from inside the thread or with no focus,
+    // and a modal popup still goes first.
+    {Id::CloseThread, Scope::Window, false, N_("Close thread"), {{K::Escape, 0}, kNone}},
     // Claude Code workspace only, and only on an idle (gray-dot) session.
     {Id::RemoveIdleSession,
      Scope::Documented,
@@ -279,7 +358,7 @@ void setCtrlEnterSends(bool on) {
     g_ctrlEnterSends = on;
 }
 
-void install(ui::Window &w, Id id, std::function<void()> fn) {
+void install(ui::Window &w, Id id, prim::Fn<void()> fn) {
     Keys         b[2];
     const size_t n = bindings(id, b);
     for (size_t i = 0; i < n; ++i) {
@@ -290,7 +369,8 @@ void install(ui::Window &w, Id id, std::function<void()> fn) {
             mods |= ui::Window::kPrimary;
         if (b[i].mods & Alt)
             mods |= plat::ModAlt;
-        w.addShortcut(b[i].key, mods, fn);
+        // A toggle that writes to the service: once a press, not while held.
+        w.addShortcut(b[i].key, mods, fn, id == Id::SaveMessage);
     }
 }
 

@@ -38,7 +38,7 @@
 #include "app/claude/vt.h"
 
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,10 +53,20 @@ namespace claude {
 
 class Pty;
 
+// Work on a session's terminal UI under way — typing a message, reading or
+// answering a question — on this machine (AttachInput, AttachAnswer) or on
+// another one (host.h): what the backend keeps a weak handle to.
+class HostTask {
+public:
+    virtual ~HostTask();
+    // Give up before anything is done; false when it's too late for that.
+    virtual bool cancel() { return false; }
+};
+
 // What AttachInput and AttachAnswer share: `attach` run in a hidden terminal
 // whose screen is looked at a moment after output (settle), a deadline per
 // phase (onLimit), and the way it ends (end). Not used on its own.
-class AttachSession {
+class AttachSession : public HostTask {
 public:
     virtual ~AttachSession();
     AttachSession(const AttachSession &)            = delete;
@@ -77,7 +87,7 @@ protected:
     // (once `attach` has exited, or been made to; the session goes on),
     // `report` tells the caller, and the hold on itself goes once `attach`
     // is gone, or after a while.
-    void        end(const std::function<void()> &report);
+    void        end(prim::FnRef<void()> report);
     std::string ptyError() const;
 
     plat::App                     &_app;
@@ -106,7 +116,7 @@ public:
         // and redraws the box as it likes: only the transcript can tell.
         Unconfirmed,
     };
-    using Done = std::function<void(Outcome, std::string detail)>;
+    using Done = prim::Fn<void(Outcome, std::string detail)>;
 
     // `program` + `args` run `claude attach <short>` (the caller's CLI path,
     // wrapped as it needs to be on Windows, see Launcher::attachCommand).
@@ -122,7 +132,7 @@ public:
 
     // Give up before anything is typed: `done` gets NotReady ("cancelled") at
     // once. False when typing has begun — it then goes on to the end.
-    bool cancel();
+    bool cancel() override;
 
     // Whether `text` is a slash command typed as one: a command that runs and
     // hands the prompt box back, no panel kept on screen — "/compact [focus]".
@@ -168,14 +178,14 @@ private:
 class AttachAnswer : public AttachSession {
 public:
     enum class Outcome : uint8_t {
-        Done,     // number 0: the question is passed on; else answered, the question went
+        Done,     // number 0: the question is passed on; else answered, the question
+                  // went — or asks on (its next step, passed on: "Copy this session…?")
         NotReady, // nothing answered: no such question on screen, or `attach` failed
         Failed,   // Enter was pressed but the question stayed
     };
     // Whether the question on screen is the one meant (the job's `needs`).
-    using Match = std::function<bool(const PermissionQuestion &)>;
-    using Result =
-        std::function<void(Outcome, std::optional<PermissionQuestion>, std::string detail)>;
+    using Match  = prim::Fn<bool(const PermissionQuestion &)>;
+    using Result = prim::Fn<void(Outcome, std::optional<PermissionQuestion>, std::string detail)>;
 
     // Option `number` ("label" on screen) picked; number 0 = nothing pressed,
     // the question only read.
@@ -209,7 +219,9 @@ private:
     int                               _stepsLeft = 0;
     std::string                       _key; // ↓ or ↑
     Phase                             _phase = Phase::Reading;
-    std::optional<PermissionQuestion> _seen; // the last look's, to see it twice alike
+    std::optional<PermissionQuestion> _seen;         // the last look's, to see it twice alike
+    std::optional<PermissionQuestion> _asked;        // the one answered (from Moving on)
+    bool                              _next = false; // it asked on: _seen is its next step
 };
 
 // Whether the permission question on screen is the one a background job's

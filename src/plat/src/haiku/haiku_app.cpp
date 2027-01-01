@@ -390,7 +390,7 @@ void HaikuApp::setClipboard(std::vector<DataItem> items, Selection sel) {
 }
 
 void HaikuApp::requestClipboard(
-    std::string_view mime, std::function<void(std::optional<std::string>)> cb, Selection sel
+    std::string_view mime, prim::Fn<void(std::optional<std::string>)> cb, Selection sel
 ) {
     std::optional<std::string> out;
     BMessage                   bitmap;
@@ -413,7 +413,7 @@ void HaikuApp::requestClipboard(
     post([cb = std::move(cb), out = std::move(out)] { cb(out); });
 }
 
-void HaikuApp::requestClipboardMimes(std::function<void(std::vector<std::string>)> cb, Selection sel) {
+void HaikuApp::requestClipboardMimes(prim::Fn<void(std::vector<std::string>)> cb, Selection sel) {
     std::vector<std::string> out;
     if (sel == Selection::Clipboard && be_clipboard->Lock()) {
         if (BMessage *clip = be_clipboard->Data()) {
@@ -431,8 +431,7 @@ void HaikuApp::requestClipboardMimes(std::function<void(std::vector<std::string>
 
 // ── Notifications ───────────────────────────────────────────────────────────
 
-uint64_t HaikuApp::notify(const Notification &n) {
-    const uint64_t id = _nextNotification++;
+bool HaikuApp::notify(uint64_t id, const Notification &n) {
     BNotification  note(B_INFORMATION_NOTIFICATION);
     note.SetGroup(appInfo().name.c_str());
     note.SetTitle(n.title.c_str());
@@ -447,10 +446,7 @@ uint64_t HaikuApp::notify(const Notification &n) {
     note.SetOnClickApp(kSignature);
     note.AddOnClickArg((std::string(kNotificationArg) + std::to_string(id)).c_str());
     const bigtime_t timeout = n.timeoutMs > 0 ? bigtime_t(n.timeoutMs) * 1000 : -1;
-    if (note.Send(timeout) != B_OK) {
-        return 0;
-    }
-    return id;
+    return note.Send(timeout) == B_OK;
 }
 
 // ── The tray ────────────────────────────────────────────────────────────────
@@ -772,7 +768,7 @@ private:
 // with the dialog.
 class PanelLooper final : public BLooper {
 public:
-    PanelLooper(HaikuApp *app, std::function<void(std::vector<std::string>)> cb)
+    PanelLooper(HaikuApp *app, prim::Fn<void(std::vector<std::string>)> cb)
         : BLooper("file panel"), _app(app), _cb(std::move(cb)) {}
     ~PanelLooper() override {
         delete panel;
@@ -826,13 +822,13 @@ private:
     }
 
     HaikuApp                                      *_app;
-    std::function<void(std::vector<std::string>)> _cb;
+    prim::Fn<void(std::vector<std::string>)> _cb;
 };
 
 } // namespace
 
 void HaikuApp::showFileDialog(
-    const FileDialogDesc &d, std::function<void(std::vector<std::string>)> cb
+    const FileDialogDesc &d, prim::Fn<void(std::vector<std::string>)> cb
 ) {
     using M          = FileDialogDesc::Mode;
     auto *looper     = new PanelLooper(this, std::move(cb));

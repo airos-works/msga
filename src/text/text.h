@@ -27,6 +27,17 @@ bool init(std::string *error = nullptr);
 // here may be used afterwards, short of init() again.
 void shutdown();
 
+// The installed families the UI font can be (text with Latin letters; not
+// monospace or emoji), named as the fonts spell them, sorted by name.
+std::vector<std::string> uiFamilies();
+// The family the UI uses when none is set (the OS's own, or the first
+// installed of a fixed list).
+std::string              defaultUiFamily();
+// Sets the family for all non-monospace text; any case. Empty, or one
+// that is not installed (any more), means the default. True when that
+// changed the font: the caller restyles, so layouts are built again.
+bool                     setUiFamily(std::string_view family);
+
 enum class Weight : uint16_t { Regular = 400, Medium = 500, Semibold = 600, Bold = 700 };
 
 struct Style {
@@ -138,6 +149,12 @@ public:
     virtual uint32_t wordStart(uint32_t offset) const                 = 0; // double-click selection
     virtual uint32_t wordEnd(uint32_t offset) const                   = 0;
     virtual const std::vector<InlineBox> &boxes() const               = 0;
+
+    // The same text at another wrap width (logical; the options it was
+    // built with otherwise): breaks lines again over the shaping it has, as
+    // a fresh build at `maxWidth` would, without shaping anything. Paint-time
+    // state (setColor, setUnderlinedLink) stays.
+    virtual void rewrap(float maxWidth) = 0;
 };
 
 // One run of text in one style, laid out: what most labels and badges need.

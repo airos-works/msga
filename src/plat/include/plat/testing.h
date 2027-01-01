@@ -38,6 +38,9 @@ public:
         bool isTemplate = false;             // macOS (Tray::setTemplate); headless records it
     };
     virtual bool trayProbe(Tray &t, TrayProbe *out) { return false; }
+    // A tray host coming or going (Tray::isVisible), as at login when the
+    // panel starts after us. Headless only.
+    virtual bool traySetHostShown(Tray &t, bool shown) { return false; }
 
     // Click a shown notification (action "" = body) as the user would; false
     // when there is no such action or the OS rendered no buttons.
@@ -49,7 +52,14 @@ public:
         std::vector<std::string> actionLabels;
         bool                     silent = false; // headless only: Notification::silent
     };
-    virtual bool notificationProbe(uint64_t id, NotificationProbe *out) { return false; }
+    virtual bool     notificationProbe(uint64_t id, NotificationProbe *out) { return false; }
+    // The highest id notify() has been called with so far (0 = none yet).
+    // Ids are caller-chosen now (see plat::App::notify), not a small backend
+    // counter a test could just scan from 1 -- this is how a test finds
+    // "the one just posted" instead.
+    virtual uint64_t maxNotificationId() const { return 0; }
+    // How many are currently known (posted, not yet closed) -- same reason.
+    virtual size_t   notificationCount() const { return 0; }
 
     // Touchpad input the OS can synthesise (gestures, phased scrolling).
     virtual bool injectGesture(Window &w, Gesture g, int fingers, double dx, double dy) {
@@ -68,8 +78,13 @@ public:
 
     // Launcher/taskbar/Dock badge as the OS shows it; -1 if unreadable.
     virtual int  badgeCount() { return -1; }
+    // The badge shows setBadgeCount's dot (a count of 0); false if unreadable.
+    virtual bool badgeDot() { return false; }
     // Whether the window is currently flagged as wanting attention.
     virtual bool wantsAttention(Window &w, bool *out) { return false; }
+    // Whether the window's most recent activation went through
+    // activateInPlace() (the Wayland no-re-map path); headless records it.
+    virtual bool activatedInPlace(Window &w) { return false; }
 
     // ── Round 3 ─────────────────────────────────────────────────────────────
     // Make the next showFileDialog() answer with `paths` (empty = cancel), via

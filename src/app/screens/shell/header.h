@@ -1,7 +1,7 @@
 // The conversation header and its tab strip, with the header avatar and the
 // members popup:
 //
-//   [avatar] #name ··········· [people 9] [headphones] [star] [search]
+//   [avatar] #name ······ [jobs] [people 9] [headphones] [star] [search]
 //   Messages | Design crit — week 38                    (or "Add canvas")
 //
 // 48 px tall, 16 px in on the left, 8 on the right. A DM shows the peer's
@@ -11,13 +11,15 @@
 // service has huddles. On macOS the header is the unified title bar's
 // content instead: the name centred, the
 // actions on the right, as tall as the title bar.
+// [jobs]: an agent session's background jobs (header_jobs.h). The name gives
+// way first, down to 120 px; then the jobs fold into rings, then a count.
 #pragma once
 
 #include "screens/common/context.h"
 #include "screens/shell/avatars.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -25,6 +27,7 @@
 namespace shell {
 
 class HeaderAvatar;
+class JobsButton;
 class StarButton;
 
 class ConvHeader : public ui::View {
@@ -44,24 +47,31 @@ public:
     ui::Clickable *search() const { return _search; }
     // The phone layout's Back, before the avatar (Shell shows and routes it).
     ui::Clickable *backButton() const { return _back; }
+    JobsButton    *jobs() const { return _jobs; }
     bool           starred() const;
     int            avatarPresence() const; // tests: a DM's Avatar::Presence, else -1
 
     // SEARCH HOOK: the search button (toggling the message search). Shell
     // routes it to Shell::openSearch, where the message
     // search lands; the header itself does nothing more.
-    std::function<void()> onSearch;
+    prim::Fn<void()> onSearch;
     // The member list: shown under `anchor` (window rect).
-    void                  openMembers(ui::RectF anchor);
+    void             openMembers(ui::RectF anchor);
+
+    void layout() override;
 
 private:
-    screens::Context               &_ctx;
-    Avatars                        &_avatars;
-    HeaderAvatar                   *_avatar = nullptr;
-    ui::Label                      *_title = nullptr, *_count = nullptr;
-    ui::Clickable                  *_members = nullptr, *_huddle = nullptr, *_search = nullptr;
-    ui::Clickable                  *_back = nullptr;
-    StarButton                     *_star = nullptr;
+    screens::Context &_ctx;
+    Avatars          &_avatars;
+    HeaderAvatar     *_avatar = nullptr;
+    ui::Label        *_title = nullptr, *_count = nullptr;
+    ui::Clickable    *_members = nullptr, *_huddle = nullptr, *_search = nullptr;
+    ui::Clickable    *_back = nullptr;
+    StarButton       *_star = nullptr;
+    JobsButton       *_jobs = nullptr;
+#ifdef __APPLE__
+    ui::View *_blank = nullptr, *_actions = nullptr; // the unified header's side columns
+#endif
     model::ConvRef                  _conv = model::kNoConv;
     std::unordered_set<std::string> _membersAsked; // group DMs whose members were asked for
 };
@@ -88,7 +98,7 @@ public:
     // hover box as far from the strip's top as from the underline.
     void           setAccentLook();
 
-    std::function<void(int tab)> onSelect;
+    prim::Fn<void(int tab)> onSelect;
 
     void paint(gfx::Painter &p) override;
     void paintOver(gfx::Painter &p) override;
@@ -101,13 +111,30 @@ protected:
     bool                         _accent = false;
 };
 
-// The conversation tabs: Messages, then the canvas.
+// The conversation tabs: Messages, the canvas, Files, Bookmarks, then
+// Workflows.
 class ConvTabs : public TabStrip {
 public:
+    enum : int { kMessages = 0, kCanvas = 1, kFiles = 2, kBookmarks = 3, kWorkflows = 4 };
     ConvTabs();
     // hasCanvas: the second tab names the canvas (title, "Untitled"), else
-    // offers "Add canvas"; visible = false leaves only Messages.
-    void setCanvas(bool visible, bool hasCanvas, std::string title);
+    // offers "Add canvas"; visible = false hides it.
+    void             setCanvas(bool visible, bool hasCanvas, std::string title);
+    // The files shared in the conversation (where the service lists them).
+    void             setFiles(bool visible);
+    // Shown while the conversation has bookmarks. A click doesn't switch
+    // tabs: it calls onBookmarks (the shell's menu of them under the tab).
+    void             setBookmarks(bool visible);
+    prim::Fn<void()> onBookmarks;
+    // Shown while the conversation offers workflows (featured or
+    // bookmarked). A click calls onWorkflows (the shell's menu of them).
+    void             setWorkflows(bool visible);
+    prim::Fn<void()> onWorkflows;
+    // Files, Bookmarks and Workflows as icons alone (the strip is too
+    // narrow for all).
+    bool             compact() const;
+
+    void layout() override;
 };
 
 } // namespace shell

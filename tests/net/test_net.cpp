@@ -28,8 +28,9 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PEOS__) // PEOS: no child processes, no rusage
 #include <csignal>
 #include <sys/resource.h>
 #include <spawn.h>
@@ -39,10 +40,15 @@ extern char **environ;
 #endif
 
 // The posix transport is ours: exact error reasons, no Accept-Encoding,
-// chunk extensions, no DHE. The OS stacks (WinHTTP, NSURLSession) differ.
-#if !defined(_WIN32) && !defined(__APPLE__)
+// chunk extensions, no DHE. The OS stacks (WinHTTP, NSURLSession) differ, and
+// so does a port's (MSGA_PORT: the port contract's transport, whose
+// internals these tests can't see).
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(MSGA_PORT)
 #define NET_TEST_POSIX 1
 #define NET_TEST_OWN_TLS 1 // our CA loading honours SSL_CERT_FILE
+#ifdef __linux__
+#define NET_TEST_PROCFS 1 // per-thread counters from /proc (not on the BSDs)
+#endif
 #include "net/posix/posix.h"
 
 #include <atomic>
@@ -51,6 +57,39 @@ extern char **environ;
 #include <fstream>
 #include <poll.h>
 #include <thread>
+#endif
+
+#ifdef __PEOS__
+#include "port/port.h"
+
+// The QEMU runner (scripts/peos-qemu-nettests.py) forwards 10.0.2.100:8099
+// (slirp guestfwd) to server.py on the host; a component has no
+// environment to be told so.
+__attribute__((constructor(102))) static void peosNetTestUrl() {
+    if (!std::getenv("NET_TEST_URL"))
+        port_env_set("NET_TEST_URL", "http://10.0.2.100:8099");
+    // Its TLS server, when the runner made one: the URLs a line each (by its
+    // name, the same at TLS 1.2, by an address the certificate doesn't
+    // name) in tls-test and the test CA in test-ca.pem, in the data area;
+    // SSL_CERT_FILE is what the port's test build trusts besides the
+    // system's roots (personal-os LIBNETWORK.md 2).
+    char line[3][160] = {};
+    if (FILE *f = std::fopen("/apps/peos-research/msganet/tls-test", "r")) {
+        for (auto &l : line)
+            if (std::fgets(l, sizeof l, f))
+                l[std::strcspn(l, "\r\n")] = 0;
+        std::fclose(f);
+    }
+    if (line[0][0]) {
+        port_env_set("NET_TEST_TLS_URL", line[0]);
+        port_env_set("NET_TEST_TLS12_URL", line[1]);
+        port_env_set("NET_TEST_TLS_IP_URL", line[2]);
+        port_env_set("SSL_CERT_FILE", "/apps/peos-research/msganet/test-ca.pem");
+    }
+#ifdef MSGA_PEOS_NET_LIVE // the live cases too (a machine with a way out)
+    port_env_set("MSGA_NET_LIVE", "1");
+#endif
+}
 #endif
 
 namespace {
@@ -91,12 +130,13 @@ struct Server {
     std::string base;      // "http://127.0.0.1:port"
     std::string tlsBase;   // "https://localhost:port", empty when not available
     std::string tls12Base; // the same, capped at TLS 1.2
+    std::string tlsIpBase; // the TLS server by an address its certificate doesn't name
     std::string tlsWhy;    // why not
     std::string host;      // of base
     int         port = 0;
 };
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PEOS__) // PEOS: no child processes, no rusage
 pid_t g_serverPid   = -1;
 int   g_serverStdin = -1;
 
@@ -154,10 +194,13 @@ void spawnServer(Server *s) {
             // Before the first TLS connection: the CA store loads once.
             base::test::setEnv("SSL_CERT_FILE", bundle);
             s->tlsBase         = "https://localhost:" + std::to_string(tlsPort);
+            s->tlsIpBase       = "https://127.0.0.1:" + std::to_string(tlsPort);
             int          tls12 = 0;
             const size_t t12   = out.find("TLS12 ");
             if (t12 != std::string::npos && std::sscanf(out.c_str() + t12, "TLS12 %d", &tls12) == 1)
                 s->tls12Base = "https://localhost:" + std::to_string(tls12);
+#elif defined(MSGA_PORT)
+            s->tlsWhy = "the port's TLS (if any) needn't honour SSL_CERT_FILE";
 #else
             s->tlsWhy = "the OS's TLS ignores SSL_CERT_FILE";
 #endif
@@ -176,9 +219,19 @@ const Server &server() {
             out.base = url;
             while (!out.base.empty() && out.base.back() == '/')
                 out.base.pop_back();
-            out.tlsWhy = "NET_TEST_URL is set";
+            // A TLS server of its own too, with the CA in SSL_CERT_FILE
+            // (the port's test build trusts it, PEOS's runner).
+            if (const char *tls = std::getenv("NET_TEST_TLS_URL"); tls && *tls) {
+                out.tlsBase = tls;
+                if (const char *ip = std::getenv("NET_TEST_TLS_IP_URL"))
+                    out.tlsIpBase = ip;
+                if (const char *t12 = std::getenv("NET_TEST_TLS12_URL"))
+                    out.tls12Base = t12;
+            } else {
+                out.tlsWhy = "NET_TEST_URL is set";
+            }
         } else {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PEOS__) // PEOS: no child processes, no rusage
             spawnServer(&out);
 #endif
         }
@@ -398,6 +451,11 @@ TEST("multipart: fields, a file, the closing boundary") {
 
 #ifdef NET_TEST_POSIX
 namespace {
+#ifdef NET_TEST_PROCFS
+pid_t threadId() {
+    return gettid();
+}
+
 // The voluntary context switches of thread `tid` so far (Linux /proc).
 long voluntarySwitches(pid_t tid) {
     std::ifstream f("/proc/self/task/" + std::to_string(tid) + "/status");
@@ -407,6 +465,15 @@ long voluntarySwitches(pid_t tid) {
             return std::atol(line.c_str() + 24);
     return -1;
 }
+#else
+// Without procfs only the wake half is checked, not the absence of wakeups.
+pid_t threadId() {
+    return 1;
+}
+long voluntarySwitches(pid_t) {
+    return 0;
+}
+#endif
 } // namespace
 
 // An idle WebSocket reader waits with a wake fd and no deadline: it must
@@ -421,7 +488,7 @@ TEST("posix waitFd: a wake-fd wait blocks without periodic wakeups, aborts at on
     std::atomic<int>     result{-1};
     std::atomic<int64_t> returnedAt{0};
     std::thread          t([&] {
-        tid.store(gettid());
+        tid.store(threadId());
         net::detail::Waiter w;
         w.cancel = &cancel;
         w.wakeFd = wake[0];
@@ -468,8 +535,19 @@ TEST("posix waitFd: a wake-fd wait blocks without periodic wakeups, aborts at on
 }
 #endif
 
+// A port may not know one ("0 when unknown": PEOS has no app listening
+// sockets on 127.0.0.1); then a port nothing listens on stands in below.
+int refusedPort() {
+    const int p = net::freeLoopbackPort();
+    return p > 0 ? p : 9; // discard: no service on a test machine
+}
+
 TEST("loopback port") {
     const int p = net::freeLoopbackPort();
+#ifdef MSGA_PORT
+    if (p == 0)
+        return skip("loopback port", "the port does not know one");
+#endif
     CHECK(p > 1024 && p < 65536);
 }
 
@@ -586,6 +664,51 @@ TEST("http: download progress — throttled, in order, never after done") {
     pumpFor(300);
     CHECK(ticks.empty());
     CHECK(!late);
+}
+
+TEST("http: upload progress — throttled, in order, ends at the body's size") {
+    NEED_SERVER();
+    const int64_t n = 3 * 1000 * 1000;
+    struct Tick {
+        int64_t sent, total;
+    };
+    std::vector<Tick> ticks;
+    bool              done = false, late = false, down = false;
+    net::Client       c(app());
+    net::Request      req;
+    req.method         = "POST";
+    req.url            = srv.base + "/count";
+    req.body           = std::string(size_t(n), 'x');
+    req.onSendProgress = [&](int64_t sent, int64_t total) {
+        late = late || done;
+        ticks.push_back({sent, total});
+    };
+    req.onProgress = [&](int64_t, int64_t) { down = true; }; // the answer: its own hook
+    net::Response out;
+    c.send(std::move(req), [&](net::Response r) {
+        out  = std::move(r);
+        done = true;
+    });
+    REQUIRE(pumpUntil([&] { return done; }, 40000));
+    pumpFor(50);
+    CHECK_STR(out.error, "");
+    CHECK_STR(out.body, std::to_string(n));
+    CHECK(!late);
+    CHECK(down);
+#ifdef MSGA_PORT // the port contract sends the body whole: never counted
+    CHECK(ticks.empty());
+#else
+    REQUIRE(!ticks.empty());
+    CHECK(ticks.size() <= 110); // about once a percent
+    bool ordered = true, sized = true;
+    for (size_t i = 0; i < ticks.size(); ++i) {
+        ordered = ordered && (i == 0 || ticks[i].sent > ticks[i - 1].sent);
+        sized   = sized && ticks[i].total == n;
+    }
+    CHECK(ordered);
+    CHECK(sized);
+    CHECK(ticks.back().sent == n);
+#endif
 }
 
 TEST("http: a handler hears a 2xx body as it comes, on the worker; other answers fill body") {
@@ -751,11 +874,22 @@ TEST("http: repeated headers keep order") {
 TEST("http: keep-alive reuses the connection") {
     NEED_SERVER();
     net::Client c(app());
-    std::string first, second;
-    c.send({.url = srv.base + "/keepalive"}, [&](net::Response r) { first = r.body; });
-    REQUIRE(pumpUntil([&] { return !first.empty(); }));
-    c.send({.url = srv.base + "/keepalive"}, [&](net::Response r) { second = r.body; });
-    REQUIRE(pumpUntil([&] { return !second.empty(); }));
+    const auto  port = [&] { // the connection's, as the server sees it
+        std::string body;
+        c.send({.url = srv.base + "/keepalive"}, [&](net::Response r) { body = r.body; });
+        CHECK(pumpUntil([&] { return !body.empty(); }));
+        return body;
+    };
+    std::string first = port(), second = port();
+    REQUIRE(!first.empty());
+#ifdef __APPLE__
+    // NSURLSession pools a connection in its own time, now and then after the
+    // answer is in: a later request finds one then.
+    for (int i = 0; i < 8 && second != first; ++i) {
+        std::printf("  keep-alive: %s, then %s\n", first.c_str(), second.c_str());
+        first = std::exchange(second, port());
+    }
+#endif
     CHECK_STR(second, first);
 }
 
@@ -890,9 +1024,8 @@ TEST("error: dns") {
 }
 
 TEST("error: connection refused") {
-    const int port = net::freeLoopbackPort();
-    REQUIRE(port > 0);
-    const net::Response r = get("http://127.0.0.1:" + std::to_string(port) + "/");
+    const int           port = refusedPort();
+    const net::Response r    = get("http://127.0.0.1:" + std::to_string(port) + "/");
     CHECK(r.status == 0);
     if (!CHECK(startsWith(r.error, "connect")))
         std::fprintf(stderr, "    error: %s\n", r.error.c_str());
@@ -986,7 +1119,65 @@ TEST("error: cancel wakes a blocked exchange at once") {
     }
 }
 
-#ifdef NET_TEST_POSIX
+// A cancelled exchange gives its connection up: more hanging requests,
+// cancelled one after another, than a transport keeps connections to one
+// origin (PEOS's http_client: 12), and the next request to that origin
+// (the same kind: the same pool) is still answered at once. A transport
+// that only abandoned them would keep each slot until its answer came.
+TEST("error: cancel frees the connection for the next request") {
+    NEED_SERVER();
+    net::Url slow;
+    REQUIRE(slow.parse(srv.base + "/slow?ms=8000"));
+    for (int i = 0; i < 16; ++i) {
+        net::detail::Cancel  cancel;
+        net::Request         req;
+        net::Response        resp;
+        std::atomic<int64_t> returned{0};
+        req.url = slow.str();
+        base::Thread t;
+        REQUIRE(t.start([&] {
+            net::detail::perform(slow, req, resp, cancel, {});
+            returned.store(msNow());
+        }));
+        pumpFor(80); // connected, the request sent, waiting for the head
+        const int64_t at = msNow();
+        cancel.set();
+        t.join();
+        CHECK_STR(resp.error, "cancelled");
+        if (!CHECK(returned.load() - at < 250))
+            std::fprintf(stderr, "    #%d took %lld ms\n", i, (long long)(returned.load() - at));
+    }
+    net::Url plain;
+    REQUIRE(plain.parse(srv.base + "/plain"));
+    net::detail::Cancel cancel;
+    net::Request        req;
+    net::Response       resp;
+    req.url         = plain.str();
+    const int64_t t = msNow();
+    net::detail::perform(plain, req, resp, cancel, {});
+    const int64_t took = msNow() - t;
+    CHECK_STR(resp.error, "");
+    CHECK_STR(resp.body, "hello world");
+    if (!CHECK(took < 1500))
+        std::fprintf(stderr, "    the next request took %lld ms\n", (long long)took);
+}
+
+// The time limit is the whole exchange's, not each wait's: a body that
+// keeps coming, a piece every 300 ms, still ends at the limit.
+TEST("error: timeout covers a body that keeps coming") {
+    NEED_SERVER();
+    net::Request req;
+    req.url            = srv.base + "/big?n=4000&ms=6000"; // 20 pieces over 6 s
+    req.timeoutMs      = 700;
+    const int64_t t    = msNow();
+    net::Response r    = fetch(req);
+    const int64_t took = msNow() - t;
+    CHECK_STR(r.error, "timeout");
+    if (!CHECK(took < 2500))
+        std::fprintf(stderr, "    took %lld ms\n", (long long)took);
+}
+
+#ifdef NET_TEST_PROCFS
 namespace {
 int threadCount() {
     int  n = 0;
@@ -1006,7 +1197,7 @@ TEST("client: idle workers end; the next request starts one") {
     net::detail::setWorkerIdleMs(150);
     {
         net::Client c(app());
-#ifdef NET_TEST_POSIX
+#ifdef NET_TEST_PROCFS
         const int before = threadCount();
 #endif
         for (int round = 0; round < 2; ++round) {
@@ -1016,12 +1207,12 @@ TEST("client: idle workers end; the next request starts one") {
                     done += r.body == "hello world";
                 });
             REQUIRE(pumpUntil([&] { return done == 3; }));
-#ifdef NET_TEST_POSIX
+#ifdef NET_TEST_PROCFS
             CHECK(threadCount() > before);
-#endif
-#ifdef NET_TEST_POSIX
             // Past the idle time every worker ends (a busy machine may take a while).
-            CHECK(pumpUntil([&] { return threadCount() == before; }, 5000));
+            // At most: an earlier test's thread, still winding down when
+            // `before` was taken, may end meanwhile.
+            CHECK(pumpUntil([&] { return threadCount() <= before; }, 5000));
 #else
             pumpFor(500); // past the idle time: every worker has ended
 #endif
@@ -1071,14 +1262,19 @@ TEST("tls: local server, hostname checked") {
         REQUIRE(pumpUntil([&] { return !b.empty(); }));
         CHECK_STR(b, a);
     }
-    // The certificate names "localhost" only.
-    net::Url u;
-    REQUIRE(u.parse(srv.tlsBase));
-    r = get("https://127.0.0.1:" + std::to_string(u.port) + "/plain");
-    CHECK(r.status == 0);
-    CHECK_STR(r.error, "tls: hostname mismatch");
+    // The certificate names the server's host name only, not its address.
+    if (!srv.tlsIpBase.empty()) {
+        r = get(srv.tlsIpBase + "/plain");
+        CHECK(r.status == 0);
+#ifdef NET_TEST_POSIX
+        CHECK_STR(r.error, "tls: hostname mismatch");
+#else // a port's transport says it its own way
+        if (!CHECK(startsWith(r.error, "tls")))
+            std::fprintf(stderr, "    %s\n", r.error.c_str());
+#endif
+    }
     // A server that is not TLS at all.
-    r = get("https://127.0.0.1:" + std::to_string(srv.port) + "/plain");
+    r = get("https://" + srv.host + ":" + std::to_string(srv.port) + "/plain");
     CHECK(startsWith(r.error, "tls"));
 }
 
@@ -1111,6 +1307,12 @@ TEST("tls: a reconnect resumes the session (TLS 1.3 and 1.2)") {
     for (const std::string &base : {srv.tlsBase, srv.tls12Base}) {
         if (base.empty())
             continue;
+#ifdef __OpenBSD__
+        // The test server's Python there is built on LibreSSL, whose TLS 1.3
+        // resumes no session (no tickets, no PSK): only TLS 1.2 is checked.
+        if (base == srv.tlsBase)
+            continue;
+#endif
         const net::Response first = get(base + "/tls-session");
         CHECK_STR(first.error, "");
         const int64_t before = net::detail::tlsResumptions();
@@ -1326,7 +1528,7 @@ TEST("ws: failures before open") {
     }
     {
         WsProbe p;
-        CHECK_FALSE(p.open("ws://127.0.0.1:" + std::to_string(net::freeLoopbackPort()) + "/"));
+        CHECK_FALSE(p.open("ws://127.0.0.1:" + std::to_string(refusedPort()) + "/"));
         CHECK(p.code == 0);
         CHECK(startsWith(p.reason, "connect"));
     }
@@ -1464,6 +1666,24 @@ TEST("live: wss echo") {
     CHECK(p.code == 1000);
 }
 
+#ifdef __PEOS__
+// The keychain through port_secret_* (peos_secret.c). The test machine has
+// no keychain store (made on the trusted layer with a passphrase): every
+// call must answer at once, never hang on a prompt, and say "absent".
+TEST("peos: secrets without a keychain store") {
+    const int64_t t = msNow();
+    char          buf[16];
+    size_t        len = 0;
+    CHECK(port_secret_read("msga/workspace/T0/auth", buf, sizeof buf, &len) == PORT_E_NOENT);
+    CHECK(port_secret_write("plain-key", "v", 1) != PORT_OK);
+    CHECK(port_secret_remove("msga/workspace/T0/auth") == PORT_OK);
+    CHECK(port_secret_write("k", nullptr, 0) == PORT_OK); // empty: a remove
+    char big[300] = {};
+    CHECK(port_secret_write("k", big, sizeof big) == PORT_E_RANGE);
+    CHECK(msNow() - t < 10000);
+}
+#endif
+
 // NET_PROBE_URL=<url>: fetch it and print the outcome (for poking at a
 // server by hand: `msga_net_tests probe`).
 TEST("probe: NET_PROBE_URL") {
@@ -1479,7 +1699,7 @@ TEST("probe: NET_PROBE_URL") {
         r.error.c_str(),
         r.body.size()
     );
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PEOS__) // PEOS: no child processes, no rusage
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
     std::fprintf(stderr, "  peak RSS %ld KB\n", ru.ru_maxrss);

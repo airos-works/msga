@@ -9,6 +9,8 @@
 #include "plat/plat.h"
 
 #include <algorithm>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 namespace slack {
 
@@ -36,6 +38,67 @@ RtmPresence::~RtmPresence() {
     onStateChanged = nullptr;
     teardown();
     stopTimer(_idleTimer);
+    for (Waiter &w : _waiters) // never answered: their owner goes too
+        stopTimer(w.timer);
+    _waiters.clear();
+}
+
+void RtmPresence::hold() {
+    if (++_holds > 1 || (_mode != Mode::Native && _state != Link::Idle))
+        return; // the mode keeps it up already (or will)
+    if (_unavailable)
+        return;
+    if (_state == Link::Idle || _state == Link::Off)
+        setState(Link::Connecting);
+    ensureHolding();
+}
+
+void RtmPresence::release() {
+    if (_holds == 0 || --_holds > 0)
+        return;
+    if (_mode == Mode::Native) {
+        teardown();
+        setState(Link::Off);
+        settleWaiters(false);
+    } else if (_mode == Mode::WhileUsing && !_idleTimer) {
+        onIdle(); // the idle time ran out while it was held
+    }
+}
+
+void RtmPresence::whenActive(int timeoutMs, prim::Fn<void(bool)> done) {
+    if (!done)
+        return;
+    if (_state == Link::Active && connected()) {
+        done(true);
+        return;
+    }
+    if (!holding() || _unavailable) {
+        done(false);
+        return;
+    }
+    Waiter w;
+    w.key   = ++_nextWaiter;
+    w.done  = std::move(done);
+    w.timer = _app.addTimer(timeoutMs, false, [this, key = w.key] {
+        for (size_t i = 0; i < _waiters.size(); ++i)
+            if (_waiters[i].key == key) {
+                auto fn = std::move(_waiters[i].done);
+                _waiters.erase(_waiters.begin() + long(i));
+                fn(false);
+                return;
+            }
+    });
+    _waiters.push_back(std::move(w));
+}
+
+void RtmPresence::settleWaiters(bool up) {
+    std::vector<Waiter> ws = std::move(_waiters);
+    _waiters.clear();
+    for (Waiter &w : ws) {
+        stopTimer(w.timer);
+        if (w.done)
+            w.done(up);
+    }
 }
 
 void RtmPresence::stopTimer(uint64_t &id) {
@@ -100,6 +163,29 @@ void RtmPresence::noteActivity() {
     sendTickle(false);
 }
 
+void RtmPresence::setPresenceSubs(std::vector<std::string> ids) {
+    prim::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids == _subs)
+        return;
+    _subs = std::move(ids);
+    sendPresenceSub();
+}
+
+void RtmPresence::sendPresenceSub() {
+    // Before hello Slack drops it; hello sends it then.
+    if (_state != Link::Active || !connected() || _subs.empty())
+        return;
+    std::string frame = "{\"type\":\"presence_sub\",\"ids\":[";
+    for (size_t i = 0; i < _subs.size(); ++i) {
+        if (i)
+            frame += ',';
+        json::escapeString(frame, _subs[i]);
+    }
+    frame += "]}";
+    _ws->sendText(frame);
+}
+
 void RtmPresence::ensureHolding() {
     if (!holding() || _unavailable || _connecting || _reconnectTimer)
         return;
@@ -114,8 +200,8 @@ void RtmPresence::openAndConnect() {
     _connecting = true;
     setState(Link::Connecting);
     // presence_sub keeps Slack from streaming the whole roster's
-    // presence_change (we subscribe to nobody); batch_presence_aware is its
-    // prerequisite.
+    // presence_change (only the ids of setPresenceSubs); batch_presence_aware
+    // is its prerequisite.
     const int gen = _generation;
     _connect(
         "batch_presence_aware=1&presence_sub=true",
@@ -138,6 +224,7 @@ void RtmPresence::openAndConnect() {
                 );
                 _unavailable = true;
                 setState(Link::Unavailable);
+                settleWaiters(false);
                 return;
             }
             LOG_INFO("slack", "RtmPresence: rtm.connect failed — %s", err.c_str());
@@ -212,11 +299,19 @@ void RtmPresence::onClosed(int code, const std::string &reason) {
 }
 
 void RtmPresence::onText(const std::string &text) {
-    // The socket carries every event of the workspace; only hello, pong and
-    // error are ours, and a frame without one of the words is none of them
-    // (no parse for the rest).
+    // The socket carries every event of the workspace; only hello, pong,
+    // error, presence_change, user_change, user_status_changed, view_opened,
+    // workflow_execution_outcome_changed and message are ours, and a frame
+    // without one of the quoted words is none of them (no parse for the
+    // rest: a chat message saying "hello" isn't one). A message frame is
+    // parsed only for its type and channel — its content is the poll's.
     const std::string_view t(text);
-    if (t.find("hello") == t.npos && t.find("pong") == t.npos && t.find("error") == t.npos)
+    if (t.find("\"hello\"") == t.npos && t.find("\"pong\"") == t.npos &&
+        t.find("\"error\"") == t.npos && t.find("\"presence_change\"") == t.npos &&
+        t.find("\"user_change\"") == t.npos && t.find("\"user_status_changed\"") == t.npos &&
+        t.find("\"view_opened\"") == t.npos &&
+        t.find("\"workflow_execution_outcome_changed\"") == t.npos &&
+        t.find("\"message\"") == t.npos)
         return;
     json::Document doc;
     if (!doc.parse(std::string_view(text), nullptr))
@@ -229,7 +324,29 @@ void RtmPresence::onText(const std::string &text) {
             stopTimer(_tickleTimer);
             _tickleTimer = _app.addTimer(_t.alwaysTickleMs, true, [this] { sendTickle(true); });
         }
-        sendTickle(true); // active at once, not at the first input
+        if (_mode != Mode::Native)
+            sendTickle(true); // active at once, not at the first input
+        sendPresenceSub();    // a new socket subscribes to nobody
+        settleWaiters(true);
+        return;
+    }
+    if (type == "view_opened" || type == "workflow_execution_outcome_changed") {
+        if (auto fn = onWorkflow) // a handler may replace it
+            fn(doc.root());
+        return;
+    }
+    if (type == "presence_change") {
+        onPresenceChange(doc.root());
+        return;
+    }
+    if (type == "user_change" || type == "user_status_changed") {
+        if (auto fn = onUser)
+            fn(doc.root());
+        return;
+    }
+    if (type == "message") {
+        if (auto fn = onMessage) // a handler may replace it
+            fn(doc.root()["channel"].str());
         return;
     }
     if (type == "pong") {
@@ -265,8 +382,8 @@ void RtmPresence::sendPing() {
 }
 
 void RtmPresence::sendTickle(bool force) {
-    if (_state != Link::Active || !connected())
-        return;
+    if (_state != Link::Active || !connected() || _mode == Mode::Native)
+        return; // Native: up only for a hold, never "active" on purpose
     const int64_t now = base::monotonicMs();
     if (!force && _lastTickle && now - _lastTickle < _t.tickleGapMs)
         return;
@@ -274,9 +391,27 @@ void RtmPresence::sendTickle(bool force) {
     _ws->sendText("{\"type\":\"tickle\"}");
 }
 
-void RtmPresence::onIdle() {
-    if (_mode != Mode::WhileUsing)
+// {"type":"presence_change","user":"U1","presence":"active"}, or batched
+// (batch_presence_aware) with "users":["U1","U2"].
+void RtmPresence::onPresenceChange(const json::Value &frame) {
+    const std::string_view presence = frame["presence"].str();
+    if (presence.empty() || !onPresence)
         return;
+    const bool               active = presence == "active";
+    std::vector<std::string> ids;
+    if (const std::string_view one = frame["user"].str(); !one.empty())
+        ids.emplace_back(one);
+    for (const json::Value u : frame["users"])
+        if (!u.str().empty())
+            ids.emplace_back(u.str());
+    auto fn = onPresence; // a handler may replace it
+    for (const std::string &id : ids)
+        fn(id, active);
+}
+
+void RtmPresence::onIdle() {
+    if (_mode != Mode::WhileUsing || _holds > 0)
+        return; // held: release() drops it once the hold ends
     LOG_INFO("slack", "RtmPresence: no input for %d s — dropping the link", _t.idleMs / 1000);
     teardown();
     setState(Link::Idle);

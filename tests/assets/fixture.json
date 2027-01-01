@@ -20,7 +20,9 @@
   "conversations": [
     { "id": "C0GENERAL",  "kind": "channel", "name": "general",      "topic": "Company-wide announcements and the occasional cat", "memberCount": 24, "starred": true },
     { "id": "C0DESIGN",   "kind": "channel", "name": "design",       "topic": "Crits, Figma links and the Atlas 2.0 design system", "memberCount": 9,  "starred": true,
-      "canvas": { "title": "Design crit — week 38", "html": "canvases/design-crit.html" } },
+      "canvas": { "title": "Design crit — week 38", "html": "canvases/design-crit.html" },
+      "bookmarks": [ { "title": "Atlas 2.0 in Figma", "link": "https://www.figma.com/file/atlas", "emoji": ":art:" },
+                     { "title": "", "link": "https://docs.lumen.studio/atlas?tab=1" } ] },
     { "id": "C0ENG",      "kind": "channel", "name": "engineering",  "topic": "Backend, frontend, infra. Incidents go to #releases", "memberCount": 12, "unread": 3, "mentions": 1 },
     { "id": "C0RELEASES", "kind": "channel", "name": "releases",     "topic": "Deploy notices from Deploybot · humans welcome",      "memberCount": 14, "unread": 1 },
     { "id": "G0LAUNCH",   "kind": "private", "name": "launch-atlas", "topic": "Atlas 2.0 launch war room — 2 Oct",                  "memberCount": 6 },
@@ -133,6 +135,16 @@
       { "match": "palette", "text": "**Summary**\n\nMira shipped palette v3 (primary shifted to a bluer violet for dark mode; neutrals unchanged) and published the Figma tokens. Onboarding proposal B cuts the flow to three steps by moving the plan picker before invites; data and backend both support it, and support asked for a \"Skip for now\" on the invite step. Priya is drafting the new empty states.\n\n**Action items**\n- Mira: add \"Skip for now\" to the invite step.\n- Alex: export the hero illustration at 2x for Yuki." }
     ]
   },
+
+  "workflows": [
+    { "trigger": "Ft0SHIP", "title": "Ship a release", "description": "Ask for a release",
+      "author": "U0DEPLOY",
+      "form": { "title": "Ship a release", "submit": "Submit", "close": "Close", "fields": [
+        { "kind": "text", "label": "Version", "placeholder": "e.g. 2.4.1" },
+        { "kind": "paragraph", "label": "Notes", "optional": true },
+        { "kind": "checkboxes", "label": "Checks", "options": ["Tests pass", "Changelog updated"] } ] } },
+    { "trigger": "Ft0PING", "title": "Ping the team", "author": "U0DEPLOY" }
+  ],
 
   "autoReplies": [
     { "conv": "D0MIRA",   "user": "U0MIRA",  "afterMs": 1500, "typingMs": 2200, "text": "Amazing, thank you! I'll drop it into the Figment doc :sparkles:" },

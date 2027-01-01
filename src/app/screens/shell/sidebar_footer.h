@@ -8,6 +8,9 @@
 // calls are hidden, the eye while everything shows. While background jobs
 // run (model::jobs(): downloads, copies, …) a turning cog sits left of the
 // toggle; hovering it lists them ("%n background task(s) running").
+// Below them, behind a separator, "Show workspaces" (panel-left), ticked
+// while the workspace rail shows; unticking it gives a small screen the
+// rail's room for the conversation.
 #pragma once
 
 #include "app/model/jobs.h"
@@ -15,7 +18,7 @@
 #include "screens/shell/avatars.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 
 namespace shell {
 
@@ -32,16 +35,22 @@ public:
     void refresh(); // my avatar, presence and the toggle from the Store/backend
 
     // The avatar menu's items; unset ones show disabled.
-    std::function<void()>        onManageProfile, onManageStatus;
+    prim::Fn<void()>        onManageProfile, onManageStatus;
     // The zen toggle was clicked; `on` is the new state (already shown).
-    std::function<void(bool on)> onZenToggled;
-    void                         setZenOn(bool on);
-    bool                         zenOn() const { return _zenOn; }
-    void                         toggleZen();
-    ui::Clickable               *zenToggle() const;
+    prim::Fn<void(bool on)> onZenToggled;
+    void                    setZenOn(bool on);
+    bool                    zenOn() const { return _zenOn; }
+    void                    toggleZen();
+    ui::Clickable          *zenToggle() const;
+
+    // The rail item was picked; `shown` is the new state.
+    prim::Fn<void(bool shown)> onRailToggled;
+    void                       setRailShown(bool shown) { _railShown = shown; }
+    bool                       railShown() const { return _railShown; }
+    void                       toggleRail();
 
     // The presence toggle's change failed: the message for the error banner.
-    std::function<void(const std::string &message)> onError;
+    prim::Fn<void(const std::string &message)> onError;
 
     void           showAvatarMenu();
     void           togglePresence();
@@ -70,6 +79,7 @@ private:
     ui::Popup              *_tasksPopup   = nullptr;
     model::Jobs::ObserverId _jobsObserver = 0;
     bool                    _zenOn        = false;
+    bool                    _railShown    = true;
     plat::TimerId           _confirm      = 0; // settle back if the service never answers
 };
 

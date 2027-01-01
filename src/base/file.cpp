@@ -3,6 +3,7 @@
 #include "base/str.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef _WIN32
@@ -14,7 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
+#elif !defined(MSGA_PORT) // a port build: file_port.cpp
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
@@ -162,6 +163,50 @@ bool writeAtomic(std::string_view path, std::string_view data, int mode, bool du
     return ok;
 }
 
+bool PartWriter::openPart() {
+    const HANDLE h = CreateFileW(
+        widePath(_part).c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    _h = reinterpret_cast<intptr_t>(h); // INVALID_HANDLE_VALUE is -1 too
+    return h != INVALID_HANDLE_VALUE;
+}
+
+bool PartWriter::putPart(const char *data, size_t n) {
+    const HANDLE h = reinterpret_cast<HANDLE>(_h);
+    while (n) {
+        DWORD w = 0;
+        if (!WriteFile(h, data, DWORD(std::min<size_t>(n, 1u << 30)), &w, nullptr) || !w)
+            return false;
+        data += w;
+        n -= w;
+    }
+    return true;
+}
+
+bool PartWriter::closePart(bool durable) {
+    if (_h == -1)
+        return false;
+    const HANDLE h  = reinterpret_cast<HANDLE>(_h);
+    bool         ok = !durable || FlushFileBuffers(h);
+    ok              = CloseHandle(h) && ok;
+    _h              = -1;
+    return ok;
+}
+
+bool PartWriter::renamePart() {
+    return MoveFileExW(
+        widePath(_part).c_str(),
+        widePath(_path).c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    );
+}
+
 bool exists(std::string_view path) {
     return GetFileAttributesW(widePath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -276,12 +321,47 @@ std::string absolute(std::string_view path) {
                                                 : std::string(path);
     return join(cwd, path);
 }
-#else
+
+bool isExecutable(std::string_view path) {
+    return exists(path) && !isDir(path);
+}
+#elif !defined(MSGA_PORT)
 namespace {
 bool dotName(const char *n) {
     return n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]));
 }
 } // namespace
+
+bool PartWriter::openPart() {
+    _h = ::open(_part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode_t(_mode));
+    return _h >= 0;
+}
+
+bool PartWriter::putPart(const char *data, size_t n) {
+    while (n) {
+        const ssize_t w = ::write(int(_h), data, n);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        data += w;
+        n -= size_t(w);
+    }
+    return true;
+}
+
+bool PartWriter::closePart(bool durable) {
+    if (_h < 0)
+        return false;
+    bool ok = !durable || ::fsync(int(_h)) == 0;
+    ok      = ::close(int(_h)) == 0 && ok;
+    _h      = -1;
+    return ok;
+}
+
+bool PartWriter::renamePart() {
+    return ::rename(_part.c_str(), _path.c_str()) == 0;
+}
 
 bool overwrite(std::string_view path, std::string_view data) {
     const std::string p(path);
@@ -317,12 +397,26 @@ bool stat(std::string_view path, Stat *out) {
     struct stat       st;
     if (p.empty() || ::stat(p.c_str(), &st) != 0)
         return false;
-    out->isDir = S_ISDIR(st.st_mode);
-    out->size  = out->isDir ? 0 : int64_t(st.st_size);
+    out->isDir  = S_ISDIR(st.st_mode);
+    out->size   = out->isDir ? 0 : int64_t(st.st_size);
+    out->device = uint64_t(st.st_dev);
+    out->inode  = uint64_t(st.st_ino);
 #ifdef __APPLE__
     out->mtimeMicros = int64_t(st.st_mtimespec.tv_sec) * 1000000 + st.st_mtimespec.tv_nsec / 1000;
     out->birthMicros =
         int64_t(st.st_birthtimespec.tv_sec) * 1000000 + st.st_birthtimespec.tv_nsec / 1000;
+#elif defined(__FreeBSD__)
+    out->mtimeMicros = int64_t(st.st_mtim.tv_sec) * 1000000 + st.st_mtim.tv_nsec / 1000;
+    out->birthMicros =
+        st.st_birthtim.tv_sec > 0 // -1 where the file system keeps none
+            ? int64_t(st.st_birthtim.tv_sec) * 1000000 + st.st_birthtim.tv_nsec / 1000
+            : out->mtimeMicros;
+#elif defined(__OpenBSD__)
+    out->mtimeMicros = int64_t(st.st_mtim.tv_sec) * 1000000 + st.st_mtim.tv_nsec / 1000;
+    out->birthMicros =
+        st.__st_birthtim.tv_sec > 0 // FFS2 keeps one; FFS1 and others give 0
+            ? int64_t(st.__st_birthtim.tv_sec) * 1000000 + st.__st_birthtim.tv_nsec / 1000
+            : out->mtimeMicros;
 #else
     out->mtimeMicros = int64_t(st.st_mtim.tv_sec) * 1000000 + st.st_mtim.tv_nsec / 1000;
     out->birthMicros = out->mtimeMicros;
@@ -429,7 +523,70 @@ std::string absolute(std::string_view path) {
         return std::string(path);
     return join(buf, path);
 }
+
+bool isExecutable(std::string_view path) {
+    const std::string p(path);
+    struct stat       st;
+    return ::stat(p.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && ::access(p.c_str(), X_OK) == 0;
+}
+
+std::string realPath(std::string_view path) {
+    if (path.empty())
+        return {};
+    char *real = ::realpath(std::string(path).c_str(), nullptr);
+    if (!real)
+        return {};
+    std::string out(real);
+    std::free(real);
+    return out;
+}
+
+bool makeDir(std::string_view path, int mode) {
+    return ::mkdir(std::string(path).c_str(), mode_t(mode)) == 0;
+}
+
+bool isRealDir(std::string_view path) {
+    struct stat st;
+    return ::lstat(std::string(path).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
 #endif
+
+PartWriter::PartWriter(std::string path, int mode)
+    : _path(std::move(path)), _part(_path + ".part"), _mode(mode) {}
+
+PartWriter::~PartWriter() {
+    if (_done)
+        return;
+    closePart(false);
+    if (_opened)
+        remove(_part);
+}
+
+bool PartWriter::write(const char *data, size_t n) {
+    if (_failed || _done)
+        return false;
+    if (!_opened) {
+        _opened = true;
+        makeDirs(dirName(_part));
+        _failed = !openPart();
+    }
+    _failed = _failed || !putPart(data, n);
+    return !_failed;
+}
+
+bool PartWriter::commit(bool durable) {
+    if (_done)
+        return false;
+    if (!_opened && !write("", 0)) // nothing came: an empty file
+        return false;
+    const bool ok = !_failed && closePart(durable) && renamePart();
+    if (!ok) {
+        closePart(false);
+        remove(_part);
+    }
+    _done = true;
+    return ok;
+}
 
 bool copy(std::string_view from, std::string_view to) {
     // Attachments are small enough to hold once; atomic so a failed copy

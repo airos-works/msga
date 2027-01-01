@@ -3,9 +3,10 @@
 // run()). A Process's output goes to the null device, and the child runs in
 // its own session / process group so the whole tree can be signalled —
 // wrappers like /usr/bin/google-chrome start the real browser and do not
-// forward SIGTERM.
+// forward SIGTERM. Inside a Flatpak sandbox they run on the host (host.h).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -33,10 +34,11 @@ public:
     int     exitStatus() const { return _status; }
 
 private:
-    int64_t _pid    = 0;
-    int     _status = -1;
-#ifdef _WIN32
-    void *_handle = nullptr; // process HANDLE
+    int64_t _pid     = 0;
+    int64_t _hostPid = 0; // in a sandbox: the program's pid on the host (host.h)
+    int     _status  = -1;
+#if defined(_WIN32) || defined(MSGA_PORT)
+    void *_handle = nullptr; // process HANDLE / port_proc *
 #endif
     bool _exited = false;
 };
@@ -50,6 +52,15 @@ struct RunOptions {
     std::vector<std::string> env;   // "NAME=value" set on top of ours; "NAME=" unsets
     bool                     mergeStderr = true; // stderr into `output`; false = discarded
     int                      timeoutMs   = 0;    // > 0: the group is killed then (timedOut)
+    // In a Flatpak sandbox: run `exe` in the sandbox, not on the host (host.h).
+    bool                     here        = false;
+    // For a program that reads a stranger's file (POSIX only). The first two
+    // kill the group as the timeout does (timedOut).
+    const std::atomic<bool> *stop        = nullptr; // set by another thread
+    size_t                   maxOutput   = SIZE_MAX;
+    // > 0: its address space, and timeoutMs as its CPU time too, which holds
+    // even once we are gone (Linux only).
+    size_t                   maxMemory   = 0;
 };
 struct RunResult {
     bool        started  = false; // false: it could not be started at all
@@ -75,7 +86,10 @@ std::vector<std::string> mergedEnv(const std::vector<std::string> &overrides);
 
 // The full path of `name` found on $PATH (Windows: also tries ".exe"); ""
 // when absent. A name containing a separator is checked as is.
+// In a Flatpak sandbox it is looked for on the host (host.h).
 std::string findExecutable(std::string_view name);
+// A file (not a folder) we may execute; on the host in a sandbox.
+bool        isExecutable(const std::string &path);
 // getenv as a string ("" when unset).
 std::string env(const char *name);
 // The user's home directory: $HOME, on Windows %USERPROFILE% with '/'
@@ -88,6 +102,13 @@ std::string homeDir();
 // settings store (secret.h, old_settings.h).
 bool testProcess();
 void markTestProcess();
+
+// A process whose stores are throwaway: a test process, or one marked here
+// (a demo run, whose HOME and XDG dirs are temporary). Its credentials and
+// settings go to the INI file under $XDG_CONFIG_HOME, never the user's
+// keychain or native settings store (secret.h, old_settings.h).
+bool isolatedStorage();
+void markIsolatedStorage();
 
 // The running executable's absolute path ("" when the OS won't say).
 std::string executablePath();

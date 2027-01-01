@@ -13,10 +13,13 @@
 #include "base/time.h"
 #include "screens/settings/settings_dialog.h"
 #include "screens/shell/fuzzy_match.h"
+#include "screens/shell/header.h"
 #include "screens/shell/quick_switcher.h"
 #include "screens/shell/saved_page.h"
 #include "screens/shell/shell.h"
 #include "screens/shell/shell_dialogs.h"
+#include "screens/shell/workflow_form.h"
+#include "screens/shell/composer.h"
 #ifdef MSGA_SELF_UPDATE
 #include "screens/shell/update_bar.h"
 #endif
@@ -58,7 +61,8 @@ void pump(int n = 10) {
 
 template <class F>
 bool until(F done, int ms = 3000) {
-    for (int t = 0; t < ms && !done(); t += 5)
+    const int64_t end = base::monotonicMs() + ms; // pump() can return early
+    while (!done() && base::monotonicMs() < end)
         app().pump(5);
     return done();
 }
@@ -85,7 +89,10 @@ struct Harness {
         backend.setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
         bool done = false;
         backend.connect([&](bool ok, const std::string &) { done = ok; });
-        for (int i = 0; i < 200 && !done; ++i)
+        // By the clock: pump() returns early on every post from a worker
+        // thread, so a count of pumps can run out before the connect.
+        const int64_t end = base::monotonicMs() + 10000;
+        while (!done && base::monotonicMs() < end)
             app().pump(5);
         plat::WindowDesc d;
         d.size        = {1200, 800};
@@ -127,6 +134,24 @@ TEST("fuzzy: subsequences match, in order, any case") {
     CHECK_FALSE(fuzzyScore("generals", "general").has_value());
     CHECK(*fuzzyScore("", "anything") == 0.0);
     CHECK_FALSE(fuzzyScore("a", "").has_value());
+}
+
+TEST("quick switcher: a group DM's score is half a match behind its member's own name") {
+    // Issue #61: a group is named after its members, so a query matching a
+    // person also matches every group they're in -- often more recent,
+    // burying the person's own DM. Half a consecutive match pulls it back.
+    const shell::QuickSwitchName dm{shell::FuzzyText("Mira Okafor"), false, {}};
+    const shell::QuickSwitchName group{shell::FuzzyText("Mira Okafor, Jonas Weber"), true, {}};
+    const std::vector<uint32_t>  q          = shell::fuzzyQuery("mira");
+    const std::optional<double>  dmScore    = shell::quickSwitchScore(dm, q);
+    const std::optional<double>  groupScore = shell::quickSwitchScore(group, q);
+    REQUIRE(dmScore.has_value());
+    REQUIRE(groupScore.has_value());
+    CHECK(*dmScore > *groupScore);
+    CHECK(*dmScore - *groupScore == 0.5);
+
+    // No name yet (not fetched): not something to offer, whatever the query.
+    CHECK_FALSE(shell::quickSwitchScore({}, q).has_value());
 }
 
 TEST("fuzzy: a substring beats a scattered match, word starts beat the middle") {
@@ -481,6 +506,33 @@ TEST("saved messages: an item whose message isn't known asks for it once") {
     CHECK(findIn(page->card(0), "No preview available") != nullptr);
 }
 
+TEST("saved messages: a preview that comes in redoes its own card alone") {
+    Harness       h;
+    const ConvRef general = h.conv("C0GENERAL");
+    const Ts      known   = h.store.conversation(general).messages.front().ts;
+    const Ts      unknown = 1'000'000'000'000'123;
+    h.backend.setSaved(general, known, true);
+    h.store.setSavedItem(general, unknown, true, 0, 5);
+    h.sh->showPage(shell::Shell::Page::Saved);
+    pump();
+    shell::SavedPage *page = h.sh->savedPage();
+    REQUIRE(page->cardCount() == 2);
+    // Hidden: a card this test touched (a new one may take the old address).
+    page->card(0)->setVisible(false);
+    page->card(1)->setVisible(false);
+    model::Message m;
+    m.ts   = unknown;
+    m.user = h.store.me;
+    m.text = "found it later";
+    h.store.setSavedPreview(general, unknown, &m);
+    pump();
+    REQUIRE(page->cardCount() == 2);
+    // One card is new and shows the text; the other is the same view.
+    CHECK(page->card(0)->visible() != page->card(1)->visible());
+    const size_t redone = page->card(0)->visible() ? 0 : 1;
+    CHECK(findIn(page->card(redone), "found it later") != nullptr);
+}
+
 // ── Visit stamps, "Clear state" ─────────────────────────────────────────────
 
 TEST("visited: the stamps round-trip through the settings file") {
@@ -543,9 +595,13 @@ TEST("visited: opening a conversation is saved; the stamps keep it listed after 
     pump();
     CHECK_FALSE(clear->enabled());
     CHECK(h.sh->sidebar().visited().count("D0SAM") == 0);
-    const shell::Settings after = shell::Settings::load(path);
-    for (const auto &[id, at] : after.visitedAt)
-        CHECK(id != "D0SAM");
+    // The file follows off the UI thread.
+    CHECK(until([&] {
+        for (const auto &[id, at] : shell::Settings::load(path).visitedAt)
+            if (id == "D0SAM")
+                return false;
+        return true;
+    }));
     file::remove(path);
     file::remove(dir);
 }
@@ -805,6 +861,10 @@ TEST("composer: the @ list folds each user once and filters in the open list") {
     pump();
     shell::PickList *list = c.pickList();
     REQUIRE(list != nullptr);
+    // The first @ in a channel asks for its members once, and the open list
+    // re-ranks when they come: settled before the keys are counted.
+    const size_t first = c.pickRecomputes();
+    until([&] { return c.pickRecomputes() > first; }, 300);
     const size_t folds = c.mentionFolds();
     CHECK(folds > 0);
     // One keystroke is one look (onChange and onSelectionChange both ask),
@@ -903,8 +963,12 @@ TEST("emoji picker: the search finds what a fold-per-name search finds; recents 
         });
         ep->filter(q);
         REQUIRE(ep->cellCount() == want.size());
-        for (size_t i = 0; i < want.size(); ++i)
-            CHECK_STR(ep->cellName(i), want[i]);
+        std::vector<std::string> got;
+        for (size_t i = 0; i < ep->cellCount(); ++i)
+            got.push_back(ep->cellName(i));
+        std::sort(got.begin(), got.end());
+        std::sort(want.begin(), want.end());
+        CHECK(got == want);
     }
     // "Frequently used": a custom one found by name, a gone one skipped.
     screens::EmojiPicker::restoreState({"zed_caps", "tada", "gone_one"}, 0);
@@ -913,6 +977,39 @@ TEST("emoji picker: the search finds what a fold-per-name search finds; recents 
     CHECK_STR(ep->cellName(0), "zed_caps");
     CHECK_STR(ep->cellName(1), "tada");
     CHECK_STR(ep->sections()[0], "Frequently used");
+    screens::EmojiPicker::restoreState({}, 0);
+    ep->close();
+    pump();
+}
+
+TEST("emoji picker: exact searches and frequent partial matches rank ahead of unused names") {
+    Harness h;
+    h.store.setCustomEmoji("party_parrot", "https://emoji.example/p.png");
+    h.store.setCustomEmoji("party_blob", "https://emoji.example/b.png");
+    screens::EmojiPicker::restoreState(
+        {"party_blob", "party_parrot"},
+        0,
+        {{"party_blob", 2}, {"party_parrot", 12}, {"fire_engine", 30}, {"heart_on_fire", 8}}
+    );
+    auto      *ep    = screens::EmojiPicker::show(*h.win, {400, 700, 20, 20}, h.ctx, nullptr);
+    const auto first = [&](std::string_view query, const char *shortcode) {
+        ep->filter(query);
+        REQUIRE(ep->cellCount() > 0);
+        CHECK_STR(ep->cellName(0), shortcode);
+        CHECK(ep->selected() == 0);
+    };
+    first("party", "party_parrot"); // more uses beats the more recent pick
+    first("FiRe", "fire");          // exact beats a high-use partial match
+    REQUIRE(ep->cellCount() > 2);
+    CHECK_STR(ep->cellName(1), "fire_engine");
+    CHECK_STR(ep->cellName(2), "heart_on_fire");
+    first(" white check mark ", "white_check_mark");
+    first(":wave:", "wave");
+    first(":wav", "wave"); // typed on the way to ":wave:"
+    first("+1", "+1");
+    ep->filter("zzz-no-match");
+    CHECK(ep->cellCount() == 0);
+    CHECK(ep->selected() == -1);
     screens::EmojiPicker::restoreState({}, 0);
     ep->close();
     pump();
@@ -934,8 +1031,139 @@ TEST("pages: hovering sidebar rows reshapes no text") {
         app().platform().testHooks()->injectPointerMove(h.win->native(), {sb.right() + 300, 400});
         app().pump(0);
     };
+    // The fixture's bookmarks arrive a fake round trip after the open and add
+    // the header's Bookmarks tab: on a slow machine that lands mid-sweep.
+    REQUIRE(until([&] { return h.sh->tabs().tab(shell::ConvTabs::kBookmarks)->visible(); }));
     sweep(); // anything shaped lazily on a first hover (none expected) is done
     const size_t n0 = text::layoutBuilds();
     sweep();
     CHECK(text::layoutBuilds() == n0);
+}
+
+// ── Workflows ───────────────────────────────────────────────────────────────
+
+TEST("workflow form: required, numbers and minimum lengths are checked before sending") {
+    using K = model::FormField::Kind;
+    model::Form f;
+    auto        field = [&](K k, bool optional) {
+        model::FormField x;
+        x.kind     = k;
+        x.optional = optional;
+        x.label    = "x";
+        f.fields.push_back(x);
+        return &f.fields.back();
+    };
+    field(K::Text, false);
+    field(K::Paragraph, true)->minLength = 3;
+    field(K::Number, true);
+    field(K::People, false);
+    field(K::Note, false);
+    field(K::Unsupported, true);
+    std::vector<model::FormAnswer> a(f.fields.size());
+    a[0].text = "   "; // spaces only: empty
+    auto p    = shell::formProblems(f, a);
+    CHECK_STR(p[0], "Please fill in this field.");
+    CHECK(p[1].empty() && p[2].empty()); // optional and empty: fine
+    CHECK_STR(p[3], "Please fill in this field.");
+    CHECK(p[4].empty() && p[5].empty());
+    a[0].text = "ok";
+    a[1].text = "ab";
+    a[2].text = "1.5";
+    a[3].ids  = {"U0MIRA"};
+    p         = shell::formProblems(f, a);
+    CHECK(p[0].empty());
+    CHECK_STR(p[1], "Please enter at least 3 characters.");
+    CHECK_STR(p[2], "Please enter a whole number.");
+    CHECK(p[3].empty());
+    f.fields[2].decimal = true;
+    a[1].text           = "abc";
+    p                   = shell::formProblems(f, a);
+    CHECK(p[1].empty() && p[2].empty());
+    CHECK_FALSE(shell::formNeedsSlack(f));
+    f.fields[5].optional = false;
+    CHECK(shell::formNeedsSlack(f));
+}
+
+namespace {
+
+bool postedBy(const Store &st, ConvRef c, const char *user, std::string_view text) {
+    for (const Message &m : st.conversation(c).messages)
+        if (m.user == st.findUser(user) && m.text.find(text) != std::string::npos)
+            return true;
+    return false;
+}
+
+} // namespace
+
+TEST("workflows: the featured bar, the Workflows tab, a form checked, sent and posted") {
+    Harness       h;
+    const ConvRef rel = h.conv("C0RELEASES");
+    REQUIRE(h.backend.capabilities().workflows);
+    h.store.updateConversation(rel, [](Conversation &c) {
+        c.featuredWorkflows = {{"Ft0SHIP", "Ship a release", {}}};
+    });
+    h.sh->open(rel);
+    pump();
+    shell::Composer &comp = h.sh->composer();
+    REQUIRE(until([&] { return comp.workflowBarShown(); }));
+    CHECK(h.sh->tabs().tab(shell::ConvTabs::kWorkflows)->visible());
+    CHECK(findIn(comp.workflowBar(), "Ship a release") != nullptr);
+    CHECK(findIn(comp.workflowBar(), "Send a message") != nullptr);
+    // "Send a message": the editor, the strip above it; × back to the bar.
+    comp.showEditor(true);
+    pump();
+    CHECK_FALSE(comp.workflowBarShown());
+    CHECK(comp.workflowStrip()->visible());
+    comp.showEditor(false);
+    pump();
+    CHECK(comp.workflowBarShown());
+    // A conversation without featured workflows has its editor, no tab.
+    h.sh->open(h.conv("C0ENG"));
+    pump();
+    CHECK_FALSE(comp.workflowBarShown());
+    CHECK_FALSE(h.sh->tabs().tab(shell::ConvTabs::kWorkflows)->visible());
+    h.sh->open(rel);
+    pump();
+    CHECK(comp.workflowBarShown()); // the bar again: "Send a message" wasn't chosen here
+
+    // The tab's menu.
+    const auto items = h.sh->workflowItems();
+    REQUIRE(items.size() == 2);
+    CHECK(items[0].header);
+    CHECK_STR(items[0].label, "Featured");
+    CHECK_STR(items[1].label, "Ship a release");
+
+    // Started: its form.
+    h.sh->startWorkflow("Ft0SHIP");
+    CHECK(h.sh->workflowStarting());
+    ui::Popup *d = nullptr;
+    REQUIRE(until([&] {
+        d = h.win->topPopup();
+        return d && findIn(d, "Submit");
+    }));
+    CHECK_FALSE(h.sh->workflowStarting());
+    auto *submit = static_cast<ui::Button *>(findIn(d, "Submit"));
+    REQUIRE(submit);
+    // Nothing filled in: the required fields say so, nothing goes.
+    submit->onClick();
+    pump();
+    CHECK(findIn(d, "Please fill in this field.") != nullptr);
+    pump(20);
+    CHECK_FALSE(postedBy(h.store, rel, "U0DEPLOY", "Version"));
+    // Filled in: sent, posted, closed.
+    auto *version = static_cast<ui::TextField *>(findIn(d, "e.g. 2.4.1")); // its placeholder
+    REQUIRE(version);
+    version->setText("2.4.1");
+    auto *check = static_cast<ui::CheckBox *>(findIn(d, "Tests pass"));
+    REQUIRE(check);
+    check->setChecked(true);
+    submit->onClick();
+    REQUIRE(until([&] { return postedBy(h.store, rel, "U0DEPLOY", "2.4.1"); }));
+    CHECK(postedBy(h.store, rel, "U0DEPLOY", "*Checks*\nTests pass"));
+    REQUIRE(until([&] { return h.win->topPopup() != d; }));
+
+    // One without a form just runs.
+    h.sh->startWorkflow("Ft0PING");
+    REQUIRE(until([&] { return postedBy(h.store, rel, "U0DEPLOY", "Ping the team"); }));
+    CHECK(h.win->topPopup() == nullptr);
 }

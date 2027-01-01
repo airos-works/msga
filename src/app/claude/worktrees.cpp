@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 namespace claude {
 namespace {
@@ -25,12 +27,8 @@ std::string cleaned(std::string_view path) {
 // Paths compared as the file system does: resolved where they exist.
 std::string comparable(std::string_view path) {
 #ifndef _WIN32
-    if (!path.empty())
-        if (char *real = ::realpath(std::string(path).c_str(), nullptr)) {
-            std::string out(real);
-            std::free(real);
-            return out;
-        }
+    if (std::string real = file::realPath(path); !real.empty())
+        return real;
 #endif
     return cleaned(path);
 }
@@ -86,9 +84,7 @@ const std::string &gitExe() {
 }
 
 void runGit(
-    plat::App                                        &app,
-    std::vector<std::string>                          args,
-    std::function<void(int code, std::string output)> done
+    plat::App &app, std::vector<std::string> args, prim::Fn<void(int code, std::string output)> done
 ) {
     base::RunOptions opts;
     opts.mergeStderr = false; // unread
@@ -99,12 +95,12 @@ void runGit(
 }
 
 struct Reap {
-    plat::App                                    *app = nullptr;
-    std::vector<WorktreeRef>                      refs;
-    size_t                                        next = 0;
-    std::function<bool(const std::string &)>      inUse;
-    std::function<void(std::vector<std::string>)> done;
-    std::vector<std::string>                      notDeleted;
+    plat::App                               *app = nullptr;
+    std::vector<WorktreeRef>                 refs;
+    size_t                                   next = 0;
+    prim::Fn<bool(const std::string &)>      inUse;
+    prim::Fn<void(std::vector<std::string>)> done;
+    std::vector<std::string>                 notDeleted;
 };
 using ReapPtr = std::shared_ptr<Reap>;
 using List    = std::vector<WorktreeEntry>;
@@ -271,7 +267,7 @@ std::vector<WorktreeRef> worktreesOfTranscript(const std::string &transcriptPath
     const std::string subagents = Paths::subagentsDir(cleanPath(file::absolute(transcriptPath)));
     std::vector<file::DirEntry> metas;
     file::listDir(subagents, &metas);
-    std::sort(metas.begin(), metas.end(), [](const file::DirEntry &a, const file::DirEntry &b) {
+    prim::sort(metas.begin(), metas.end(), [](const file::DirEntry &a, const file::DirEntry &b) {
         return a.name < b.name;
     });
     for (const file::DirEntry &m : metas) {
@@ -299,6 +295,26 @@ bool pathWithin(std::string_view path, std::string_view dir) {
             return true;
     }
     return false;
+}
+
+std::string projectFolderOf(const std::string &missing, const std::vector<WorktreeRef> &recorded) {
+    if (missing.empty() || file::isDir(missing))
+        return missing;
+    for (const WorktreeRef &ref : recorded)
+        if (!ref.origin.empty() && pathWithin(missing, ref.path) && file::isDir(ref.origin))
+            return ref.origin;
+    std::string p = missing;
+    for (;;) {
+        size_t at = p.rfind("/.claude/worktrees/");
+        if (const size_t win = p.rfind("\\.claude\\worktrees\\");
+            win != std::string::npos && (at == std::string::npos || win > at))
+            at = win;
+        if (at == std::string::npos || at == 0)
+            return {};
+        p.resize(at);
+        if (file::isDir(p))
+            return p;
+    }
 }
 
 bool worktreeInUse(const Paths &paths, std::string_view path) {
@@ -330,10 +346,10 @@ std::vector<WorktreeEntry> parseWorktreeList(std::string_view porcelain) {
 }
 
 void reapWorktrees(
-    plat::App                                               &app,
-    std::vector<WorktreeRef>                                 refs,
-    std::function<bool(const std::string &path)>             inUse,
-    std::function<void(std::vector<std::string> notDeleted)> done
+    plat::App                                          &app,
+    std::vector<WorktreeRef>                            refs,
+    prim::Fn<bool(const std::string &path)>             inUse,
+    prim::Fn<void(std::vector<std::string> notDeleted)> done
 ) {
     auto r   = std::make_shared<Reap>();
     r->app   = &app;

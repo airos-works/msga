@@ -19,7 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,9 +40,16 @@ using namespace claude;
 //                 of the prompt box (keys then go to question-keys.log): ↑/↓
 //                 move "❯" over its options, Enter picks one — written to
 //                 answered.log — and the question goes (attach-mode emptied);
+//                 "account": the same with the account question instead
+//                 (options without numbers, as 2.1.352 draws them); its
+//                 "Copy to …" asks on (attach-mode "account-copy"): Continue
+//                 (answered "continue") or Go Back ("back", to "account");
 //                 "sticky": after Enter the box goes on showing the prompt
 //                 (whatever Claude Code draws while it queues one);
-//                 "hint": after Enter the box shows a queued-prompt hint
+//                 "hint": after Enter the box shows a queued-prompt hint;
+//                 "queue": Enter only queues the prompt, as mid-turn: the
+//                 transcript gets the queue's record, no prompt, no answer;
+//                 "swallow": Enter leaves nothing in the transcript at all
 //   typed.log     every prompt submitted, one per line ("\n" as "\\n")
 // When the job's state.json names its transcript (linkScanPath), Enter also
 // writes the prompt and an answer ("echo <text>") there: what the backend
@@ -63,7 +70,13 @@ std::string shown; // what the box shows instead of the input ("sticky", "hint")
 int         spin = 0;
 int         pick = 1; // the question's option "❯" is on
 
-const char *const kOptions[] = {"Yes", "Yes, and don't ask again for rm commands", "No"};
+const char *const kOptions[]        = {"Yes", "Yes, and don't ask again for rm commands", "No"};
+const char *const kAccountOptions[] = {
+    "Exit Claude Code",
+    "Change login",
+    "Copy to b@two.example (Two) and continue",
+    "Continue, and don't ask again for a@one.example (One) \xe2\x86\x92 b@two.example (Two)",
+};
 
 std::string readText(const std::string &path) {
     std::string s;
@@ -83,8 +96,20 @@ bool mode(const char *name) {
     return readText(home + "/attach-mode").rfind(name, 0) == 0;
 }
 
+bool account() {
+    return mode("account");
+}
+
 bool question() {
-    return mode("question");
+    return mode("question") || account();
+}
+
+bool copying() {
+    return mode("account-copy");
+}
+
+int optionCount() {
+    return copying() ? 2 : account() ? 4 : 3;
 }
 
 void out(const std::string &s) {
@@ -102,6 +127,32 @@ void draw() {
     std::string rule;
     for (int i = 0; i < 60; ++i)
         rule += "\xe2\x94\x80"; // ─
+    if (account()) {
+        std::string top;
+        for (int i = 0; i < 60; ++i)
+            top += "\xe2\x96\x94"; // ▔
+        s += "\x1b[10;1H" + top;
+        if (copying()) {
+            s += "\x1b[11;1H  Copy this session to b@two.example (Two)?";
+            s += "\x1b[13;1H  Continuing this conversation in a new account shares its history.";
+            s += std::string("\x1b[15;1H  ") + (pick == 1 ? "\xe2\x9d\xaf " : "  ") + "Continue";
+            s += std::string("\x1b[16;1H  ") + (pick == 2 ? "\xe2\x9d\xaf " : "  ") + "Go Back";
+            s += "\x1b[19;1H  enter to confirm \xc2\xb7 esc to cancel";
+            s += "\x1b[" + std::to_string(14 + pick) + ";3H\x1b[?25h";
+            out(s);
+            return;
+        }
+        s += "\x1b[11;1H  This session belongs to another account";
+        s += "\x1b[13;1H  Started as    a@one.example (One)";
+        s += "\x1b[14;1H  Logged in as  b@two.example (Two)";
+        for (int i = 0; i < 4; ++i)
+            s += "\x1b[" + std::to_string(16 + i) + ";1H  " +
+                 (i + 1 == pick ? "\xe2\x9d\xaf " : "  ") + kAccountOptions[i];
+        s += "\x1b[21;1H  enter to confirm \xc2\xb7 esc to exit";
+        s += "\x1b[" + std::to_string(15 + pick) + ";3H\x1b[?25h";
+        out(s);
+        return;
+    }
     if (question()) {
         s += "\x1b[10;1H" + rule;
         s += "\x1b[11;1H Bash command";
@@ -160,7 +211,13 @@ void submit() {
     for (const char c : input)
         logged += c == '\n' ? std::string("\\n") : std::string(1, c);
     appendText(home + "/typed.log", logged + "\n");
-    if (!transcript.empty()) {
+    if (mode("queue")) {
+        appendText(
+            transcript,
+            R"({"type":"queue-operation","operation":"enqueue","content":)" + jsonString(input) +
+                "}\n"
+        );
+    } else if (!transcript.empty() && !mode("swallow")) {
         static int        n  = 0;
         const std::string id = std::to_string(::getpid()) + "-" + std::to_string(++n);
         appendText(
@@ -196,6 +253,8 @@ int run(const std::string &shortId) {
     out("Attaching\xe2\x80\xa6\r\n");
     ::usleep(200'000);
     out("\x1b[?1049h");
+    if (copying())
+        pick = 2; // "Go Back", as Claude Code starts it
     draw();
 
     std::string pending; // bytes of an escape sequence or paste not complete yet
@@ -221,11 +280,18 @@ int run(const std::string &shortId) {
                 if (pending.compare(at, 3, "\x1b[A") == 0)
                     pick = pick > 1 ? pick - 1 : pick;
                 else if (pending.compare(at, 3, "\x1b[B") == 0)
-                    pick = pick < 3 ? pick + 1 : pick;
+                    pick = pick < optionCount() ? pick + 1 : pick;
                 else if (pending[at] == '\r') {
-                    appendText(home + "/answered.log", std::to_string(pick) + "\n");
-                    file::overwrite(home + "/attach-mode", "");
-                    pick = 1;
+                    std::string next; // the mode after it
+                    if (copying()) {
+                        appendText(home + "/answered.log", pick == 1 ? "continue\n" : "back\n");
+                        next = pick == 1 ? "" : "account";
+                    } else {
+                        appendText(home + "/answered.log", std::to_string(pick) + "\n");
+                        next = account() && pick == 3 ? "account-copy" : "";
+                    }
+                    file::overwrite(home + "/attach-mode", next);
+                    pick = next == "account-copy" ? 2 : 1;
                 }
             }
             pending.clear();
@@ -310,7 +376,7 @@ TestApp headlessApp() {
     return app;
 }
 
-bool waitFor(plat::App &app, const std::function<bool()> &pred, int ms = 5000) {
+bool waitFor(plat::App &app, const prim::Fn<bool()> &pred, int ms = 5000) {
     const int64_t until = base::monotonicMs() + ms;
     while (!pred() && base::monotonicMs() < until)
         app.pump(10);
@@ -485,6 +551,62 @@ TEST("terminal: the screen shows when Claude Code's prompt takes typing") {
         CHECK(str_starts(q->text, "Bash command Stop test servers"));
     }
     {
+        // The account question, as 2.1.352 draws it for a session begun on
+        // another account (2026-12-18): no numbers, under "▔▔▔", over "enter
+        // to confirm". Its options are numbered by place.
+        VtScreen s(50, 200);
+        s.feed(
+            "\x1b[H\x1b[2J\x1b[2;1H❯ yes, merge it and watch the run"
+            "\x1b[37;1H✻ Brewed for 27s · done 2:16 PM\x1b[38;1H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔"
+            "\x1b[39;1H  This session belongs to another account"
+            "\x1b[41;1H  Started as    a@one.example (One)"
+            "\x1b[42;1H  Logged in as  b@two.example (Two)"
+            "\x1b[44;1H  ❯ Exit Claude Code\x1b[45;1H    Change login"
+            "\x1b[46;1H    Copy to b@two.example (Two) and continue"
+            "\x1b[47;1H    Continue, and don't ask again for a@one.example (One) → "
+            "b@two.example (Two)"
+            "\x1b[50;1H  enter to confirm · esc to exit\x1b[44;3H"
+        );
+        const auto q = findPermissionQuestion(s);
+        REQUIRE(q);
+        REQUIRE(q->options.size() == 4);
+        CHECK(q->selected == 1);
+        CHECK_STR(q->options[0].label, "Exit Claude Code");
+        CHECK(q->options[2].number == 3);
+        CHECK_STR(q->options[2].label, "Copy to b@two.example (Two) and continue");
+        CHECK_STR(
+            q->text,
+            "This session belongs to another account\nStarted as a@one.example (One)\n"
+            "Logged in as b@two.example (Two)"
+        );
+        CHECK(questionIsFor("approve an account · open this session", *q));
+        // "❯" moved down (by the arrow keys msga sends): the same options.
+        VtScreen moved(50, 200);
+        moved.feed(
+            "\x1b[H\x1b[2J\x1b[38;1H▔▔▔▔▔▔\x1b[39;1H  This session belongs to another account"
+            "\x1b[44;1H    Exit Claude Code\x1b[45;1H    Change login"
+            "\x1b[46;1H  ❯ Copy to b@two.example (Two) and continue"
+            "\x1b[48;1H  enter to confirm · esc to exit"
+        );
+        const auto m = findPermissionQuestion(moved);
+        REQUIRE(m);
+        REQUIRE(m->options.size() == 3);
+        CHECK(m->selected == 3);
+        // Text that isn't the lowest line, or a single option: no question.
+        VtScreen later(50, 200);
+        later.feed(
+            "\x1b[H\x1b[2J\x1b[39;1H  Which?\x1b[44;1H  ❯ One\x1b[45;1H    Two"
+            "\x1b[48;1H  enter to confirm · esc to exit\x1b[49;1H● more output"
+        );
+        CHECK_FALSE(findPermissionQuestion(later));
+        VtScreen single(50, 200);
+        single.feed(
+            "\x1b[H\x1b[2J\x1b[39;1H  Which?\x1b[44;1H  ❯ One"
+            "\x1b[48;1H  enter to confirm · esc to exit"
+        );
+        CHECK_FALSE(findPermissionQuestion(single));
+    }
+    {
         // The prompt box, or a numbered list in an answer: no question.
         VtScreen box(50, 160);
         box.feed(idleFrame());
@@ -654,12 +776,20 @@ TEST("terminal: terminate ends a program, and one that ignores SIGTERM too") {
         CHECK(base::monotonicMs() - t >= 1500); // SIGKILL, 2 s after the SIGTERM
     }
     {
-        // A program that isn't there: the terminal shows nothing and closes.
+        // A program that isn't there: the terminal shows nothing and closes
+        // (a port's spawn may say so at once instead).
         Pty  pty(*app);
-        bool finished  = false;
-        pty.onFinished = [&] { finished = true; };
-        REQUIRE(pty.start("/nonexistent/attach", {}, {}, 24, 80));
-        CHECK(waitFor(*app, [&] { return finished; }));
+        bool finished      = false;
+        pty.onFinished     = [&] { finished = true; };
+        const bool started = pty.start("/nonexistent/attach", {}, {}, 24, 80);
+#ifdef MSGA_PORT
+        if (!started)
+            CHECK_FALSE(pty.errorString().empty());
+        else
+#else
+        REQUIRE(started);
+#endif
+            CHECK(waitFor(*app, [&] { return finished; }));
     }
     {
         // Destroyed while it runs: the program goes, no callback comes after.
@@ -807,7 +937,7 @@ TEST("terminal: a permission question is read, then answered by its option") {
         std::optional<PermissionQuestion>    question;
         std::string                          detail;
     };
-    auto run = [&](std::function<std::shared_ptr<AttachAnswer>(AttachAnswer::Result)> start) {
+    auto run = [&](prim::Fn<std::shared_ptr<AttachAnswer>(AttachAnswer::Result)> start) {
         auto                        r = std::make_shared<Result>();
         std::weak_ptr<AttachAnswer> weak =
             start([r](AttachAnswer::Outcome o, std::optional<PermissionQuestion> q, std::string d) {

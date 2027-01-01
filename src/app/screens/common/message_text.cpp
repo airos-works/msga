@@ -3,6 +3,8 @@
 #include "app/mrkdwn/emoji.h"
 #include "app/mrkdwn/link_labels.h"
 #include "base/file.h"
+#include "base/i18n.h"
+#include "base/str.h"
 
 #include <algorithm>
 #include <vector>
@@ -88,6 +90,24 @@ std::string plainText(const model::Store &store, std::string_view text, bool ful
     return out;
 }
 
+std::vector<std::string>
+attachmentTexts(const model::Store &store, const model::Attachment &a, bool fullUrls) {
+    std::vector<std::string> parts;
+    auto                     add = [&](std::string_view mrkdwn) {
+        std::string t(str::trim(plainText(store, mrkdwn, fullUrls)));
+        if (!t.empty())
+            parts.push_back(std::move(t));
+    };
+    add(a.pretext);
+    add(a.title);
+    add(a.text);
+    for (const model::AttachmentField &f : a.fields)
+        add(str::concat({f.title, ": ", f.value}));
+    for (const model::Block &b : a.blocks)
+        add(b.text);
+    return parts;
+}
+
 std::string firstLink(std::string_view text) {
     const mrkdwn::Rich r = mrkdwn::parse(text);
     for (const mrkdwn::Entity &e : r.entities) {
@@ -105,6 +125,11 @@ std::string firstLink(std::string_view text) {
 
 std::string fileUrl(const std::string &path) {
     return path.find("://") != std::string::npos ? path : file::toFileUrl(path);
+}
+
+std::string repliesText(int64_t n) {
+    return n == 1 ? std::string(i18n::tr("1 reply"))
+                  : i18n::arg(i18n::tr("%1 replies"), str::number(n));
 }
 
 } // namespace screens

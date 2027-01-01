@@ -10,10 +10,10 @@ target_link_libraries(plat PUBLIC be bnetapi network tracker translation)
 # The Be API dynamic_casts the handlers, views and windows it is given:
 # classes derived from its own need their type info, which plat's
 # -fno-rtti (PLAT_NO_EXCEPTIONS) would leave out.
-# common.cpp holds plat::App's key function, so its type info too (the
+# dir_watch.cpp holds plat::App's key function, so its type info too (the
 # backend's App classes derive from it).
 set_source_files_properties(src/haiku/haiku_app.cpp src/haiku/haiku_window.cpp
-    src/core/common.cpp PROPERTIES COMPILE_OPTIONS "-frtti")
+    src/core/dir_watch.cpp PROPERTIES COMPILE_OPTIONS "-frtti")
 
 # The tray icon: a Deskbar add-on (deskbar_tray.cpp), loaded into Deskbar's
 # own team, so a library of its own linking libbe alone. The package installs

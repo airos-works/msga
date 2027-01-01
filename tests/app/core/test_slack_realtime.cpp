@@ -179,6 +179,35 @@ struct Env {
     ConvRef conv(const char *id) const { return store.findConversation(id); }
 };
 
+// The newest open RTM socket's id ("" if none).
+std::string openRtm() {
+    json::Document d;
+    d.parse(ctl("GET", "/_ctl/ws").body, nullptr);
+    std::string id;
+    for (json::Value c : d.root())
+        if (c["open"].boolean() && c["conn"].str().substr(0, 4) == "rtm-")
+            id = std::string(c["conn"].str());
+    return id;
+}
+
+// A server frame on the newest open RTM socket.
+void sendRtm(std::string_view frame) {
+    std::string body = R"({"conn":")" + openRtm() + R"(","text":)";
+    json::escapeString(body, frame);
+    body += '}';
+    ctl("POST", "/_ctl/ws/send", std::move(body));
+}
+
+// ws:rtm frames whose text contains `needle`.
+int rtmFrames(std::string_view needle) {
+    const Log l;
+    int       n = 0;
+    for (json::Value r : l.doc.root())
+        n += r["method"].str() == "ws:rtm" &&
+             r["form"]["text"].str().find(needle) != std::string_view::npos;
+    return n;
+}
+
 bool haveServer() {
     if (!fakeslack::server().empty())
         return true;
@@ -271,10 +300,43 @@ TEST("slack realtime: a reply to a thread I started is followed, its root unload
     CHECK(!e.be->threadFollowed(c, model::parseTs("1800000000.000060")));
 }
 
+// The channel's copy of a thread reply keeps its root ("Replied to a thread:
+// …") through an edit, which replaces the rest of it.
+TEST("slack realtime: an edit keeps a reply also sent to the channel on its root") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef  c    = e.conv("C1");
+    const Ts       root = model::parseTs("1800000000.000100");
+    const Ts       ts   = model::parseTs("1800000000.000800");
+    model::Message copy;
+    copy.ts                     = ts;
+    copy.text                   = "v1";
+    copy.extras().subtype       = "thread_broadcast";
+    copy.extras().broadcastRoot = root;
+    e.store.addMessage(c, std::move(copy));
+    REQUIRE(push(envelope(
+        "bc-1",
+        R"({"type":"message","subtype":"message_changed","channel":"C1","message":{"type":"message",)"
+        R"("subtype":"thread_broadcast","user":"UMIRA","text":"v2","ts":"1800000000.000800",)"
+        R"("thread_ts":"1800000000.000100","edited":{"ts":"1"}}})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, ts)->text == "v2"; }));
+    const model::Message *m = e.store.findMessage(c, ts);
+    CHECK(m->threadTs == 0); // still in the channel's list
+    REQUIRE(m->extra);
+    CHECK(m->extra->broadcastRoot == root);
+}
+
 TEST("slack realtime: edits, deletions, reactions, presence, users and marks") {
     if (!haveServer())
         return;
     Env e;
+    // The presence poll agrees with the pushed presence_change below: on a
+    // slow machine its answer can land after the event and win.
+    set(R"({"users.getPresence": {"ok": true, "presence": "active", "online": true}})");
     REQUIRE(e.connect());
     REQUIRE(e.live());
     const ConvRef c  = e.conv("C1");
@@ -392,6 +454,28 @@ TEST("slack realtime: new channels and group DMs join the list; foreign events d
     )));
     pumpFor(200);
     CHECK(count("conversations.info") == infos + 1);
+}
+
+TEST("slack realtime: a message opens a closed DM again") {
+    if (!haveServer())
+        return;
+    Env e(false, true, {}, R"({"conversations.close": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef d = e.conv("D1");
+    REQUIRE(d != kNoConv);
+    REQUIRE(e.store.conversation(d).member);
+    e.be->leave(d); // "Close conversation": conversations.close
+    CHECK_FALSE(e.store.conversation(d).member);
+    REQUIRE(pumpUntil([&] { return count("conversations.close") == 1; }));
+    pumpFor(100);
+    REQUIRE(!e.store.conversation(d).member); // Slack closed it
+    REQUIRE(push(envelope(
+        "env-dm",
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"back","ts":"1800000000.000700"})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(d, model::parseTs("1800000000.000700")); }));
+    CHECK(e.store.conversation(d).member);
 }
 
 TEST("slack realtime: a disconnect warning brings up an overlapping replacement") {
@@ -867,6 +951,120 @@ TEST("slack realtime: the presence link reconnects without pongs and idles while
     CHECK_FALSE(rtm->connected());
     e.be->noteUserActivity();
     REQUIRE(pumpUntil([&] { return e.be->presenceLink() == Link::Active; }));
+}
+
+TEST("slack realtime: the presence link streams Slack Connect partners' presence") {
+    if (!haveServer())
+        return;
+    // UEXT is a Slack Connect DM partner: not in users.list, and
+    // users.getPresence answers user_not_found for them.
+    Env e(true, false, {}, R"({
+     "users.conversations": {"ok": true, "channels": [
+         {"id": "C1", "name": "general", "is_channel": true, "is_member": true},
+         {"id": "D1", "is_im": true, "user": "UMIRA"},
+         {"id": "D2", "is_im": true, "user": "UEXT"}],
+       "response_metadata": {"next_cursor": ""}},
+     "users.info?user=UEXT": {"ok": true, "user": {"id": "UEXT", "name": "ext",
+         "profile": {"real_name": "Ext Partner"}}},
+     "users.getPresence?user=UEXT": {"ok": false, "error": "user_not_found"}
+    })");
+    REQUIRE(e.connect());
+    e.be->setPresenceMode(Mode::WhileRunning);
+    REQUIRE(pumpUntil([&] { return e.be->presenceLink() == Link::Active; }));
+    // The full set, the external partner only (Mira answers getPresence).
+    REQUIRE(pumpUntil([&] { return rtmFrames(R"("presence_sub")") > 0; }, 5000));
+    CHECK(rtmFrames(R"({"type":"presence_sub","ids":["UEXT"]})") == 1);
+    // Their presence_change, single and batched.
+    const model::UserRef ext = e.store.findUser("UEXT");
+    REQUIRE(ext != model::kNoUser);
+    CHECK_FALSE(e.store.user(ext).active);
+    sendRtm(R"({"type":"presence_change","user":"UEXT","presence":"active"})");
+    REQUIRE(pumpUntil([&] { return e.store.user(ext).active; }));
+    sendRtm(R"({"type":"presence_change","users":["UEXT"],"presence":"away"})");
+    REQUIRE(pumpUntil([&] { return !e.store.user(ext).active; }));
+    // Unchanged set: not re-sent per presence round.
+    pumpFor(1500);
+    CHECK(rtmFrames(R"("presence_sub")") == 1);
+    // A new socket subscribes to nobody: the set goes again after its hello.
+    ctl("POST", "/_ctl/ws/close", R"({"conn":")" + openRtm() + R"(","code":1001})");
+    REQUIRE(pumpUntil([&] { return rtmFrames(R"("presence_sub")") == 2; }, 5000));
+}
+
+TEST("slack realtime: a message frame on the presence link polls its conversation at once") {
+    if (!haveServer())
+        return;
+    // A session workspace: message delivery is polling, but the presence
+    // socket already receives every message event — it brings the poll
+    // forward instead of waiting out the cadence.
+    Env e(true, false);
+    REQUIRE(e.connect());
+    e.be->setPresenceMode(Mode::WhileRunning);
+    REQUIRE(pumpUntil([&] { return e.be->presenceLink() == Link::Active; }));
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    e.be->setActiveConversation(c, 0);
+    // Hidden window: the tick's own poll of the open chat is a minute out
+    // (600 ms at this suite's speed), so a poll inside that window is the
+    // frame's doing.
+    e.be->setWindowVisible(false);
+    auto histCount = [](const char *channel) {
+        const Log l;
+        int       n = 0;
+        for (json::Value r : l.doc.root())
+            n += r["method"].str() == "conversations.history" &&
+                 r["form"]["channel"].str() == channel;
+        return n;
+    };
+    // Prime: one poll lands, so the next tick poll is a full gap away.
+    const int primed = histCount("C1");
+    REQUIRE(pumpUntil([&] { return histCount("C1") > primed; }, 3000));
+    set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000400.000000", "user": "UMIRA",
+               "text": "over the socket"}]}})");
+    const int before = histCount("C1");
+    sendRtm(
+        R"({"type":"message","channel":"C1","user":"UMIRA","ts":"1700000400.000000","text":"over the socket"})"
+    );
+    REQUIRE(pumpUntil([&] { return histCount("C1") > before; }, 300));
+    REQUIRE(pumpUntil(
+        [&] { return e.store.findMessage(c, model::parseTs("1700000400.000000")) != nullptr; }, 3000
+    ));
+    // A frame for a conversation we don't have polls nothing.
+    const int known = histCount("C1");
+    sendRtm(
+        R"({"type":"message","channel":"C404","user":"UMIRA","ts":"1700000500.000000","text":"boo"})"
+    );
+    pumpFor(250);
+    CHECK(histCount("C1") == known);
+}
+
+TEST("slack realtime: the presence link keeps teammates' statuses current (issue #272)") {
+    if (!haveServer())
+        return;
+    // A session workspace: no Socket Mode, so the RTM link is the only push.
+    Env e(true, false);
+    REQUIRE(e.connect());
+    e.be->setPresenceMode(Mode::WhileRunning);
+    REQUIRE(pumpUntil([&] { return e.be->presenceLink() == Link::Active; }));
+    const model::UserRef mira = e.store.findUser("UMIRA");
+    REQUIRE(mira != model::kNoUser);
+    sendRtm(
+        R"({"type":"user_status_changed","user":{"id":"UMIRA","name":"mira","profile":{"real_name":"Mira","status_text":"Lunch","status_emoji":":taco:"}}})"
+    );
+    REQUIRE(pumpUntil([&] { return e.store.user(mira).statusText == "Lunch"; }));
+    CHECK(e.store.user(mira).statusEmoji == "taco");
+    // Cleared elsewhere: a user_change without a status.
+    sendRtm(
+        R"({"type":"user_change","user":{"id":"UMIRA","name":"mira","profile":{"real_name":"Mira"}}})"
+    );
+    REQUIRE(pumpUntil([&] { return e.store.user(mira).statusText.empty(); }));
+    CHECK(e.store.user(mira).statusEmoji.empty());
+    // Someone we don't hold isn't interned.
+    sendRtm(
+        R"({"type":"user_change","user":{"id":"UNOBODY","name":"x","profile":{"real_name":"X"}}})"
+    );
+    pumpFor(300);
+    CHECK(e.store.findUser("UNOBODY") == model::kNoUser);
 }
 
 TEST("slack realtime: rtm.connect refusing the token makes the link unavailable") {

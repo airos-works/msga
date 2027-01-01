@@ -7,6 +7,8 @@
 #include "base/time.h"
 #include "plat/testing.h"
 #include "screens/shell/composer.h"
+#include "screens/shell/header.h"
+#include "screens/shell/header_jobs.h"
 #include "screens/shell/shell.h"
 #include "screens/shell/sidebar_footer.h"
 #include "screens/shell/typing_indicator.h"
@@ -18,6 +20,7 @@
 #include "app/screens/messages/thread_panel.h"
 #endif
 
+#include "prim/fn.h"
 #include <memory>
 
 using namespace model;
@@ -60,12 +63,15 @@ struct AgentFake : fake::FakeBackend {
         ++asked;
         return cmds;
     }
-    uint64_t commandsRevision(ConvRef) override { return cmdsRev; }
-    LocalResult
-    runLocalCommand(ConvRef c, Ts thread, const std::string &name, const std::string &) override {
+    uint64_t    commandsRevision(ConvRef) override { return cmdsRev; }
+    LocalResult runLocalCommand(
+        ConvRef c, Ts thread, const std::string &name, const std::string &, FormDone formDone
+    ) override {
         ran.push_back(name);
         ranIn       = c;
         ranInThread = thread;
+        if (formDone)
+            formDone({}, {}); // this fake never opens a form
         LocalResult r;
         if (name == "status")
             r.status = {{"Version", "2.1.0"}, {"Folder", "~/src/msga"}};
@@ -122,7 +128,10 @@ struct Harness {
         backend.setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
         bool done = false;
         backend.connect([&](bool ok, const std::string &) { done = ok; });
-        for (int i = 0; i < 200 && !done; ++i)
+        // By the clock: pump() returns early on every post from a worker
+        // thread, so a count of pumps can run out before the connect.
+        const int64_t end = base::monotonicMs() + 10000;
+        while (!done && base::monotonicMs() < end)
             app().pump(5);
         plat::WindowDesc d;
         d.size          = {1200, 800};
@@ -244,6 +253,31 @@ TEST("prompt history: Ctrl+R searches it, Enter takes one into the editor") {
     h.key(K::Escape);
     CHECK(c.historySearch() == nullptr);
     CHECK_STR(c.edit().text(), "first prompt");
+}
+
+// "/co" typed before Claude Code's commands came (msga's own only): the
+// list shows /compact the moment they do, with nothing typed since.
+TEST("slash commands: the list follows commands that arrive while typing") {
+    Harness    h;
+    auto      &c   = h.sh->composer();
+    const auto all = h.backend.cmds;
+    h.backend.cmds.pop_back(); // /compact
+    ++h.backend.cmdsRev;
+    c.edit().focus();
+    c.edit().insertText("/co");
+    pump();
+    CHECK(c.pickList() == nullptr); // nothing by that name yet
+    h.backend.cmds = all;
+    ++h.backend.cmdsRev;
+    h.sh->commandsChanged("other"); // another workspace's: not this composer's
+    pump();
+    CHECK(c.pickList() == nullptr);
+    h.sh->commandsChanged(std::string());
+    pump();
+    REQUIRE(c.pickList() != nullptr);
+    REQUIRE(c.pickList()->count() == 1);
+    CHECK_STR(c.pickList()->item(0).title, "/compact");
+    CHECK_STR(c.edit().text(), "/co");
 }
 
 TEST("slash commands: the list at the start, local ones run, the rest are sent") {
@@ -445,8 +479,362 @@ TEST("message buttons: drawn under the message, a press goes to the backend") {
     });
     screens::MessageList ml(h.ctx);
     ml.showConversation(h.dm);
-    ml.pressButton(ts, "option:2", {10, 10});
+    ml.pressButton(ts, h.store.findMessage(h.dm, ts)->extra->buttons[1], {10, 10});
     pump();
     CHECK_STR(h.backend.pressed, "option:2");
 }
+
+namespace {
+bool until(const prim::Fn<bool()> &done, int ms = 3000) {
+    const int64_t end = base::monotonicMs() + ms;
+    while (!done()) {
+        if (base::monotonicMs() > end)
+            return false;
+        app().pump(5);
+    }
+    return true;
+}
+
+// The view whose accessible name is `name`.
+ui::View *labelled(ui::View *v, std::string_view name) {
+    if (v->accessibleName() == name)
+        return v;
+    for (size_t i = 0; i < v->childCount(); ++i)
+        if (ui::View *f = labelled(v->child(i), name))
+            return f;
+    return nullptr;
+}
+
+// The message button labelled `label`: its label's parent.
+// Every caller matches a label whose parent is a real Clickable (a link
+// button, the "Call" fold) — never one of the plain informational labels
+// in the card, which labelled() (above) covers instead.
+ui::Clickable *buttonLabelled(ui::View *v, std::string_view label) {
+    if (v->accessibleName() == label && v->parent())
+        return static_cast<ui::Clickable *>(v->parent());
+    for (size_t i = 0; i < v->childCount(); ++i)
+        if (ui::Clickable *f = buttonLabelled(v->child(i), label))
+            return f;
+    return nullptr;
+}
+} // namespace
+
+TEST("message buttons: a link button opens its own URL, even without an id") {
+    Harness h;
+    auto   &msgs = h.store.conversation(h.dm).messages;
+    REQUIRE(!msgs.empty());
+    const Ts ts = msgs.back().ts;
+    // A call's Join and a legacy link button: neither has an id to tell
+    // them apart by.
+    h.store.updateMessage(h.dm, ts, [](Message &m) {
+        Button join{"", "Zoom link", Button::Style::Primary};
+        join.url = "https://zoom.us/j/1";
+        Button docs{"", "Docs link"};
+        docs.url = "https://x/docs";
+        m.extras().buttons.push_back(join);
+        m.extras().buttons.push_back(docs);
+    });
+    std::string opened;
+    h.ctx.openUrl       = [&](const std::string &u) { opened = u; };
+    ui::Clickable *docs = nullptr;
+    REQUIRE(until([&] { return (docs = buttonLabelled(&h.win->root(), "Docs link")) != nullptr; }));
+    docs->onClick();
+    CHECK_STR(opened, "https://x/docs");
+    ui::Clickable *join = buttonLabelled(&h.win->root(), "Zoom link");
+    REQUIRE(join != nullptr);
+    join->onClick();
+    CHECK_STR(opened, "https://zoom.us/j/1");
+    CHECK(h.backend.pressed.empty()); // links never reach the backend
+}
+
+TEST("message buttons: a call is drawn as its card, the Join inside it") {
+    Harness h;
+    auto   &msgs = h.store.conversation(h.dm).messages;
+    REQUIRE(!msgs.empty());
+    const Ts ts = msgs.back().ts;
+    h.store.updateMessage(h.dm, ts, [](Message &m) {
+        Call &c       = m.extras().call;
+        c.id          = "R1";
+        c.name        = "Zoom meeting started by Arun";
+        c.displayId   = "878-4151-9687";
+        c.startSec    = base::nowSecs() - 5 * 60;
+        c.peopleKnown = true;
+        Button join{"", "Join call", Button::Style::Primary};
+        join.url        = "https://zoom.us/j/1";
+        join.attachment = -1;
+        m.extras().buttons.push_back(join);
+    });
+    std::string opened;
+    h.ctx.openUrl       = [&](const std::string &u) { opened = u; };
+    ui::Clickable *join = nullptr;
+    REQUIRE(until([&] { return (join = buttonLabelled(&h.win->root(), "Join call")) != nullptr; }));
+    // The card holds the name, the lines and the button.
+    ui::View *card = join->parent();
+    while (card && !labelled(card, "Zoom meeting started by Arun"))
+        card = card->parent();
+    REQUIRE(card != nullptr);
+    CHECK(labelled(card, "Started 5 minutes ago") != nullptr);
+    CHECK(labelled(card, "Meeting ID: 878-4151-9687") != nullptr);
+    // Slack's 440 px, never wider than the column it sits in.
+    REQUIRE(card->parent() != nullptr);
+    CHECK(std::abs(card->width() - std::min(440.f, card->parent()->width())) < 1);
+    // The status shares the Join's row (status left, Join right).
+    ui::View *statusLabel = labelled(card, "Waiting for people to join");
+    REQUIRE(statusLabel != nullptr);
+    CHECK(statusLabel->parent() == join->parent());
+    // The message's text first, then "Call ▾" and the card, always (Slack
+    // draws Zoom's [call, section] that way too).
+    ui::View *body = card->parent();
+    REQUIRE(body != nullptr);
+    ui::Clickable *fold = buttonLabelled(body, "Call");
+    REQUIRE(fold != nullptr);
+    const size_t n = body->childCount();
+    REQUIRE(n >= 3);
+    CHECK(body->child(n - 1) == card);
+    CHECK(body->child(n - 2) == fold);
+    join->onClick();
+    CHECK_STR(opened, "https://zoom.us/j/1");
+    // The caret folds the card away, and back.
+    fold->onClick();
+    REQUIRE(until([&] { return buttonLabelled(&h.win->root(), "Join call") == nullptr; }));
+    CHECK(buttonLabelled(&h.win->root(), "Call") != nullptr);
+    buttonLabelled(&h.win->root(), "Call")->onClick();
+    REQUIRE(until([&] { return buttonLabelled(&h.win->root(), "Join call") != nullptr; }));
+}
+
+TEST("message buttons: a call with people in it shows their avatars by the Join") {
+    Harness h;
+    auto   &msgs = h.store.conversation(h.dm).messages;
+    REQUIRE(!msgs.empty());
+    const Ts      ts   = msgs.back().ts;
+    const UserRef mira = h.store.findUser("U0MIRA");
+    REQUIRE(mira != kNoUser);
+    const UserRef me = h.store.me;
+    h.store.updateMessage(h.dm, ts, [&](Message &m) {
+        Call &c    = m.extras().call;
+        c.id       = "R1";
+        c.name     = "Zoom meeting started by Arun";
+        c.startSec = base::nowSecs() - 60;
+        c.people   = {me, mira};
+        Button join{"", "Join call", Button::Style::Primary};
+        join.url        = "https://zoom.us/j/1";
+        join.attachment = -1;
+        m.extras().buttons.push_back(join);
+    });
+    ui::Clickable *join = nullptr;
+    REQUIRE(until([&] { return (join = buttonLabelled(&h.win->root(), "Join call")) != nullptr; }));
+    // The Join's row: the avatars (me, Mira), "You and … are in the call",
+    // the Join.
+    ui::View *row = join->parent();
+    REQUIRE(row != nullptr);
+    REQUIRE(row->childCount() == 3);
+    CHECK(row->child(0)->childCount() == 2);
+    const std::string who =
+        "You and " + std::string(h.store.user(mira).label()) + " are in the call";
+    CHECK(row->child(1)->accessibleName() == who);
+}
+
+TEST("message buttons: a call that says only where to join is still a card with its Join") {
+    Harness h;
+    auto   &msgs = h.store.conversation(h.dm).messages;
+    REQUIRE(!msgs.empty());
+    const Ts ts = msgs.back().ts;
+    h.store.updateMessage(h.dm, ts, [](Message &m) {
+        m.extras().call.id = "call"; // no name, id, icon, start or people
+        Button join{"", "Join call", Button::Style::Primary};
+        join.url        = "https://meet.example/1";
+        join.attachment = -1;
+        m.extras().buttons.push_back(join);
+    });
+    std::string opened;
+    h.ctx.openUrl       = [&](const std::string &u) { opened = u; };
+    ui::Clickable *join = nullptr;
+    REQUIRE(until([&] { return (join = buttonLabelled(&h.win->root(), "Join call")) != nullptr; }));
+    // The card: its generic title over the Join's row alone.
+    ui::View *card = join->parent()->parent();
+    REQUIRE(card != nullptr);
+    REQUIRE(card->childCount() == 3); // the title row, a hairline, the Join's row
+    CHECK(labelled(card->child(0), "Call") != nullptr);
+    CHECK(labelled(card, "Waiting for people to join") == nullptr);
+    join->onClick();
+    CHECK_STR(opened, "https://meet.example/1");
+}
+
+TEST("message buttons: an ended call shows who was in it, with no Join") {
+    Harness h;
+    auto   &msgs = h.store.conversation(h.dm).messages;
+    REQUIRE(!msgs.empty());
+    const Ts      ts   = msgs.back().ts;
+    const UserRef mira = h.store.findUser("U0MIRA");
+    REQUIRE(mira != kNoUser);
+    const UserRef me = h.store.me;
+    h.store.updateMessage(h.dm, ts, [&](Message &m) {
+        Call &c    = m.extras().call;
+        c.id       = "R1";
+        c.name     = "Zoom meeting started by Arun";
+        c.ended    = true;
+        c.startSec = 1000;
+        c.endSec   = 1000 + 35 * 60;
+        c.people   = {mira, me};
+    });
+    const std::string who =
+        "You and " + std::string(h.store.user(mira).label()) + " were in the call";
+    ui::View *label = nullptr;
+    REQUIRE(until([&] { return (label = labelled(&h.win->root(), who)) != nullptr; }));
+    // Its row: their avatars, then the sentence; nothing to join.
+    ui::View *row = label->parent();
+    REQUIRE(row->childCount() == 2);
+    CHECK(row->child(0)->childCount() == 2);
+    CHECK(labelled(&h.win->root(), "Ended \xC2\xB7 lasted 35m") != nullptr);
+    CHECK(labelled(row, "Join") == nullptr);
+}
 #endif
+
+namespace {
+
+model::BackgroundJob
+testJob(std::string id, std::string name, float progress, model::BackgroundJob::State state = {}) {
+    model::BackgroundJob j;
+    j.id        = std::move(id);
+    j.name      = std::move(name);
+    j.command   = "./scripts/" + j.name + ".sh";
+    j.line      = "6200/10000 programs, 0 failures";
+    j.ratio     = progress >= 0 ? "6200/10000" : "";
+    j.progress  = progress;
+    j.state     = state;
+    j.startedMs = base::nowMicros() / 1000 - 850'000; // 14m 10s ago
+    if (state != model::BackgroundJob::State::Running)
+        j.endedMs = base::nowMicros() / 1000;
+    if (state == model::BackgroundJob::State::Failed)
+        j.exitCode = 1;
+    return j;
+}
+
+} // namespace
+
+TEST("header: an agent's background jobs show beside the name") {
+    using Job  = model::BackgroundJob;
+    using Form = shell::JobsButton::Form;
+    Harness h;
+    auto   *jobs = h.sh->header().jobs();
+    REQUIRE(jobs != nullptr);
+    CHECK_FALSE(jobs->visible()); // none yet
+
+    // One job: its ring, name and how far along, with room to spare.
+    h.store.setJobs(h.dm, {testJob("bq1", "fuzz-checkout", 0.62f)});
+    pump();
+    CHECK(jobs->visible());
+    CHECK(jobs->form() == Form::Label);
+    CHECK_STR(shell::JobsButton::shortValue(jobs->jobs()[0], base::nowMicros() / 1000), "62%");
+    CHECK_STR(jobs->slotTooltip(0), "fuzz-checkout \xC2\xB7 62% (6200/10000) \xC2\xB7 14m 10s");
+    CHECK(jobs->width() > 100);
+
+    // Three: rings only; six: two rings and "+4", a failed one first.
+    h.store.setJobs(
+        h.dm,
+        {testJob("a", "fuzz-checkout", 0.62f),
+         testJob("b", "cmake --build", -1),
+         testJob("c", "ctest", -1, Job::State::Failed)}
+    );
+    pump();
+    CHECK(jobs->form() == Form::Rings);
+    CHECK(jobs->slots().size() == 3);
+    CHECK_STR(jobs->jobs()[0].id, "c");
+    CHECK_STR(jobs->slotTooltip(0), "ctest \xC2\xB7 failed, exit code 1");
+    CHECK_STR(jobs->summary(), "3 background jobs, 1 failed");
+    std::vector<Job> six;
+    for (int i = 0; i < 6; ++i)
+        six.push_back(testJob("j" + std::to_string(i), "job" + std::to_string(i), 0.5f));
+    h.store.setJobs(h.dm, six);
+    pump();
+    CHECK((jobs->slots() == std::vector<int>{0, 1, -1}));
+    CHECK_STR(jobs->slotTooltip(2), "4 more background jobs");
+
+    // No room: the name gives way first, then the jobs fold to a count.
+    CHECK(jobs->fit(1000) == Form::Rings);
+    CHECK(jobs->fit(40) == Form::Count);
+
+    // A failed job stays until seen: the popover opened and closed.
+    h.store.setJobs(
+        h.dm,
+        {testJob("ok", "fuzz-checkout", 0.3f), testJob("bad", "ctest", -1, Job::State::Failed)}
+    );
+    pump();
+    jobs->openPopover();
+    pump();
+    REQUIRE(jobs->popover() != nullptr);
+    CHECK(jobs->checked());
+    h.win->closeAllPopups();
+    pump();
+    CHECK(jobs->popover() == nullptr);
+    REQUIRE(h.store.jobs(h.dm).size() == 1);
+    CHECK_STR(h.store.jobs(h.dm)[0].id, "ok");
+    // …and set again by the backend, it stays out.
+    h.store.setJobs(
+        h.dm,
+        {testJob("ok", "fuzz-checkout", 0.4f), testJob("bad", "ctest", -1, Job::State::Failed)}
+    );
+    CHECK(h.store.jobs(h.dm).size() == 1);
+
+    // Gone: the element goes too.
+    h.store.setJobs(h.dm, {});
+    pump();
+    CHECK_FALSE(jobs->visible());
+
+    // A spinner turns every frame — also once the element was hidden and
+    // shown again (hiding takes it off the window's tick list: it lagged,
+    // redrawn only by the 1 s clock).
+    h.store.setJobs(h.dm, {testJob("s1", "cd", -1)});
+    pump();
+    CHECK(jobs->spinning());
+    h.store.setJobs(h.dm, {});
+    pump();
+    h.store.setJobs(h.dm, {testJob("s2", "make", -1)});
+    pump();
+    CHECK(jobs->visible());
+    CHECK(jobs->spinning());
+}
+
+TEST("header: a failed upload says why, and others' messages don't dismiss it") {
+    using Job = model::BackgroundJob;
+    Harness h;
+    auto   *jobs = h.sh->header().jobs();
+    REQUIRE(jobs != nullptr);
+    Job up       = testJob("upload:1", "2 files", -1, Job::State::Failed);
+    up.upload    = true;
+    up.command   = "a.txt, b.txt";
+    up.error     = "Some files weren't sent: b.txt: the file is too large";
+    up.line      = up.error;
+    up.ratio     = {};
+    Job agent    = testJob("bad", "ctest", -1, Job::State::Failed);
+    agent.report = false;
+    h.store.setJobs(h.dm, {up, agent});
+    pump();
+    REQUIRE(jobs->visible());
+    CHECK_STR(
+        jobs->jobTooltip(up, base::nowMicros() / 1000),
+        "2 files \xC2\xB7 failed: Some files weren't sent: b.txt: the file is too large"
+    );
+    // Someone else posts: the agent's failure is explained, the upload's isn't.
+    Message m;
+    m.ts   = base::nowMicros() + 1000;
+    m.user = h.store.findUser("U0MIRA");
+    m.text = "hi";
+    h.store.addMessage(h.dm, std::move(m));
+    pump();
+    REQUIRE(h.store.jobs(h.dm).size() == 1);
+    CHECK_STR(h.store.jobs(h.dm)[0].id, "upload:1");
+    // The popover: its row says "failed", its files and why.
+    jobs->openPopover();
+    pump();
+    REQUIRE(jobs->popover() != nullptr);
+    ui::Popup *pop = h.win->topPopup();
+    REQUIRE(pop != nullptr);
+    CHECK(labelled(pop, "failed") != nullptr);
+    CHECK(labelled(pop, "a.txt, b.txt") != nullptr);
+    CHECK(labelled(pop, up.error) != nullptr);
+    CHECK(labelled(pop, "Stop") == nullptr); // nothing to stop once it ended
+    h.win->closeAllPopups();
+    pump();
+    CHECK(h.store.jobs(h.dm).empty()); // seen
+}

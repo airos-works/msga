@@ -1,12 +1,15 @@
 // SettingsDialog: the AI assistance, Storage, System and About pages.
 #include "screens/settings/settings_dialog.h"
+#include "screens/settings/settings_model.h"
 #include "screens/settings/settings_parts.h"
 
 #include "app/cache/workspace_cache.h"
 #include "app/diag/mem_stats.h"
+#include "app/identity.h"
 #include "app/llm/discussion_summary.h"
 #include "app/llm/service.h"
 #include "app/llm/wire.h"
+#include "app/screens/common/file_dialogs.h"
 #include "app/screens/common/remote_images.h"
 #include "app/spell/spell.h"
 #ifdef MSGA_SELF_UPDATE
@@ -25,14 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#elif defined(_WIN32)
-#define PSAPI_VERSION 2
-#include <windows.h>
-#include <psapi.h>
-#endif
+#include <vector>
 
 using namespace ui;
 using i18n::arg;
@@ -68,10 +64,8 @@ const PresetInfo *presetInfo(std::string_view id) {
 }
 
 std::string modelOf(const shell::AiProvider &p) {
-    if (!p.model.empty())
-        return p.model;
     const PresetInfo *pi = presetInfo(p.id);
-    return pi ? pi->defaultModel : std::string();
+    return settings::expandAgainstDefault(p.model, pi ? pi->defaultModel : std::string());
 }
 
 // What the row says about a key: its last four characters.
@@ -79,57 +73,28 @@ std::string keyLabel(const std::string &key) {
     return key.size() > 4 ? "\xE2\x80\xA6" + key.substr(key.size() - 4) : std::string(tr("key"));
 }
 
-// The provider the assistant uses: the default while connected, else the
-// first connected one.
+// The same conversion shell.cpp uses to feed llm::Service, so the rules
+// below reuse its logic instead of re-deriving it.
+llm::Provider toLlm(const shell::AiProvider &p) {
+    return llm::fromSettings(p.id, p.name, p.url, p.key, p.model, p.sttModel);
+}
+
 const shell::AiProvider *activeProvider(const shell::Settings &s) {
-    if (const shell::AiProvider *p = s.provider(s.aiDefault); p && p->connected())
-        return p;
+    std::vector<llm::Provider> conv;
     for (const shell::AiProvider &p : s.ai)
-        if (p.connected())
-            return &p;
-    return nullptr;
+        conv.push_back(toLlm(p));
+    const llm::Provider *active = llm::activeOf(conv, s.aiDefault);
+    return active ? s.provider(active->id) : nullptr;
+}
+
+bool sttCapable(const shell::AiProvider &p) {
+    return llm::supportsTranscription(toLlm(p).format);
 }
 
 // A server that is not this machine or the local network, reached without
 // TLS: the key travels in plain text (checked on the normalized URL).
 bool cleartextRemote(std::string_view url) {
     return llm::isCleartextRemote(llm::normalizeOpenAiBaseUrl(url));
-}
-
-// The process's private memory, the number each OS's task manager shows; 0
-// when unknown.
-uint64_t privateBytes() {
-#if defined(__linux__)
-    if (FILE *f = std::fopen("/proc/self/smaps_rollup", "r")) {
-        char               line[256];
-        unsigned long long clean = 0, dirty = 0, kb = 0;
-        while (std::fgets(line, sizeof line, f)) {
-            if (std::sscanf(line, "Private_Clean: %llu", &kb) == 1)
-                clean = kb;
-            else if (std::sscanf(line, "Private_Dirty: %llu", &kb) == 1)
-                dirty = kb;
-        }
-        std::fclose(f);
-        if (clean + dirty)
-            return (clean + dirty) * 1024;
-    }
-    const long kb = diag::rssKb(); // kernels < 4.14
-    return kb > 0 ? uint64_t(kb) * 1024 : 0;
-#elif defined(__APPLE__)
-    task_vm_info_data_t    info;
-    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, task_info_t(&info), &n) != KERN_SUCCESS)
-        return 0;
-    return info.phys_footprint;
-#elif defined(_WIN32)
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc))
-        return 0;
-    // PagefileUsage is the same commit charge; Wine fills only that one.
-    return pmc.PrivateUsage ? pmc.PrivateUsage : pmc.PagefileUsage;
-#else
-    return 0;
-#endif
 }
 
 // "412.3 MB", "1.2 GB"; a dash when unknown.
@@ -293,19 +258,27 @@ void SettingsDialog::buildAi() {
         caption(g, tr("Names, product terms and jargon to spell correctly, one per line."));
         _p->glossary = g->add<TextField>("gRPC\nTerraform\nnginx", true);
         _p->glossary->setText(_s.voiceGlossary);
-        _p->glossary->edit().onChange = [this] {
-            // Saved half a second after typing stops (and on leaving the page).
-            _ctx.app.cancelTimer(_glossaryTimer);
-            _glossaryTimer = _ctx.app.addTimer(500, false, [this] {
-                _glossaryTimer = 0;
-                saveGlossary();
-            });
-        };
+        _p->glossary->edit().onChange = [this] { saveTextSoon(&SettingsDialog::saveGlossary); };
     }
     {
         auto *g = group(_content, 2);
-        check(g, tr("Clean up with AI"), &_s.voiceCleanup, false);
+        check(g, tr("Clean up with AI"), &_s.voiceCleanup);
         caption(g, tr("Removes filler words and false starts using your AI provider."));
+    }
+
+    heading(_content, tr("External agents"));
+    {
+        auto *g = group(_content, 2);
+        caption(
+            g,
+            tr("More choices for Ask agent, one per line: a name, a colon, then a Bash command. "
+               "It gets your text on standard input.")
+        );
+        _p->externalAgents = g->add<TextField>("Notes: cat >> ~/agent-inbox.txt", true);
+        _p->externalAgents->setText(_s.externalAgents);
+        _p->externalAgents->edit().onChange = [this] {
+            saveTextSoon(&SettingsDialog::saveExternalAgents);
+        };
     }
     refreshAiList();
 }
@@ -381,10 +354,9 @@ void SettingsDialog::refreshAiList() {
 }
 
 void SettingsDialog::refreshVoiceHint() {
-    // Speech-to-text needs an OpenAI-format endpoint (not Anthropic).
     bool stt = false;
     for (const shell::AiProvider &p : _s.ai)
-        stt |= p.connected() && p.id != "anthropic";
+        stt |= p.connected() && sttCapable(p);
     if (_p->voiceWarn)
         _p->voiceWarn->setVisible(!stt);
 }
@@ -445,8 +417,9 @@ void SettingsDialog::showAiEditor(const std::string &id) {
     }
     _p->aiKeyHint->setText(hint);
     _p->aiKeyHint->setVisible(!hint.empty());
-    // Speech-to-text only on OpenAI-format endpoints.
-    const bool stt = !p || p->id != "anthropic";
+    // Speech-to-text only on a format that supports it (a new, not-yet-saved
+    // custom server defaults to one that does).
+    const bool stt = !p || sttCapable(*p);
     _p->aiSttRow->setVisible(stt);
     _p->aiStt->setText(p ? p->sttModel : std::string());
     _p->aiStt->edit().setPlaceholder(pi && pi->sttModel ? pi->sttModel : kCustomSttModel);
@@ -528,8 +501,9 @@ void SettingsDialog::saveAiEditor() {
         const PresetInfo *pi = presetInfo(p->id);
         if (!key.empty())
             p->key = key;
-        p->model    = model == pi->defaultModel ? std::string() : model;
-        p->sttModel = pi->sttModel && stt == pi->sttModel ? std::string() : stt;
+        p->model = settings::normalizeAgainstDefault(model, pi->defaultModel);
+        p->sttModel =
+            settings::normalizeAgainstDefault(stt, pi->sttModel ? pi->sttModel : std::string());
     } else {
         if (url.empty()) {
             _p->aiError->setText(tr("Enter the server URL (for example http://localhost:8000/v1)"));
@@ -556,7 +530,7 @@ void SettingsDialog::saveAiEditor() {
         p->name     = name;
         p->url      = url;
         p->model    = model;
-        p->sttModel = stt == kCustomSttModel ? std::string() : stt;
+        p->sttModel = settings::normalizeAgainstDefault(stt, kCustomSttModel);
         if (!key.empty())
             p->key = key;
     }
@@ -587,6 +561,13 @@ void SettingsDialog::saveGlossary() {
         _s.voiceGlossary = out;
         changed();
     }
+}
+
+void SettingsDialog::saveExternalAgents() {
+    if (!_p || !_p->externalAgents || _p->externalAgents->text() == _s.externalAgents)
+        return;
+    _s.externalAgents = _p->externalAgents->text();
+    changed();
 }
 
 // ── Storage ─────────────────────────────────────────────────────────────────
@@ -659,6 +640,49 @@ void SettingsDialog::buildStorage() {
         else
             changed();
     };
+
+    heading(_content, tr("Downloads"))->style().margins(0, 12, 0, 0);
+    caption(_content, tr("Save dialogs open in this folder."));
+    auto *r      = row(_content, 8);
+    _p->dlFolder = body(r, "", C::FormText);
+    _p->dlFolder->setMaxLines(1);
+    _p->dlFolder->style().flex(1);
+    auto *change =
+        r->add<Button>(tr("Change\xE2\x80\xA6"), Button::Kind::Secondary, Button::Form::Small);
+    change->style().noShrink();
+    _p->dlReset = r->add<Button>(tr("Use default"), Button::Kind::Ghost, Button::Form::Small);
+    _p->dlReset->style().noShrink();
+    change->onClick = [this, alive = std::weak_ptr<char>(_p->alive)] {
+        screens::pickFolder(
+            _ctx,
+            [this, alive](std::string dir) {
+                if (alive.expired() || dir.empty())
+                    return;
+                _s.downloadsDir = std::move(dir);
+                changed();
+                refreshDownloads();
+            },
+            screens::downloadsFolder(_ctx)
+        );
+    };
+    _p->dlReset->onClick = [this] {
+        _s.downloadsDir.clear();
+        changed();
+        refreshDownloads();
+    };
+    refreshDownloads();
+}
+
+void SettingsDialog::refreshDownloads() {
+    if (!_p->dlFolder)
+        return;
+    // The chosen folder (even while it is missing: it may be a drive not
+    // plugged in), else the system's.
+    std::string dir = _s.downloadsDir;
+    if (dir.empty())
+        dir = _ctx.app.platform().standardDir(plat::StandardDir::Downloads);
+    _p->dlFolder->setText(dir.empty() ? std::string(tr("Chosen by the system")) : dir);
+    _p->dlReset->setVisible(!_s.downloadsDir.empty());
 }
 
 void SettingsDialog::refreshCache() {
@@ -696,101 +720,148 @@ void SettingsDialog::buildSystem() {
             C::FormTextMuted
         );
 #ifdef MSGA_SELF_UPDATE // without it a package manager updates msga
-        auto *g = group(_content);
-        check(g, tr("Check for updates automatically"), &_s.autoUpdates, false);
-        caption(
-            g,
-            tr("When off, msga never contacts the update server on its own \xE2\x80\x94 use "
-               "the\nbutton below to look for a new version.")
-        );
-        auto *checkBtn         = button(g, tr("Check for updates"), Button::Kind::Primary);
-        _p->updStatus          = caption(g, {});
-        auto      *last        = g->add<Label>("", Font::Caption, C::FormTextFaint);
-        // "Last checked: 5 minutes ago"; "Never checked" before the first check.
-        const auto lastChecked = [this, last] {
-            const int64_t at = _s.lastUpdateCheck;
-            last->setText(arg(
-                tr("Last checked: %1"),
-                at <= 0 ? std::string(tr("Never checked")) : base::relativeTime(at, base::nowSecs())
-            ));
-        };
-        lastChecked();
-        // The update status now, then again on each of the updater's changes.
-        update::Updater *u      = _hooks.updater;
-        const auto       status = [this, checkBtn](bool enabled, std::string text) {
-            checkBtn->setEnabled(enabled);
-            _p->updStatus->setText(text);
-            _p->updStatus->setVisible(!text.empty());
-        };
-        if (!u)
-            status(false, tr("Update checks not available."));
-        else if (u->busy())
-            status(false, tr("Checking for updates\xE2\x80\xA6"));
-        else if (u->ready())
-            status(true, tr("Update downloaded \xE2\x80\x94 restart the app to apply."));
-        else
-            status(true, {});
-        if (u) {
-            checkBtn->onClick = [u] { u->checkNow(); };
-            u->unlisten(_updListener);
-            std::weak_ptr<char> alive = _p->alive;
-            _updListener = u->listen([alive, status, lastChecked](const update::Updater::Event &e) {
-                if (alive.expired())
-                    return; // another page is up
-                using K = update::Updater::Event::Kind;
-                switch (e.kind) {
-                case K::Started:
-                    status(false, tr("Checking for updates\xE2\x80\xA6"));
-                    break;
-                case K::UpToDate:
-                    status(true, tr("msga is up to date."));
-                    lastChecked();
-                    break;
-                case K::Available:
-                    status(
-                        false,
-                        arg(tr("Version %1 available \xE2\x80\x94 downloading\xE2\x80\xA6"),
-                            str::number(int64_t(e.version)))
-                    );
-                    break;
-                case K::Progress:
-                    status(
-                        false,
-                        arg(tr("Downloading update\xE2\x80\xA6 %1%"),
-                            str::number(int64_t(e.percent)))
-                    );
-                    break;
-                case K::Ready:
-                    status(true, tr("Update downloaded \xE2\x80\x94 restart the app to apply."));
-                    lastChecked();
-                    break;
-                case K::Failed:
-                    status(true, arg(tr("Check failed: %1"), e.message));
-                    lastChecked();
-                    break;
-                }
-            });
+        // In a Flatpak, Flatpak updates msga (identity::flatpak).
+        if (!identity::flatpak()) {
+            auto *g = group(_content);
+            check(g, tr("Check for updates automatically"), &_s.autoUpdates);
+            caption(
+                g,
+                tr("When off, msga never contacts the update server on its own \xE2\x80\x94 use "
+                   "the\nbutton below to look for a new version.")
+            );
+            auto *checkBtn         = button(g, tr("Check for updates"), Button::Kind::Primary);
+            _p->updStatus          = caption(g, {});
+            auto      *last        = g->add<Label>("", Font::Caption, C::FormTextFaint);
+            // "Last checked: 5 minutes ago"; "Never checked" before the first check.
+            const auto lastChecked = [this, last] {
+                const int64_t at = _s.lastUpdateCheck;
+                last->setText(
+                    arg(tr("Last checked: %1"),
+                        at <= 0 ? std::string(tr("Never checked"))
+                                : base::relativeTime(at, base::nowSecs()))
+                );
+            };
+            lastChecked();
+            // The update status now, then again on each of the updater's changes.
+            update::Updater *u      = _hooks.updater;
+            const auto       status = [this, checkBtn](bool enabled, std::string text) {
+                checkBtn->setEnabled(enabled);
+                _p->updStatus->setText(text);
+                _p->updStatus->setVisible(!text.empty());
+            };
+            if (!u)
+                status(false, tr("Update checks not available."));
+            else if (u->busy())
+                status(false, tr("Checking for updates\xE2\x80\xA6"));
+            else if (u->ready())
+                status(true, tr("Update downloaded \xE2\x80\x94 restart the app to apply."));
+            else
+                status(true, {});
+            if (u) {
+                checkBtn->onClick = [u] { u->checkNow(); };
+                u->unlisten(_updListener);
+                std::weak_ptr<char> alive = _p->alive;
+                _updListener =
+                    u->listen([alive, status, lastChecked](const update::Updater::Event &e) {
+                        if (alive.expired())
+                            return; // another page is up
+                        using K = update::Updater::Event::Kind;
+                        switch (e.kind) {
+                        case K::Started:
+                            status(false, tr("Checking for updates\xE2\x80\xA6"));
+                            break;
+                        case K::UpToDate:
+                            status(true, tr("msga is up to date."));
+                            lastChecked();
+                            break;
+                        case K::Available:
+                            status(
+                                false,
+                                arg(tr("Version %1 available \xE2\x80\x94 downloading\xE2\x80\xA6"),
+                                    str::number(int64_t(e.version)))
+                            );
+                            break;
+                        case K::Progress:
+                            status(
+                                false,
+                                arg(tr("Downloading update\xE2\x80\xA6 %1%"),
+                                    str::number(int64_t(e.percent)))
+                            );
+                            break;
+                        case K::Ready:
+                            status(
+                                true, tr("Update downloaded \xE2\x80\x94 restart the app to apply.")
+                            );
+                            lastChecked();
+                            break;
+                        case K::Failed:
+                            status(true, arg(tr("Check failed: %1"), e.message));
+                            lastChecked();
+                            break;
+                        }
+                    });
+            }
         }
 #endif
     }
 
+    // The tray is the menu bar's status item on macOS, so it says so there.
+#ifdef __APPLE__
+    heading(_content, tr("Menu bar"));
+#else
     heading(_content, tr("Window"));
+#endif
     {
-        auto *g       = group(_content);
-        auto *useTray = check(g, tr("Use tray"), &_s.useTray, false);
+        auto *g = group(_content);
+#ifdef __APPLE__
+        auto *useTray = check(g, tr("Keep msga in the menu bar"), &_s.useTray);
+#else
+        auto *useTray = check(g, tr("Use tray"), &_s.useTray);
+#endif
+        // These need the tray: greyed out and shown off without one, the
+        // choice kept for when it is back.
+        struct Dependent {
+            ui::CheckBox *box;
+            bool         *field;
+            ui::Label    *desc;
+        };
+        std::vector<Dependent> deps;
 #ifndef __APPLE__ // macOS minimizes to the Dock; hiding the window there would surprise
-        // Needs the tray: greyed out and shown off without one, the choice
-        // kept for when it is back.
-        auto *minimize = check(g, tr("Minimize to tray"), &_s.minimizeToTray, false);
-        auto *desc     = caption(
-            g,
-            tr("When on, minimizing hides the window to the tray instead of the taskbar.\n"
-               "Click the tray icon to bring it back.")
+        deps.push_back(
+            {check(g, tr("Minimize to tray"), &_s.minimizeToTray),
+             &_s.minimizeToTray,
+             caption(
+                 g,
+                 tr("When on, minimizing hides the window to the tray instead of the taskbar.\n"
+                    "Click the tray icon to bring it back.")
+             )}
         );
-        auto sync = [this, minimize, desc](bool tray) {
-            minimize->setEnabled(tray);
-            minimize->setChecked(tray && _s.minimizeToTray);
-            desc->setColor(tray ? C::FormTextMuted : C::FormTextFaint);
+        deps.push_back(
+            {check(g, tr("Start in tray"), &_s.startInTray),
+             &_s.startInTray,
+             caption(
+                 g,
+                 tr("When on, MSGA starts with its window hidden in the tray, as with the "
+                    "--start-minimized option.")
+             )}
+        );
+#else
+        deps.push_back(
+            {check(g, tr("Start in the menu bar"), &_s.startInTray),
+             &_s.startInTray,
+             caption(
+                 g,
+                 tr("When on, MSGA starts without its window, as with the --start-minimized "
+                    "option. Click its menu bar icon to show it.")
+             )}
+        );
+#endif
+        auto sync = [deps](bool tray) {
+            for (const Dependent &d : deps) {
+                d.box->setEnabled(tray);
+                d.box->setChecked(tray && *d.field);
+                d.desc->setColor(tray ? C::FormTextMuted : C::FormTextFaint);
+            }
         };
         sync(_s.useTray);
         useTray->onChange = [this, sync](bool on) {
@@ -798,15 +869,12 @@ void SettingsDialog::buildSystem() {
             sync(on);
             changed();
         };
-#else
-        (void)useTray;
-#endif
     }
 
     heading(_content, tr("Presence"));
     {
-        auto *g  = group(_content);
-        auto *rg = radios(
+        auto *g = group(_content);
+        radios(
             g,
             {tr("Show me as active while MSGA is running"),
              tr("Show me as active while I use MSGA (away after 30 minutes without "
@@ -814,10 +882,6 @@ void SettingsDialog::buildSystem() {
              tr("Leave my presence to the official Slack apps")},
             &_s.presence
         );
-        rg->onChange = [this](int i) {
-            _s.presence = i;
-            changed();
-        };
         caption(
             g,
             tr("Slack only shows you as active while a Slack app is connected. MSGA can hold "
@@ -826,6 +890,23 @@ void SettingsDialog::buildSystem() {
                "added with a Slack session.")
         );
     }
+
+#if defined(MSGA_FREEDESKTOP) || defined(_WIN32)
+    if (!identity::flatpak()) {
+        heading(_content, tr("Slack links"));
+        auto *links = group(_content);
+        auto *makeDefault =
+            button(links, tr("Open slack:// links in msga"), Button::Kind::Secondary);
+        auto *status         = caption(links, {});
+        makeDefault->onClick = [this, status] {
+            const bool registered = _ctx.app.platform().registerUrlScheme("slack");
+            status->setText(
+                registered ? tr("Registered msga for Slack links.")
+                           : tr("Couldn't register msga for Slack links.")
+            );
+        };
+    }
+#endif
 
     heading(_content, tr("Slack connection"));
     caption(_content, tr("Choose how msga connects to Slack."));
@@ -932,6 +1013,9 @@ void SettingsDialog::buildSystem() {
         _p->appKeysBox->setVisible(!_s.slackSession);
     }
 
+    if (_hooks.claudeHost && _hooks.setClaudeHost)
+        buildClaudeHost();
+
     heading(_content, tr("GIF picker"));
     caption(
         _content,
@@ -969,9 +1053,55 @@ void SettingsDialog::buildSystem() {
     _ramTimer = _ctx.app.addTimer(5000, true, [this] { refreshRam(); });
 }
 
+// Where the Claude Code workspace's sessions run: here, or on a server msga
+// reaches over SSH (its relay there, docs/claude-remote-relay.md).
+void SettingsDialog::buildClaudeHost() {
+    std::string dest, msga;
+    _hooks.claudeHost(&dest, &msga);
+    heading(_content, tr("Claude Code"));
+    auto *box = group(_content, 4);
+    body(box, tr("Runs on"));
+    auto *rg = box->add<RadioGroup>(
+        strs({tr("This computer"), tr("Another computer over SSH")}), dest.empty() ? 0 : 1
+    );
+    _p->ccBox  = group(box, 4);
+    _p->ccDest = fieldRow(_p->ccBox, tr("SSH destination"), tr("user@server"));
+    _p->ccDest->setText(dest);
+    _p->ccMsga = fieldRow(_p->ccBox, tr("msga on the server"), tr("Optional: its path there"));
+    _p->ccMsga->setText(msga);
+    caption(
+        _p->ccBox,
+        tr("msga runs there as a relay over ssh, which must log in without a password (a key "
+           "or an agent). Install the same msga version on the server.")
+    );
+    _p->ccBox->setVisible(!dest.empty());
+    rg->onChange = [this](int i) { _p->ccBox->setVisible(i == 1); };
+    _p->ccStatus = caption(box, {});
+    _p->ccStatus->setVisible(false);
+    auto *apply    = button(box, tr("Apply"), Button::Kind::Primary);
+    apply->onClick = [this, rg] {
+        const bool        ssh = rg->selected() == 1;
+        const std::string d   = ssh ? std::string(str::trim(_p->ccDest->text())) : std::string();
+        const std::string m   = ssh ? std::string(str::trim(_p->ccMsga->text())) : std::string();
+        _p->ccStatus->setVisible(true);
+        if (ssh && d.empty()) {
+            _p->ccStatus->setText(tr("Enter the SSH destination first."));
+            return;
+        }
+        std::string oldDest, oldMsga;
+        _hooks.claudeHost(&oldDest, &oldMsga);
+        if (d == oldDest && m == oldMsga) {
+            _p->ccStatus->setText(tr("No changes to save."));
+            return;
+        }
+        _hooks.setClaudeHost(d, m);
+        _p->ccStatus->setText(tr("Saved. Restarting\xE2\x80\xA6"));
+    };
+}
+
 void SettingsDialog::refreshRam() {
     if (_p->ramLabel)
-        _p->ramLabel->setText(arg(tr("RAM used: %1"), formatRam(privateBytes())));
+        _p->ramLabel->setText(arg(tr("RAM used: %1"), formatRam(diag::privateBytes())));
 }
 
 // ── About ───────────────────────────────────────────────────────────────────

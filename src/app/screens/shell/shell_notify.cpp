@@ -5,15 +5,19 @@
 #include "app/media/sounds.h"
 #include "app/screens/common/message_rules.h"
 #include "app/screens/common/message_text.h"
+#include "app/screens/messages/message_list_model.h"
 #include "base/i18n.h"
 #include "base/str.h"
+#include "base/time.h"
 #include "base/utf8.h"
 #include "screens/shell/header.h"
 #include "screens/shell/shell.h"
 #include "screens/shell/shell_dialogs.h"
+#include "screens/shell/shell_notify_model.h"
 #include "screens/shell/standin.h"
 
 #include <algorithm>
+#include "prim/fn.h"
 
 using i18n::tr;
 using model::ConvRef;
@@ -40,24 +44,10 @@ std::string preview(const model::Store &st, const model::Message &m) {
     std::string text(str::trim(screens::plainText(st, m.text)));
     if (!text.empty())
         return text;
-    std::vector<std::string> parts;
-    auto                     add = [&](std::string_view mrkdwn) {
-        std::string t(str::trim(screens::plainText(st, mrkdwn)));
-        if (!t.empty())
-            parts.push_back(std::move(t));
-    };
-    for (const model::Attachment &a : m.attachments()) {
-        add(a.pretext);
-        add(a.title);
-        add(a.text);
-        for (const model::AttachmentField &f : a.fields)
-            add(str::concat({f.title, ": ", f.value}));
-        for (const model::Block &b : a.blocks)
-            add(b.text);
-    }
     std::string out;
-    for (const std::string &p : parts)
-        out += (out.empty() ? "" : " \xC2\xB7 ") + p;
+    for (const model::Attachment &a : m.attachments())
+        for (const std::string &p : screens::attachmentTexts(st, a))
+            out += (out.empty() ? "" : " \xC2\xB7 ") + p;
     return out;
 }
 
@@ -101,7 +91,7 @@ std::string Shell::teamTitle(const model::Store &st, const std::string &key, std
 // next notification has it), masked into the rounded square on every
 // platform. One on disk but not decoded yet is waited for (the worker
 // decodes it; never this thread).
-void Shell::notificationImage(std::vector<std::string> paths, std::function<void(plat::Image)> fn) {
+void Shell::notificationImage(std::vector<std::string> paths, prim::Fn<void(plat::Image)> fn) {
     std::erase_if(paths, [](const std::string &p) { return p.empty(); });
     if (paths.empty()) {
         fn({});
@@ -126,23 +116,37 @@ std::string Shell::workspaceIconFor(const model::Store &st) const {
 
 // The OS notification, where there is a notifier (Windows falls back to a
 // tray balloon by itself); 0 = none shown. Callers play the chime either way,
-// also for a tray balloon.
+// also for a tray balloon. We pick the id (persisted, never reused -- see
+// nextNotifyId), not the backend: a backend only knows about this run.
 uint64_t Shell::post(const plat::Notification &n) {
     plat::App &pa = _ctx.app.platform();
-    return pa.notificationsAvailable() ? pa.notify(n) : 0;
+    if (!pa.notificationsAvailable())
+        return 0;
+    const uint64_t id = nextNotifyId();
+    return pa.notify(id, n) ? id : 0;
 }
 
 void Shell::postNotification(plat::Notification n, std::vector<std::string> pics, Notified where) {
-    n.timeoutMs = kNotifyTimeoutMs;
+    // Pop-ups off: the sound alone, nothing shown, nothing to click or
+    // take back later.
+    if (!_settings.notifyPopups) {
+        if (_settings.notifySound)
+            sounds::play(_ctx.app.platform(), _settings.soundId);
+        return;
+    }
+    n.timeoutMs    = kNotifyTimeoutMs;
     // The chosen sound is ours to play; whether the OS plays its own is
     // sounds.h's call.
-    n.silent    = sounds::kSilentNotifications;
+    n.silent       = sounds::kSilentNotifications;
+    where.postedAt = base::nowSecs();
     notificationImage(
         std::move(pics),
         [this, n = std::move(n), where = std::move(where)](plat::Image img) mutable {
             n.image = std::move(img);
-            if (const uint64_t id = post(n))
+            if (const uint64_t id = post(n)) {
                 _notified[id] = std::move(where);
+                saveNotifiedSoon();
+            }
             if (_settings.notifySound)
                 sounds::play(_ctx.app.platform(), _settings.soundId);
         }
@@ -185,13 +189,11 @@ void Shell::maybeNotify(
         return;
     if (model::tsSecs(m.ts) < be.nowSecs() - kMaxNotifyAgeSecs)
         return; // too old: a backfill, not news
-    if (!_settings.notifications || st.workspaceMuted)
+    if (st.workspaceMuted || screens::isMine(st, m) || m.pending)
         return;
-    if ((st.me != kNoUser && m.user == st.me) || m.pending)
-        return;
-    // Huddles notify on their own; an agent's mid-task updates (tool calls,
-    // interim remarks) are shown but never announced.
-    if (m.isHuddle() || m.subtype() == "progress")
+    // An agent's mid-task updates (tool calls, interim remarks) are shown
+    // but never announced.
+    if (m.subtype() == "progress")
         return;
     // On screen: this workspace, this conversation, the window focused.
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
@@ -199,6 +201,8 @@ void Shell::maybeNotify(
     const model::Conversation &c = st.conversation(conv);
     if (!c.member || effectiveLevel(c) == model::NotifyLevel::Nothing)
         return;
+    if (c.isDirect() && st.directElsewhere())
+        return; // another workspace lists it too, and announces it
     const Ts   root    = m.isReply() ? m.threadTs : 0;
     const bool mention = st.mentionsMe(m.text);
     if (root && st.threadMuted(conv, root) && !mention)
@@ -207,6 +211,45 @@ void Shell::maybeNotify(
     const bool important = c.isDirect() || mention || followed;
     if (effectiveLevel(c) != model::NotifyLevel::All && !important)
         return;
+
+    // Settings → Ask for attention: its own switch, so before the
+    // notifications' master one. allowDefer: once a message, not again when
+    // the names below resolve.
+    if (important && allowDefer && _settings.requestAttention && !_win.isActive()) {
+#ifndef __APPLE__ // in the tray there is nothing to flag; a Dock icon stays
+        if (!_hidden)
+#endif
+            _win.native().requestAttention();
+    }
+    // Huddles notify on their own.
+    if (!_settings.notifications || m.isHuddle())
+        return;
+
+    // Once until read: the first message alerts, the rest wait for the
+    // read. Claimed before the names resolve, so a burst that defers
+    // still alerts once; the deferred re-entry finds its own claim.
+    if (!_settings.notifyOnceUntilRead) {
+        _alertedUnread.clear();
+    } else {
+        const std::string tag      = str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
+        const int64_t     now      = base::nowSecs();
+        const auto        it       = _alertedUnread.find(tag);
+        const bool        hasEntry = it != _alertedUnread.end();
+        // Same claim re-entering (e.g. a deferred re-notify): neither a
+        // repeat to suppress nor a new claim to record.
+        const bool        sameMsg  = hasEntry && it->second.ts == m.ts;
+        if (!sameMsg && shouldSuppressRepeatAlert(
+                            hasEntry,
+                            hasEntry ? it->second.ts : 0,
+                            hasEntry ? it->second.at : 0,
+                            now,
+                            c.lastRead,
+                            root != 0
+                        ))
+            return;
+        if (!sameMsg)
+            _alertedUnread[tag] = {m.ts, now};
+    }
 
     // The author and raw mentions resolved
     // first (at most ~1.5 s), so the text names people.
@@ -255,7 +298,42 @@ void Shell::maybeNotify(
         pics = {screens::authorAvatar(st, m), m.extra ? m.extra->botAvatar : std::string()};
     else
         pics = {workspaceIconFor(st)};
-    postNotification(std::move(n), std::move(pics), {key, conv, root, 0, {}});
+    postNotification(std::move(n), std::move(pics), {key, c.id, root, m.ts, {}, 0, true});
+}
+
+// Read on any client: the conversation's top-level messages up to its read
+// cursor, or a thread's replies up to ch.ts. Huddles and reminders stay.
+void Shell::withdrawRead(const model::Store &st, const std::string &key, const model::Change &ch) {
+    if (ch.conv >= st.conversationCount())
+        return;
+    const model::Conversation &c      = st.conversation(ch.conv);
+    const bool                 thread = ch.kind == model::ChangeKind::ThreadRead;
+    const Ts                   root   = thread ? ch.thread : 0;
+    const Ts                   upTo   = thread ? ch.ts : c.lastRead;
+    if (!upTo)
+        return;
+    // A thread's read lifts its "once until read" hold (a conversation's is
+    // checked against lastRead as it alerts).
+    if (thread && !_alertedUnread.empty()) {
+        const auto it =
+            _alertedUnread.find(str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)}));
+        if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
+            _alertedUnread.erase(it);
+    }
+    if (_notified.empty())
+        return;
+    std::vector<uint64_t> gone;
+    for (const auto &[id, n] : _notified)
+        if (n.onRead && n.ts <= upTo && n.root == root && n.convId == c.id && n.key == key)
+            gone.push_back(id);
+    if (gone.empty())
+        return;
+    plat::App &pa = _ctx.app.platform();
+    for (const uint64_t id : gone) {
+        pa.withdrawNotification(id);
+        _notified.erase(id);
+    }
+    saveNotifiedSoon();
 }
 
 void Shell::notifyWhenUsersResolve(
@@ -304,20 +382,20 @@ void Shell::huddleChanged(model::Store &st, const std::string &key, ConvRef conv
     if (_notifiedHuddles.count(tag))
         return;
     model::Backend &be = backendFor(st);
-    if (!_settings.notifications || !_settings.notifyHuddles || st.workspaceMuted ||
-        !be.capabilities().huddles)
-        return;
-    const model::NotifyLevel level = effectiveLevel(c);
-    if (!c.member || c.muted || level == model::NotifyLevel::Nothing)
-        return;
-    const auto &ps = c.huddleParticipants;
-    if (st.me != kNoUser && std::find(ps.begin(), ps.end(), st.me) != ps.end())
-        return;
-    if (!c.isDirect() && level != model::NotifyLevel::All)
+    if (!shouldNotifyHuddleStart(
+            c,
+            effectiveLevel(c),
+            _settings.notifications,
+            _settings.notifyHuddles,
+            st.workspaceMuted,
+            be.capabilities().huddles,
+            st.me
+        ))
         return;
     _notifiedHuddles.insert(tag);
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
         return; // the banner says it
+    const auto          &ps      = c.huddleParticipants;
     const model::UserRef starter = ps.empty() ? kNoUser : ps.front();
     const std::string    name    = personName(st, starter);
     plat::Notification   n;
@@ -334,7 +412,7 @@ void Shell::huddleChanged(model::Store &st, const std::string &key, ConvRef conv
     n.title          = teamTitle(st, key, std::move(n.title));
     n.actions        = {{"join", tr("Join")}};
     std::string join = c.huddleLink.empty() ? huddleJoinUrl(st, conv) : c.huddleLink;
-    postNotification(std::move(n), {std::move(pic)}, {key, conv, 0, 0, std::move(join)});
+    postNotification(std::move(n), {std::move(pic)}, {key, c.id, 0, 0, std::move(join)});
 }
 
 // Only the master switch gates it; the click opens
@@ -386,7 +464,7 @@ void Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef 
     if (c.kind == model::ConvKind::Dm)
         pics.push_back(st.user(c.dmUser).avatar);
     pics.push_back(workspaceIconFor(st));
-    postNotification(std::move(n), std::move(pics), {key, conv, it->thread, ts, {}});
+    postNotification(std::move(n), std::move(pics), {key, c.id, it->thread, ts, {}});
 }
 
 } // namespace shell

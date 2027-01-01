@@ -2,14 +2,15 @@
 #include "app/spell/spell_internal.h"
 
 #include "app/model/jobs.h"
+#include "base/thread.h"
 #include "plat/plat.h"
 
 #include <algorithm>
-#include <mutex>
 #include <unordered_map>
 
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(MSGA_PORT) // a port build reaches no libc extension
 #include <malloc.h>
+#include "prim/fn.h"
 #endif
 
 namespace spell {
@@ -41,9 +42,7 @@ std::string normalized(std::string_view word) {
 
 // `work` then `then`, where the backend allows: on a worker (offThread), else
 // both on the UI thread in a later turn — never inside the caller.
-void workerOrPost(
-    plat::App &app, bool offThread, std::function<void()> work, std::function<void()> then
-) {
+void workerOrPost(plat::App &app, bool offThread, prim::Fn<void()> work, prim::Fn<void()> then) {
     if (offThread)
         return model::runInBackground(app, std::move(work), std::move(then));
     app.post([work = std::move(work), then = std::move(then)] {
@@ -58,7 +57,7 @@ void workerOrPost(
 // everything in it is used under `m`; a worker that outlives a configure()
 // keeps its own (old) State alive and its answer is dropped by the caller.
 struct Checker::State {
-    std::mutex                            m;
+    base::Mutex                           m;
     std::unique_ptr<Backend>              backend;
     std::unordered_map<std::string, bool> misspelled; // word → answer cache
     std::vector<std::string>              ignored;
@@ -146,7 +145,7 @@ void Checker::reset() {
     if (_state) {
         _state.reset();
         _backend = nullptr;
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(MSGA_PORT) // a port build reaches no libc extension
         // Hunspell holds a dictionary in millions of small blocks; hand the
         // pages back to the system instead of keeping them for reuse.
         malloc_trim(0);
@@ -185,7 +184,7 @@ void Checker::apply() {
 }
 
 void Checker::check(
-    std::string text, std::vector<Span> excluded, std::function<void(std::vector<Span>)> done
+    std::string text, std::vector<Span> excluded, prim::Fn<void(std::vector<Span>)> done
 ) {
     if (!_state || !_app) {
         if (_app)
@@ -201,7 +200,7 @@ void Checker::check(
             *_app,
             [st, t, words, bad, excluded = std::move(excluded)] {
                 *words = checkableWords(*t, excluded);
-                std::lock_guard<std::mutex> lock(st->m);
+                base::Lock lock(st->m);
                 for (const Span &w : *words)
                     if (st->isMisspelled(std::string_view(*t).substr(w.start, w.length)))
                         bad->push_back(w);
@@ -218,10 +217,10 @@ void Checker::check(
         [t, words, excluded = std::move(excluded)] { *words = checkableWords(*t, excluded); },
         [app, st, t, words, bad, done = std::move(done)]() mutable {
             auto next = std::make_shared<size_t>(0);
-            auto step = std::make_shared<std::function<void()>>();
+            auto step = std::make_shared<prim::Fn<void()>>();
             *step     = [app, st, t, words, bad, next, step, done = std::move(done)] {
                 {
-                    std::lock_guard<std::mutex> lock(st->m);
+                    base::Lock lock(st->m);
                     st->checkSlice(*t, *words, next.get(), bad.get());
                 }
                 if (*next < words->size()) {
@@ -239,9 +238,7 @@ void Checker::check(
     );
 }
 
-void Checker::suggest(
-    std::string word, int max, std::function<void(std::vector<std::string>)> done
-) {
+void Checker::suggest(std::string word, int max, prim::Fn<void(std::vector<std::string>)> done) {
     if (!_state || !_app) {
         if (_app)
             _app->post([done = std::move(done)] { done({}); });
@@ -250,7 +247,7 @@ void Checker::suggest(
     auto st  = _state;
     auto out = std::make_shared<std::vector<std::string>>();
     auto run = [st, out, w = normalized(word), max] {
-        std::lock_guard<std::mutex> lock(st->m);
+        base::Lock lock(st->m);
         if (w != st->suggestedFor || max > st->suggestedMax) {
             st->suggestions  = st->backend->suggest(w, max);
             st->suggestedFor = w;
@@ -270,7 +267,7 @@ void Checker::addToDictionary(const std::string &word) {
         return;
     auto st  = _state;
     auto run = [st, w = normalized(word)] {
-        std::lock_guard<std::mutex> lock(st->m);
+        base::Lock lock(st->m);
         st->backend->addToDictionary(w); // Linux appends to msga's word list
         st->misspelled.clear();          // "msga" also makes "Msga" right
         st->suggestedFor.clear();
@@ -286,13 +283,13 @@ void Checker::addToDictionary(const std::string &word) {
 
 void Checker::ignore(const std::string &word) {
     if (_state) {
-        std::lock_guard<std::mutex> lock(_state->m);
+        base::Lock lock(_state->m);
         _state->ignored.push_back(normalized(word));
     }
     changed();
 }
 
-Checker::ObserverId Checker::observe(std::function<void()> fn) {
+Checker::ObserverId Checker::observe(prim::Fn<void()> fn) {
     return _observers.add([fn = std::move(fn)](const std::string &) { fn(); });
 }
 
@@ -331,7 +328,7 @@ void Checker::setBackendForTesting(plat::App &app, std::unique_ptr<Backend> back
     changed();
 }
 
-void listLanguages(plat::App &app, std::function<void(Available)> done) {
+void listLanguages(plat::App &app, prim::Fn<void(Available)> done) {
     auto out = std::make_shared<Available>();
     auto run = [out, preferred = app.preferredLanguages()] {
         out->languages = detail::availableLanguages();

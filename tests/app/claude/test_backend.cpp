@@ -14,6 +14,7 @@
 #include "app/claude/catalog.h"
 #include "app/claude/common.h"
 #include "app/claude/outputs.h"
+#include "app/claude/progress.h"
 #include "app/claude/render.h"
 #include "app/claude/roles.h"
 #include "app/claude/roster.h"
@@ -30,11 +31,12 @@
 #include "plat/plat.h"
 
 #include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <functional>
+#include "prim/fn.h"
 #include <map>
 #include <memory>
 #include <optional>
@@ -505,7 +507,7 @@ std::string fakeLoginCli(const std::string &dir, bool loggedIn) {
 
 #endif
 
-bool waitFor(plat::App &app, const std::function<bool()> &pred, int ms = 5000) {
+bool waitFor(plat::App &app, const prim::Fn<bool()> &pred, int ms = 5000) {
     const int64_t end = base::monotonicMs() + ms;
     while (!pred()) {
         if (base::monotonicMs() > end)
@@ -568,7 +570,7 @@ struct Rig {
         model::waitBackground();
     }
 
-    bool wait(const std::function<bool()> &pred, int ms = 8000) { return waitFor(*app, pred, ms); }
+    bool wait(const prim::Fn<bool()> &pred, int ms = 8000) { return waitFor(*app, pred, ms); }
     void pump(int ms) { pumpFor(*app, ms); }
 
     ConvRef ref(std::string_view id) const { return store.findConversation(id); }
@@ -1304,6 +1306,313 @@ TEST("backend: a reply to a background job's question works though the job reads
     REQUIRE(rig.wait([&] { return !active(); }, 5000));
 }
 
+TEST("backend: a session's background jobs, as they run and end") {
+    FakeClaudeHome    home;
+    const std::string output = home.dir + "/bq1.output";
+    // A turn that left a command running in the background (Claude Code
+    // 2.1.323's records: the task id in toolUseResult, the file in the text).
+    home.append(
+        prompt("run the fuzz suite", "2026-09-25T10:00:00.000Z") +
+        toolUse(
+            "t1",
+            "Bash",
+            R"({"command":"./scripts/fuzz-checkout.sh --all","run_in_background":true})",
+            "2026-09-25T10:00:01.000Z"
+        ) +
+        str::concat(
+            {R"({"type":"user","timestamp":"2026-09-25T10:00:02.000Z","message":{"role":"user",)",
+             R"("content":[{"tool_use_id":"t1","type":"tool_result","content":)",
+             q(str::concat(
+                 {"Command running in background with ID: bq1. Output is being written to: ",
+                  output,
+                  ". You will be notified when it completes."}
+             )),
+             R"(}]},"toolUseResult":{"stdout":"","backgroundTaskId":"bq1"}})",
+             "\n"}
+        ) +
+        assistantText("Started; I'll report back.", "2026-09-25T10:00:03.000Z") +
+        turnEnd("2026-09-25T10:00:04.000Z")
+    );
+    const auto job = [&](std::string_view state, bool command) {
+        home.writeJob(
+            "S1",
+            str::concat(
+                {R"({"state":")",
+                 state,
+                 R"(","inFlight":{"tasks":)",
+                 command ? "1" : "0",
+                 R"(,"kinds":)",
+                 command ? R"(["local_bash"])" : "[]",
+                 R"(},"updatedAt":"2026-09-25T10:00:04.000Z","sessionId":"S1","cwd":"/src/app",)",
+                 R"("name":"fuzz","linkScanPath":)",
+                 q(home.transcript),
+                 "}"}
+            )
+        );
+    };
+    job("done", true);
+    writeFile(output, "starting\n\x1b[32m[ 42/120]\x1b[0m programs ok\r");
+    home.writeWorker("1.json", getpid(), "S1", "shell", {}, "/src/app");
+    Rig           rig;
+    const ConvRef ref = rig.ref("S1");
+    using Job         = model::BackgroundJob;
+    const auto find   = [&](std::string_view id) -> std::optional<Job> {
+        for (const Job &j : rig.store.jobs(ref))
+            if (j.id == id ||
+                (str::startsWith(id, "report:") && str::startsWith(j.id, str::concat({id, "@"}))))
+                return j;
+        return std::nullopt;
+    };
+    const auto lineIs = [&](std::string_view id, std::string_view line) {
+        const auto j = find(id);
+        return j && j->line == line;
+    };
+
+    // The command: named from its command line, its last line of output and
+    // how far along that says it is. Idle but for it: nobody is thinking.
+    REQUIRE(rig.wait([&] { return lineIs("bq1", "[ 42/120] programs ok"); }, 5000));
+    Job j = *find("bq1");
+    CHECK_STR(j.name, "fuzz-checkout");
+    CHECK(j.command.find("fuzz-checkout.sh --all") != std::string::npos);
+    CHECK(j.state == Job::State::Running);
+    CHECK(j.startedMs == 1790330402000);
+    CHECK(std::fabs(j.progress - 0.35f) < 1e-4f);
+    CHECK_STR(j.ratio, "42/120");
+    CHECK_FALSE(j.report);
+    CHECK_FALSE(rig.typing(ref).has_value());
+    appendFile(output, "\n[120/120] programs ok, 0 failures\n");
+    REQUIRE(rig.wait([&] { return lineIs("bq1", "[120/120] programs ok, 0 failures"); }, 5000));
+    CHECK(find("bq1")->progress == 1.f);
+
+    // Its own reports (msga --claude-status), each name a job of its own; one
+    // from before this work began is old news.
+    claude::Report r;
+    r.name     = "migration";
+    r.text     = "6200/10000 orders migrated";
+    r.progress = 0.62f;
+    r.ratio    = "6200/10000";
+    r.atMs     = base::nowMicros() / 1000;
+    writeFile(claude::reportPath(home.dir + "/jobs/S1", r.name), claude::reportJson(r));
+    claude::Report old;
+    old.text = "from yesterday";
+    old.atMs = 1790330000000;
+    writeFile(claude::reportPath(home.dir + "/jobs/S1"), claude::reportJson(old));
+    REQUIRE(
+        rig.wait([&] { return lineIs("report:migration", "6200/10000 orders migrated"); }, 5000)
+    );
+    j = *find("report:migration");
+    CHECK_STR(j.name, "migration");
+    CHECK(j.report);
+    CHECK_STR(j.ratio, "6200/10000");
+    CHECK_FALSE(find("report:").has_value());
+    CHECK(rig.store.jobs(ref).size() == 2);
+    CHECK_STR(rig.store.jobs(ref)[0].id, "bq1"); // oldest first
+
+    // The report gets there: done at once, while the command runs on.
+    r.progress = 1;
+    r.text     = "10000/10000 orders migrated";
+    writeFile(claude::reportPath(home.dir + "/jobs/S1", r.name), claude::reportJson(r));
+    REQUIRE(rig.wait(
+        [&] {
+            const auto b = find("report:migration");
+            return b && b->state == Job::State::Done;
+        },
+        5000
+    ));
+    CHECK(find("bq1")->state == Job::State::Running);
+    // Seen (dismissed): its file, still saying 100%, doesn't bring it back…
+    rig.store.dismissJob(ref, find("report:migration")->id);
+    rig.pump(3500);
+    CHECK_FALSE(find("report:migration").has_value());
+    // …a new report under the name is a new job.
+    r.progress = 0.1f;
+    r.text     = "second batch";
+    r.atMs     = base::nowMicros() / 1000 + 1;
+    writeFile(claude::reportPath(home.dir + "/jobs/S1", r.name), claude::reportJson(r));
+    REQUIRE(rig.wait([&] { return lineIs("report:migration", "second batch"); }, 5000));
+    CHECK(find("report:migration")->state == Job::State::Running);
+    // It gets there too; the command fails: both end.
+    r.progress = 1;
+    r.atMs += 1;
+    writeFile(claude::reportPath(home.dir + "/jobs/S1", r.name), claude::reportJson(r));
+    home.append(
+        str::concat(
+            {R"({"type":"queue-operation","operation":"enqueue","timestamp":"2026-09-25T10:30:00.000Z","content":)",
+             q("<task-notification>\n<task-id>bq1</task-id>\n<status>failed</"
+               "status>\n<summary>Background "
+               "command \"./scripts/fuzz-checkout.sh --all\" failed with exit code 3</summary>\n"
+               "</task-notification>"),
+             "}\n"}
+        )
+    );
+    job("done", false);
+    home.writeWorker("1.json", getpid(), "S1", "idle", {}, "/src/app");
+    REQUIRE(rig.wait(
+        [&] {
+            const auto a = find("bq1"), b = find("report:migration");
+            return a && a->state == Job::State::Failed && b && b->state == Job::State::Done;
+        },
+        5000
+    ));
+    CHECK(find("bq1")->exitCode == 3);
+    CHECK(find("bq1")->endedMs == 1790332200000);
+
+    // Dismissed (seen in the header): gone, and stays gone.
+    rig.store.dismissJob(ref, "bq1");
+    rig.store.dismissJob(ref, find("report:migration")->id);
+    CHECK(rig.store.jobs(ref).empty());
+    home.writeWorker("1.json", getpid(), "S1", "idle", {}, "/src/app"); // a refresh
+    rig.pump(3500);
+    CHECK(rig.store.jobs(ref).empty());
+}
+
+TEST("backend: a background command whose output goes to a file of its own") {
+    FakeClaudeHome    home;
+    const std::string output = home.dir + "/bq2.output";
+    const std::string log    = home.dir + "/jobs/S1/tmp/fuzz.log";
+    // `make > $CLAUDE_JOB_DIR/… 2>&1`: Claude Code's output file stays empty;
+    // the log is what tells how it goes.
+    home.append(
+        prompt("fuzz it", "2026-09-25T10:00:00.000Z") +
+        toolUse(
+            "t1",
+            "Bash",
+            R"({"command":"FUZZ_N=10000 timeout 3500 make -s pecc-fuzz > $CLAUDE_JOB_DIR/tmp/fuzz.log 2>&1; echo exit=$? >> $CLAUDE_JOB_DIR/tmp/fuzz.log","run_in_background":true})",
+            "2026-09-25T10:00:01.000Z"
+        ) +
+        str::concat(
+            {R"({"type":"user","timestamp":"2026-09-25T10:00:02.000Z","message":{"role":"user",)",
+             R"("content":[{"tool_use_id":"t1","type":"tool_result","content":)",
+             q(str::concat(
+                 {"Command running in background with ID: bq2. Output is being written to: ",
+                  output,
+                  ". You will be notified when it completes."}
+             )),
+             R"(}]},"toolUseResult":{"stdout":"","backgroundTaskId":"bq2"}})",
+             "\n"}
+        ) +
+        assistantText("Started.", "2026-09-25T10:00:03.000Z") + turnEnd("2026-09-25T10:00:04.000Z")
+    );
+    home.writeJob(
+        "S1",
+        str::concat(
+            {R"({"state":"done","inFlight":{"tasks":1,"kinds":["local_bash"]},)",
+             R"("updatedAt":"2026-09-25T10:00:04.000Z","sessionId":"S1","cwd":"/src/app",)",
+             R"("name":"fuzz","linkScanPath":)",
+             q(home.transcript),
+             "}"}
+        )
+    );
+    writeFile(output, "");
+    writeFile(log, "pecc-fuzz: 10000 programs\n2100/10000, 0 failed\n");
+    home.writeWorker("1.json", getpid(), "S1", "shell", {}, "/src/app");
+    Rig           rig;
+    const ConvRef ref  = rig.ref("S1");
+    const auto    line = [&]() -> std::string {
+        for (const model::BackgroundJob &j : rig.store.jobs(ref))
+            if (j.id == "bq2")
+                return j.line;
+        return "-";
+    };
+    REQUIRE(rig.wait([&] { return line() == "2100/10000, 0 failed"; }, 5000));
+    for (const model::BackgroundJob &j : rig.store.jobs(ref))
+        if (j.id == "bq2") {
+            CHECK_STR(j.name, "make pecc-fuzz");
+            CHECK_STR(j.ratio, "2100/10000");
+            CHECK(std::fabs(j.progress - 0.21f) < 1e-4f);
+        }
+    appendFile(log, "4400/10000, 0 failed\n");
+    REQUIRE(rig.wait([&] { return line() == "4400/10000, 0 failed"; }, 5000));
+    // Output of its own wins over the file.
+    writeFile(output, "linking\n");
+    REQUIRE(rig.wait([&] { return line() == "linking"; }, 5000));
+}
+
+#if defined(__linux__) && !defined(MSGA_PORT) // the process is found through /proc
+TEST("backend: a background command stopped from msga") {
+    FakeClaudeHome    home;
+    const std::string output  = home.dir + "/bs1.output";
+    // A real command, as Claude Code runs one: a process group of its own,
+    // its output in the file, the session's id in its environment.
+    const std::string pidFile = home.dir + "/wpid-bs1";
+    REQUIRE(
+        std::system(
+            str::concat({"CLAUDE_CODE_SESSION_ID=S1 setsid sh -c 'echo $$ > ",
+                         pidFile,
+                         "; exec sleep 60' > ",
+                         output,
+                         " 2>&1 &"})
+                .c_str()
+        ) == 0
+    );
+    home.append(
+        prompt("watch the tests", "2026-09-25T10:00:00.000Z") +
+        toolUse(
+            "t1",
+            "Bash",
+            R"({"command":"sleep 60","run_in_background":true})",
+            "2026-09-25T10:00:01.000Z"
+        ) +
+        str::concat(
+            {R"({"type":"user","timestamp":"2026-09-25T10:00:02.000Z","message":{"role":"user",)",
+             R"("content":[{"tool_use_id":"t1","type":"tool_result","content":)",
+             q(str::concat(
+                 {"Command running in background with ID: bs1. Output is being written to: ",
+                  output,
+                  ". You will be notified when it completes."}
+             )),
+             R"(}]},"toolUseResult":{"stdout":"","backgroundTaskId":"bs1"}})",
+             "\n"}
+        ) +
+        turnEnd("2026-09-25T10:00:04.000Z")
+    );
+    const auto job = [&](bool command) {
+        home.writeJob(
+            "S1",
+            str::concat(
+                {R"({"state":"done","inFlight":{"tasks":)",
+                 command ? "1" : "0",
+                 R"(,"kinds":)",
+                 command ? R"(["local_bash"])" : "[]",
+                 R"(},"updatedAt":"2026-09-25T10:00:04.000Z","sessionId":"S1","cwd":"/src/app",)",
+                 R"("name":"watch","linkScanPath":)",
+                 q(home.transcript),
+                 "}"}
+            )
+        );
+    };
+    job(true);
+    home.writeWorker("1.json", getpid(), "S1", "shell", {}, "/src/app");
+    Rig           rig;
+    const ConvRef ref = rig.ref("S1");
+    REQUIRE(rig.wait([&] { return !rig.store.jobs(ref).empty(); }, 5000));
+    REQUIRE(rig.wait([&] { return file::exists(pidFile); }, 5000));
+    const int64_t pid = std::atoll(readText(pidFile).c_str());
+    REQUIRE(pid > 1);
+    CHECK(claude::commandProcessGroup("S1", output) == pid);
+    // Its worker gone, Claude Code deletes its file: it runs on, orphaned,
+    // into the deleted file — still found (Linux: "<path> (deleted)").
+    REQUIRE(file::remove(output));
+    CHECK(claude::commandProcessGroup("S1", output) == pid);
+    CHECK(claude::commandProcessGroup("S2", output) == 0); // another session's: no
+    CHECK(rig.backend->canStopJob(ref, "bs1"));
+    CHECK_FALSE(rig.backend->canStopJob(ref, "nothing"));
+
+    // Stopped: the process goes, and the job shows as stopped.
+    rig.backend->stopJob(ref, "bs1");
+    REQUIRE(rig.wait([&] { return ::kill(pid_t(pid), 0) != 0; }, 5000));
+    // No notification follows (nobody runs an orphan now): stopped all the same.
+    REQUIRE(rig.wait(
+        [&] {
+            const auto &jobs = rig.store.jobs(ref);
+            return !jobs.empty() && jobs[0].state == model::BackgroundJob::State::Stopped;
+        },
+        5000
+    ));
+    CHECK_FALSE(rig.backend->canStopJob(ref, "bs1"));
+}
+#endif
+
 #ifndef _WIN32 // a `sleep` worker started through /bin/sh
 TEST("backend: the suggested reply is offered until the reply is under way") {
     FakeClaudeHome home;
@@ -1432,6 +1741,64 @@ TEST("backend: /btw is offered with Claude Code's commands") {
     CHECK(!clear.error.empty());
     CHECK(clear.open == kNoConv);
 }
+
+#ifndef _WIN32 // /bin/sh scripts
+// The "/" list is asked of Claude Code in the background: its arrival is
+// announced (an open list follows), a failed ask isn't, and is retried soon
+// rather than after the usual while.
+TEST("backend: Claude Code's commands arriving are announced; a failed ask isn't") {
+    FakeClaudeHome    home;
+    const std::string work = tempDir("work");
+    home.trust(work);
+    // The first `-p` answers nothing; later ones list /compact.
+    const std::string cli   = writeCli(work, R"SH(#!/bin/sh
+[ "$1" = auth ] && { echo '{"loggedIn":true}'; exit 0; }
+if [ "$1" = -p ]; then
+  read -r req
+  echo x >> "$CLAUDE_CONFIG_DIR/asked.log"
+  [ "$(wc -l < "$CLAUDE_CONFIG_DIR/asked.log")" -eq 1 ] && exit 1
+  echo '{"type":"control_response","response":{"subtype":"success","request_id":"msga","response":{"commands":[{"name":"compact","description":"Free up context","builtin":true}]}}}'
+fi
+exit 0
+)SH");
+    const auto        asked = [&] { // how often the list was asked for
+        const std::string log = home.text("asked.log");
+        return std::count(log.begin(), log.end(), '\n');
+    };
+    const auto offers = [](const std::vector<model::Backend::Command> &cmds, std::string_view n) {
+        return std::any_of(cmds.begin(), cmds.end(), [&](const auto &c) { return c.name == n; });
+    };
+
+    Rig rig(Credentials{cli});
+    int announced                  = 0;
+    rig.backend->onCommandsChanged = [&] { ++announced; };
+    const ConvRef conv             = rig.start(work);
+    REQUIRE(conv != kNoConv);
+
+    // Asked, and nothing came: only msga's own, and no announcement.
+    const uint64_t rev = rig.backend->commandsRevision(conv);
+    REQUIRE(rig.wait([&] { return asked() == 1; }));
+    rig.pump(300);
+    CHECK(announced == 0);
+    CHECK(rig.backend->commandsRevision(conv) == rev);
+    CHECK_FALSE(offers(rig.backend->commands(conv), "compact"));
+    rig.pump(300);
+    CHECK(asked() == 1); // not asked again on every look
+
+    // Asked again a little later: it arrives, and says so.
+    REQUIRE(rig.wait(
+        [&] {
+            rig.backend->commandsRevision(conv);
+            return announced == 1;
+        },
+        15'000
+    ));
+    CHECK(asked() == 2);
+    CHECK(rig.backend->commandsRevision(conv) != rev);
+    CHECK(offers(rig.backend->commands(conv), "compact"));
+    CHECK(offers(rig.backend->commands(conv), "btw"));
+}
+#endif
 
 TEST("backend: a subagent run is a thread holding the subagent's transcript") {
     FakeClaudeHome home;
@@ -2392,6 +2759,7 @@ TEST("backend: the sidebar's own sections are kept with the known sessions") {
     // The next run lists them again, the session still in its section.
     Rig rig;
     REQUIRE(rig.store.sections().size() == 1);
+    CHECK(rig.store.sectionsComplete()); // its own file keeps them all
     CHECK_STR(rig.store.sections()[0].name, "Releases");
     CHECK_STR(rig.store.sections()[0].emoji, "ship");
     REQUIRE(rig.store.sections()[0].convs.size() == 1);
@@ -2417,7 +2785,7 @@ TEST("backend: no session starts while Claude Code is logged out") {
 
 // ── The backend: sending and managing, through fake CLIs ───────────────────
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(MSGA_PORT) // /proc
 TEST("backend: removing a session deletes it only when msga, or a session of msga's, started it") {
     FakeClaudeHome    home;
     const std::string work = tempDir("work");
@@ -2919,8 +3287,18 @@ TEST("backend: sending runs background sessions: start, then stop + resume per t
     CHECK(rig.store.conversation(conv).member);
     CHECK(rig.store.conversation(conv).readOnly.empty());
     rig.load(conv);
+    // Generous: each turn is a few shell processes, slow on a loaded CI
+    // runner. On a miss, what the fake Claude Code was asked to do.
     const auto answered = [&](ConvRef c, std::string_view text) {
-        return rig.wait([&] { return rig.answered(c, text); }, 8000);
+        if (rig.wait([&] { return rig.answered(c, text); }, 20000))
+            return true;
+        std::printf(
+            "  no \"%.*s\"; calls.log:\n%s\n",
+            int(text.size()),
+            text.data(),
+            home.text("calls.log").c_str()
+        );
+        return false;
     };
 
     bool ok1 = false, ok2 = false, ok3 = false;
@@ -3116,7 +3494,7 @@ TEST("backend: sending runs background sessions: start, then stop + resume per t
     CHECK_STR(cwMate->name, "Copywriter");
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(MSGA_PORT) // /proc
 TEST("backend: Stop cuts a session's turn short and drops what waits") {
     FakeClaudeHome home;
     home.writeSession("busy"); // S1: a terminal's session, working
@@ -3445,6 +3823,104 @@ TEST("backend: a live background session is typed to, not stopped, even while it
     CHECK_FALSE(live.stopped());
     CHECK(rig.errors.empty());
 
+    // The account question (a session begun on another account, 2.1.352): no
+    // tool's, its options unnumbered on screen. Its text is the message, its
+    // ways on are buttons — not quitting or signing in anew, which need a
+    // terminal — and a press picks that option there.
+    const std::string answeredBefore = home.text("answered.log");
+    file::remove(home.dir + "/answered.log");
+    writeFile(home.dir + "/attach-mode", "account");
+    {
+        std::string job = jobDone;
+        job.replace(job.find("\"done\""), 6, "\"working\"");
+        job.insert(job.rfind('}'), R"(,"needs":"approve an account · open this session")");
+        writeFile(jobPath, job);
+    }
+    const model::Message *chooser = nullptr;
+    REQUIRE(rig.wait(
+        [&] {
+            for (const auto &m : rig.messages(conv))
+                if (m.extra && m.extra->buttons.size() == 2)
+                    chooser = &m;
+            return chooser != nullptr;
+        },
+        10000
+    ));
+    CHECK_STR(
+        chooser->text,
+        "This session belongs to another account\nStarted as a@one.example (One)\n"
+        "Logged in as b@two.example (Two)"
+    );
+    const auto ways = chooser->extra->buttons;
+    CHECK_STR(ways[0].label, "Copy to b@two.example (Two) and continue");
+    CHECK_STR(ways[0].id, "option:3");
+    CHECK(ways[0].style == model::Button::Style::Primary); // as "Yes" is
+    CHECK(ways[1].style == model::Button::Style::Primary);
+    CHECK(str::startsWith(ways[1].label, "Continue, and don't ask again"));
+    // A press, and what the message's buttons are once it's done.
+    const auto press = [&](const std::string &id, std::string *why = nullptr) -> bool {
+        bool pressedOne = false, pressedOk = false;
+        rig.backend->pressButton(conv, chooser->ts, id, [&](bool o, const std::string &w) {
+            pressedOne = true;
+            pressedOk  = o;
+            if (why)
+                *why = w;
+        });
+        if (!rig.wait([&] { return pressedOne; }, 10000))
+            return false;
+        return pressedOk;
+    };
+    const auto buttonsNow = [&](const std::string &first) -> std::vector<model::Button> {
+        std::vector<model::Button> now;
+        rig.wait(
+            [&] {
+                for (const auto &m : rig.messages(conv))
+                    if (m.ts == chooser->ts && m.extra && !m.extra->buttons.empty() &&
+                        m.extra->buttons[0].label == first) {
+                        now = m.extra->buttons;
+                        return true;
+                    }
+                return false;
+            },
+            10000
+        );
+        return now;
+    };
+    // "Copy to …" asks on: "Copy this session to …? Continue / Go Back" are
+    // the buttons then, Go Back not styled as a way on.
+    CHECK(press(ways[0].id));
+    CHECK_STR(home.text("answered.log"), "3\n"); // moved to with ↓↓ before Enter
+    auto confirm = buttonsNow("Continue");
+    REQUIRE(confirm.size() == 2);
+    CHECK_STR(confirm[0].label, "Continue");
+    CHECK(confirm[0].style == model::Button::Style::Primary);
+    CHECK_STR(confirm[1].label, "Go Back");
+    CHECK(confirm[1].style == model::Button::Style::Default);
+    for (const auto &m : rig.messages(conv))
+        if (m.ts == chooser->ts)
+            CHECK(str::startsWith(m.text, "Copy this session to b@two.example (Two)?\n"));
+    // Go Back: the account question's ways on again.
+    CHECK(press(confirm[1].id));
+    CHECK_STR(home.text("answered.log"), "3\nback\n");
+    auto again = buttonsNow("Copy to b@two.example (Two) and continue");
+    REQUIRE(again.size() == 2);
+    CHECK_STR(again[0].label, "Copy to b@two.example (Two) and continue");
+    // The question moved on without msga (its buttons out of date): the press
+    // fails and the question is read again — then Continue answers it.
+    writeFile(home.dir + "/attach-mode", "account-copy");
+    std::string why;
+    CHECK_FALSE(press(again[0].id, &why));
+    CHECK_STR(why, "the question has other options now");
+    confirm = buttonsNow("Continue");
+    REQUIRE(confirm.size() == 2);
+    REQUIRE(confirm[0].label == "Continue");
+    CHECK(press(confirm[0].id));
+    CHECK_STR(home.text("answered.log"), "3\nback\ncontinue\n");
+    rig.errors.clear();                                    // the failed press's
+    writeFile(home.dir + "/answered.log", answeredBefore); // as what follows expects
+    writeFile(jobPath, jobDone);
+    CHECK(rig.errors.empty());
+
     // Started with msga's permission hook (approvals.h): the question comes
     // through it, options and all, and a press is left there as the hook's
     // answer — the screen isn't read (it shows no question here at all).
@@ -3525,6 +4001,164 @@ TEST("backend: a live background session is typed to, not stopped, even while it
     rig.send(conv, "fourth");
     REQUIRE(live.answered("echo fourth"));
     CHECK(contains(home.text("calls.log"), "-- fourth"));
+}
+
+// Seen live 2026-12-25: an image sent while a command ran for two minutes was
+// queued by Claude Code at once, yet called unsent a minute later and handed
+// back to the composer — and so sent twice. The job read "blocked" (its last
+// turn ended on a question) and its file had been rewritten since the
+// transcript's last record, so the session didn't count as working.
+TEST("backend: a message Claude Code has isn't given up on, however long its step takes") {
+    LiveRig live;
+    REQUIRE(live.conv != kNoConv);
+    Rig            &rig  = *live.rig;
+    FakeClaudeHome &home = live.home;
+    const ConvRef   conv = live.conv;
+    rig.send(conv, "first");
+    REQUIRE(live.answered("echo first"));
+    const int64_t worker = std::atoll(home.text("wpid-abcdef11").c_str());
+    REQUIRE(worker > 0);
+    rig.pump(300);
+
+    const char       *sid        = "abcdef11-0000-4000-8000-000000000001";
+    const std::string transcript = home.dir + "/projects/-fake/" + sid + ".jsonl";
+    const auto status = [&](const char *s) { home.writeWorker("wabcdef11.json", worker, sid, s); };
+    // The job's file, rewritten now (a command started, say).
+    const auto job    = [&](const char *state, std::string_view more = {}) {
+        writeFile(
+            home.dir + "/jobs/abcdef11/state.json",
+            str::concat(
+                {R"({"state":")",
+                 state,
+                 R"(","sessionId":")",
+                 sid,
+                 R"(","cwd":)",
+                 q(live.work),
+                 R"(,"name":"fake","linkScanPath":)",
+                 q(transcript),
+                 R"(,"updatedAt":")",
+                 isoAt(claude::nowMs()),
+                 "\"",
+                 more,
+                 "}"}
+            )
+        );
+    };
+    // Looked at again and again, well past the time a lost message gets.
+    const auto wait = [&](const char *state, std::string_view more = {}) {
+        for (int i = 0; i < 6; ++i) {
+            job(state, more);
+            rig.pump(400);
+        }
+    };
+    struct Timeout {
+        Timeout() { Backend::setLaunchTimeoutMs(1000); }
+        ~Timeout() { Backend::setLaunchTimeoutMs(0); }
+    } timeout;
+
+    // A turn in a long command: no record until it ends.
+    appendFile(
+        transcript,
+        prompt("is it ready?", isoAt(claude::nowMs())) +
+            toolUse("t1", "Bash", R"({"command":"make e2e"})", isoAt(claude::nowMs()))
+    );
+    status("busy");
+    job("blocked");
+    REQUIRE(rig.wait([&] { return rig.active("claude:" + rig.store.conversation(conv).id); }));
+
+    // An image alone: queued, and shown once for as long as that takes.
+    const std::string image = live.work + "/Pasted image 1.png";
+    writeFile(image, pngBytes(4, 4));
+    writeFile(home.dir + "/attach-mode", "queue");
+    rig.backend->sendWithFiles(conv, {}, 0, {image}, nullptr);
+    REQUIRE(rig.wait([&] { return contains(home.text("typed.log"), "Pasted image 1.png"); }));
+    const auto images = [&] {
+        int n = 0;
+        for (const auto &m : rig.messages(conv))
+            n += m.user == rig.store.me && m.extra && !m.extra->files.empty();
+        return n;
+    };
+    wait("blocked");
+    CHECK(rig.errors.empty());
+    CHECK(rig.unsent.empty());
+    CHECK(images() == 1);
+    // Queued is enough, whatever the session's state looks like meanwhile.
+    status("idle");
+    wait("done");
+    CHECK(rig.errors.empty());
+    CHECK(rig.unsent.empty());
+
+    // The command ends and the turn takes it: the prompt, once.
+    std::string typed(str::trim(home.text("typed.log")));
+    status("busy");
+    appendFile(
+        transcript,
+        str::concat(
+            {R"({"type":"queue-operation","operation":"remove","content":)",
+             q(typed),
+             "}\n",
+             R"({"type":"attachment","uuid":"q1","timestamp":")",
+             isoAt(claude::nowMs()),
+             R"(","attachment":{"type":"queued_command","commandMode":"prompt","prompt":)",
+             q(typed),
+             R"(,"origin":{"kind":"human"}}})",
+             "\n"}
+        )
+    );
+    wait("blocked");
+    CHECK(images() == 1);
+    CHECK(rig.errors.empty());
+
+    // No record of it at all, but the session works: the same.
+    writeFile(home.dir + "/attach-mode", "swallow");
+    rig.send(conv, "lost one");
+    REQUIRE(rig.wait([&] { return contains(home.text("typed.log"), "lost one"); }));
+    wait("blocked");
+    CHECK(rig.errors.empty());
+    CHECK(rig.unsent.empty());
+
+    // Then no sign of it: not at the first look (the time it got while the
+    // session worked doesn't count), but it is given back in the end.
+    status("idle");
+    job("done");
+    rig.pump(500);
+    CHECK(rig.errors.empty());
+    wait("done");
+    REQUIRE(rig.unsent.size() == 1);
+    CHECK_STR(rig.unsent[0].text, "lost one");
+    CHECK(rig.errors.size() == 1);
+    CHECK_FALSE(live.stopped());
+}
+
+// A job that names what it needs of the user waits for them, though a turn is
+// open and the worker busy: until something is written after that.
+TEST("backend: a job that needs the user isn't working, whatever its worker says") {
+    FakeClaudeHome home;
+    home.append(
+        prompt("clean up", "2026-09-25T10:00:00.000Z") +
+        toolUse("b1", "Bash", R"({"command":"rm -rf build"})", "2026-09-25T10:00:01.000Z")
+    );
+    const auto job = [&](std::string_view needs) {
+        home.writeJob(
+            "S1",
+            str::concat(
+                {R"({"state":"blocked",)",
+                 needs,
+                 R"("updatedAt":"2026-09-25T10:00:02.000Z","sessionId":"S1","cwd":"/src/app",)",
+                 R"("name":"cleaner","linkScanPath":)",
+                 q(home.transcript),
+                 "}"}
+            )
+        );
+    };
+    job(R"("needs":"which folder?",)");
+    home.writeWorker("1.json", getpid(), "S1", "busy", {}, "/src/app");
+    Rig rig;
+    REQUIRE(rig.user("claude:S1"));
+    CHECK_FALSE(rig.active("claude:S1"));
+    CHECK_STR(rig.user("claude:S1")->statusText, "Waiting for you");
+    job({}); // nothing needed any more, its time still past the last record
+    REQUIRE(rig.wait([&] { return rig.active("claude:S1"); }, 5000));
 }
 
 // AttachInput's done can run from inside the call that starts it and from
@@ -3628,7 +4262,8 @@ if [ -z "$sid" ] || [ -n "$fork" ]; then
 fi
 short=$(echo "$sid" | cut -c1-8)
 T="$H/projects/-fake/$sid.jsonl"
-[ -n "$fork" ] && cp "$H/projects/-fake/$parent.jsonl" "$T"
+# A compacted session's fork copies it from its last compaction on.
+[ -n "$fork" ] && awk '/"compact_boundary"/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$H/projects/-fake/$parent.jsonl" > "$T"
 now() { perl -MTime::HiRes=time -MPOSIX=strftime -e '$t = time; printf "%s.%03dZ", strftime("%Y-%m-%dT%H:%M:%S", gmtime $t), ($t - int $t) * 1000' 2>/dev/null || python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).isoformat(timespec="milliseconds")[:-6] + "Z")'; }
 ts=$(now)
 u=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -3839,6 +4474,170 @@ TEST("backend: an agent branch runs without tools, answers each turn, and keeps 
     CHECK(contains(home.text("calls.log"), flags + "@" + uploadsDir() + "/"));
     CHECK(contains(home.text("calls.log"), "/notes.txt read this\n"));
     CHECK(rig->errors.empty());
+}
+
+TEST("backend: a /btw of a compacted session is a thread in it, after a restart too") {
+    // A fork of a compacted session starts at the compaction, not at the
+    // session's first prompt: no family by first items, so only msga's
+    // knowing what it launched keeps it a thread.
+    FakeClaudeHome    home;
+    const std::string work = tempDir("work");
+    file::makeDirs(home.dir + "/jobs");
+    file::makeDirs(home.dir + "/projects/-fake");
+    home.trust(work);
+    const std::string cli = writeCli(work, kBranchCli);
+    const std::string sPath =
+        home.dir + "/projects/-fake/abcdef11-0000-4000-8000-000000000001.jsonl";
+
+    auto          rig  = std::make_unique<Rig>(Credentials{cli});
+    const ConvRef conv = rig->start(work);
+    REQUIRE(conv != kNoConv);
+    rig->load(conv);
+    rig->send(conv, "first");
+    REQUIRE(rig->wait([&] { return rig->answered(conv, "answer: first"); }));
+    rig->pump(300);
+    // Compacted, then a turn after it.
+    writeFile(
+        sPath,
+        readText(sPath) +
+            R"({"type":"system","subtype":"compact_boundary","uuid":"cb-1","content":"Compacted"})"
+            "\n"
+            R"({"type":"user","uuid":"cs-1","isCompactSummary":true,"message":{"content":"Summary."}})"
+            "\n"
+    );
+    rig->send(conv, "second");
+    REQUIRE(rig->wait([&] { return rig->answered(conv, "answer: second"); }));
+    rig->pump(300);
+    REQUIRE(rig->listedCount() == 1);
+
+    rig->send(conv, "/btw side?");
+    // The question a thread in the session, the answer in it.
+    const auto answered = [](Rig &r, ConvRef c) {
+        const model::Message *m = r.byText(c, "side?");
+        if (!m || m->replyCount == 0)
+            return false;
+        for (const model::Message *reply : r.loadThread(c, m->ts))
+            if (plain(*reply) == "answer: side?")
+                return true;
+        return false;
+    };
+    REQUIRE(rig->wait([&] { return answered(*rig, conv); }, 10000));
+    rig->pump(300);
+    CHECK(rig->listedCount() == 1); // the branch isn't a session of its own
+    CHECK(rig->errors.empty());
+    const std::string session = rig->store.conversation(conv).id;
+    rig.reset();
+
+    // Restarted: still a thread, its parent remembered.
+    rig = std::make_unique<Rig>(Credentials{cli});
+    REQUIRE(rig->wait([&] { return rig->listed(session); }));
+    const ConvRef again = rig->ref(session);
+    rig->load(again);
+    REQUIRE(rig->wait([&] { return answered(*rig, again); }));
+    CHECK(rig->listedCount() == 1);
+}
+
+// A branch msga knows from before a restart takes a message while its
+// session's transcript is away; the transcript is back before the branch's
+// prompt is written: seen on its own (`parentFirst`), or only with it.
+void sendAsParentReturns(bool parentFirst) {
+    // After a restart a branch is a thread only once its parent's transcript
+    // has been read (detectForks). Here that happens in the very refresh
+    // that reads the branch's new prompt: the thread's list starts afresh
+    // with the prompt already in it, and the message must still count as
+    // delivered. (An msga that can't tell the transcripts' ages got here on
+    // every restart: on OpenBSD it ordered a family by mtime.)
+    FakeClaudeHome    home;
+    const std::string work = tempDir("work");
+    file::makeDirs(home.dir + "/jobs");
+    file::makeDirs(home.dir + "/projects/-fake");
+    home.trust(work);
+    writeFile(work + "/claude-real", kBranchCli, 0755);
+    // The branch's next turn waits for the go-ahead before Claude Code
+    // writes its prompt.
+    const std::string              cli    = writeCli(work, R"SH(#!/bin/sh
+case "$*" in *"next turn"*)
+  : > "$CLAUDE_CONFIG_DIR/waiting"
+  while [ ! -f "$CLAUDE_CONFIG_DIR/go" ]; do sleep 0.02; done ;;
+esac
+exec "$(dirname "$0")/claude-real" "$@"
+)SH");
+    const std::vector<std::string> denied = {"Bash"};
+
+    auto          rig  = std::make_unique<Rig>(Credentials{cli});
+    const ConvRef conv = rig->start(work);
+    REQUIRE(conv != kNoConv);
+    rig->load(conv);
+    rig->send(conv, "first");
+    REQUIRE(rig->wait([&] { return rig->answered(conv, "answer: first"); }));
+    const std::string session = rig->store.conversation(conv).id;
+    const std::string sPath =
+        home.dir + "/projects/-fake/abcdef11-0000-4000-8000-000000000001.jsonl";
+    rig->pump(300);
+    std::optional<model::Backend::AgentBranch> branch;
+    TurnLog                                    first;
+    rig->backend->startAgentBranch(
+        session,
+        "what is up",
+        {},
+        denied,
+        [&](model::Backend::AgentBranch b, const std::string &) { branch = std::move(b); },
+        first.fn()
+    );
+    REQUIRE(rig->wait([&] { return first.done(); }));
+    REQUIRE(branch.has_value());
+    TurnLog second;
+    rig->backend->continueAgentBranch(branch->id, "and more", {}, second.fn());
+    REQUIRE(rig->wait([&] { return second.done(); }));
+    rig->pump(300);
+    rig.reset();
+
+    // Restarted with the parent's transcript away: the branch is a session
+    // of its own for now.
+    REQUIRE(std::rename(sPath.c_str(), (sPath + ".away").c_str()) == 0);
+    rig = std::make_unique<Rig>(Credentials{cli});
+    TurnLog next;
+    rig->backend->continueAgentBranch(branch->id, "next turn", {}, next.fn());
+    REQUIRE(rig->wait([&] { return file::exists(home.dir + "/waiting"); }));
+    // The parent back, then the branch's prompt written: before msga looks
+    // again, unless it's to see the parent alone (its list has the thread's
+    // root by then).
+    REQUIRE(std::rename((sPath + ".away").c_str(), sPath.c_str()) == 0);
+    if (parentFirst)
+        REQUIRE(rig->wait([&] {
+            const ConvRef c = rig->ref(session);
+            if (c == kNoConv)
+                return false;
+            rig->load(c);
+            return rig->byText(c, "what is up") != nullptr;
+        }));
+    writeFile(home.dir + "/go", "");
+    const auto landed = [&] {
+        std::vector<file::DirEntry> all;
+        file::listDir(home.dir + "/projects/-fake", &all);
+        for (const auto &e : all)
+            if (e.name != file::baseName(sPath) &&
+                contains(readText(home.dir + "/projects/-fake/" + e.name), "\"next turn\""))
+                return true;
+        return false;
+    };
+    for (int i = 0; i < 500 && !landed(); ++i)
+        ::usleep(10'000);
+    REQUIRE(landed());
+    REQUIRE(rig->wait([&] { return next.done(); }));
+    CHECK_STR(next.updates.back().error, "");
+    CHECK_STR(next.updates.back().answer, "answer: next turn");
+    // A thread under its session again, never a session in the list.
+    CHECK(rig->listedCount() == 1);
+    CHECK(rig->errors.empty());
+}
+
+TEST("backend: a message in flight is delivered when its session turns out to be a thread") {
+    sendAsParentReturns(false);
+}
+
+TEST("backend: a thread's old messages aren't taken for the one in flight") {
+    sendAsParentReturns(true);
 }
 
 TEST("backend: a tool call's name says what an agent turn is doing") {
